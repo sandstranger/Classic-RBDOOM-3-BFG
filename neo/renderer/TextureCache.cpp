@@ -13,6 +13,18 @@
 
 static const char CACHE_MAGIC[4] = {'T', 'C', '0', '1'};
 static const uint32_t CACHE_VERSION = 1;
+// A source record (Image_GL.cpp has its own version of what one holds)
+static const char SOURCE_MAGIC[4] = {'T', 'S', 'R', '1'};
+static const uint32_t SOURCE_VERSION = 1;
+
+#pragma pack(push, 1)
+struct SourceHeader {
+    char magic[4];
+    uint32_t version;
+    uint64_t key;
+    uint32_t size;
+};
+#pragma pack(pop)
 extern std::atomic<bool> g_enableTextureCache;  // (Image_GL.cpp)
 
 class BufferPool {
@@ -173,6 +185,8 @@ void idTextureCache::Init(const char* cacheDir, uint64_t maxSizeBytes) {
         system(cmd.c_str());
     }
 
+    mkdir((m_cacheDir + "/source").c_str(), 0755);
+
     DIR* dir = opendir(m_cacheDir.c_str());
     if (dir) {
         struct dirent* entry;
@@ -219,6 +233,12 @@ void idTextureCache::Shutdown() {
         m_workerThread.join();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(m_sourceMutex);
+        m_sourceRecords.clear();
+        m_sourceMissing.clear();
+    }
+
     std::lock_guard<std::mutex> lock(m_indexMutex);
     m_entries.clear();
     m_currentSizeBytes = 0;
@@ -235,6 +255,93 @@ std::string idTextureCache::GetCachePath(uint64_t hash) {
     char buf[32];
     snprintf(buf, sizeof(buf), "%016llx.cache", (unsigned long long)hash);
     return m_cacheDir + "/" + buf;
+}
+
+// (a folder of their own: Init's walk and the eviction see only the textures)
+std::string idTextureCache::GetSourcePath(uint64_t key) {
+    char buf[48];
+    snprintf(buf, sizeof(buf), "/source/%016llx.src", (unsigned long long)key);
+    return m_cacheDir + buf;
+}
+
+bool idTextureCache::TryGetSourceRecord(uint64_t key, std::vector<uint8_t>& out) {
+    {
+        std::lock_guard<std::mutex> lock(m_sourceMutex);
+        auto it = m_sourceRecords.find(key);
+        if (it != m_sourceRecords.end()) {
+            out = it->second;
+            return true;
+        }
+        if (m_sourceMissing.count(key)) return false;
+    }
+
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lock(m_indexMutex);
+        if (!m_initialized) return false;
+        path = GetSourcePath(key);
+    }
+
+    std::vector<uint8_t> data;
+    bool ok = false;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        SourceHeader header;
+        if (fread(&header, sizeof(header), 1, f) == 1 && memcmp(header.magic, SOURCE_MAGIC, 4) == 0 &&
+            header.version == SOURCE_VERSION && header.key == key && header.size > 0 && header.size <= 64 * 1024) {
+            data.resize(header.size);
+            ok = fread(data.data(), 1, data.size(), f) == data.size();
+        }
+        fclose(f);
+    }
+
+    std::lock_guard<std::mutex> lock(m_sourceMutex);
+    if (!ok) {
+        m_sourceMissing.insert(key);
+        return false;
+    }
+    out = data;
+    m_sourceRecords[key] = std::move(data);
+    return true;
+}
+
+void idTextureCache::SaveSourceRecordAsync(uint64_t key, const void* data, size_t size) {
+    if (!m_initialized || data == nullptr || size == 0 || size > 64 * 1024) return;
+    const uint8_t* bytes = static_cast<const uint8_t*>(data);
+    {
+        std::lock_guard<std::mutex> lock(m_sourceMutex);
+        auto it = m_sourceRecords.find(key);
+        if (it != m_sourceRecords.end() && it->second.size() == size && memcmp(it->second.data(), bytes, size) == 0) {
+            return;    // (on disk already)
+        }
+        m_sourceRecords[key].assign(bytes, bytes + size);
+        m_sourceMissing.erase(key);
+    }
+
+    if (m_pendingJobs.load(std::memory_order_relaxed) >= m_maxQueueSize.load(std::memory_order_relaxed)) {
+        return;    // (written the next time)
+    }
+
+    CacheWriteJob job;
+    {
+        std::lock_guard<std::mutex> lock(m_indexMutex);
+        if (!m_initialized) return;
+        job.cachePath = GetSourcePath(key);
+    }
+    job.tempPath = job.cachePath + ".tmp";
+    job.hash = key;
+    job.etc2Data = nullptr;
+    job.etc2Size = 0;
+    job.width = job.height = job.mipCount = job.format = 0;
+    job.timestamp = time(nullptr);
+    job.record.assign(bytes, bytes + size);
+
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        if (m_shutdownRequested.load(std::memory_order_acquire)) return;
+        m_jobQueue.push(std::move(job));
+        m_pendingJobs.fetch_add(1, std::memory_order_release);
+    }
+    m_queueCV.notify_one();
 }
 
 bool idTextureCache::ValidateCacheFile(const char* path, uint64_t expectedHash,
@@ -263,7 +370,13 @@ bool idTextureCache::TryGetCachedETC2(const char* textureName,
                                       const void* dxtData, size_t dxtSize,
                                       int width, int height, int format, int mipCount,
                                       std::vector<uint8_t>& outBuffer, size_t* outSize) {
-    uint64_t hash = ComputeTextureHash(dxtData, dxtSize, width, height, format);
+    (void)textureName;
+    return TryGetCachedETC2(ComputeTextureHash(dxtData, dxtSize, width, height, format), width, height, format,
+                            mipCount, outBuffer, outSize);
+}
+
+bool idTextureCache::TryGetCachedETC2(uint64_t hash, int width, int height, int format, int mipCount,
+                                      std::vector<uint8_t>& outBuffer, size_t* outSize) {
     std::string cachePath = GetCachePath(hash);
     std::string fileName = cachePath.substr(cachePath.find_last_of('/') + 1);
 
@@ -315,13 +428,25 @@ void idTextureCache::SaveToCacheAsync(const char* textureName,
                                       const void* dxtData, size_t dxtSize,
                                       int width, int height, int format, int mipCount,
                                       const void* etc2Data, size_t etc2Size) {
+    (void)textureName;
     if (!m_initialized) return;
 
     if (m_pendingJobs.load(std::memory_order_relaxed) >= m_maxQueueSize.load(std::memory_order_relaxed)) {
         return;
     }
 
-    uint64_t hash = ComputeTextureHash(dxtData, dxtSize, width, height, format);
+    SaveToCacheAsync(ComputeTextureHash(dxtData, dxtSize, width, height, format), width, height, format, mipCount,
+                     etc2Data, etc2Size);
+}
+
+void idTextureCache::SaveToCacheAsync(uint64_t hash, int width, int height, int format, int mipCount,
+                                      const void* etc2Data, size_t etc2Size) {
+    if (!m_initialized) return;
+
+    if (m_pendingJobs.load(std::memory_order_relaxed) >= m_maxQueueSize.load(std::memory_order_relaxed)) {
+        return;
+    }
+
     std::string cachePath = GetCachePath(hash);
     std::string fileName = cachePath.substr(cachePath.find_last_of('/') + 1);
 
@@ -377,6 +502,24 @@ void idTextureCache::WorkerThreadFunc() {
 }
 
 void idTextureCache::ProcessJob(const CacheWriteJob& job) {
+    if (!job.record.empty()) {
+        // a source record: not counted, never evicted (a few hundred bytes)
+        FILE* f = fopen(job.tempPath.c_str(), "wb");
+        if (f == nullptr) return;
+        SourceHeader header;
+        memcpy(header.magic, SOURCE_MAGIC, 4);
+        header.version = SOURCE_VERSION;
+        header.key = job.hash;
+        header.size = static_cast<uint32_t>(job.record.size());
+        bool ok = fwrite(&header, sizeof(header), 1, f) == 1 &&
+                  fwrite(job.record.data(), 1, job.record.size(), f) == job.record.size();
+        ok = (fclose(f) == 0) && ok;
+        if (!ok || rename(job.tempPath.c_str(), job.cachePath.c_str()) != 0) {
+            remove(job.tempPath.c_str());
+        }
+        return;
+    }
+
     idFile* file = fileSystem->OpenFileWrite(job.tempPath.c_str());
     if (!file) {
         BufferPool::Instance().Release(job.etc2Data, job.etc2Size);

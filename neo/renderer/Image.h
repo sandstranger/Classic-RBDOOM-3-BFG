@@ -428,6 +428,16 @@ private:
 	// the top mip levels the GPU never gets: the launcher's texture shrinking and image_maxTextureSize,
 	// the same for the storage (AllocImage) and the uploads
 	int			MipLevelsToSkip() const;
+#if defined( ANDROID )
+	// ETC2 by source (Image_GL.cpp): the GPU levels an earlier load of the same generated file made, taken from the
+	// texture cache without reading the file or hashing its data. True: the image is loaded.
+	bool		UploadBySource( const char* generatedName );
+	// The uploads of a load UploadBySource found no record for (SubImageUpload), recorded under its key
+	void		BeginSourceRecord();
+	void		EndSourceRecord();
+	uint64		sourceKey = 0;
+	struct idImageSourceRecorder* sourceRecorder = nullptr;
+#endif
 	void		SetSamplerState( textureFilter_t tf, textureRepeat_t tr );
 	
 	// parameters that define this image

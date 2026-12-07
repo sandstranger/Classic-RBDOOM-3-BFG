@@ -151,6 +151,9 @@ public:
 	virtual idFile* 		OpenFileRead( const char* relativePath, bool allowCopyFiles = true, const char* gamedir = NULL ) = 0;
 	// Opens a file for reading, reads the file completely in memory and returns an idFile_Memory obj.
 	virtual idFile* 		OpenFileReadMemory( const char* relativePath, bool allowCopyFiles = true, const char* gamedir = NULL ) = 0;
+	// Where relativePath would be read from (idFile::SourceStamp), the file not read; empty when it is not found or
+	// not known. For the caches keyed by a file's source (the ETC2 textures).
+	virtual idStr			GetFileSourceStamp( const char* relativePath ) = 0;
 	// Opens a file for writing, will create any needed subdirectories.
 	virtual idFile* 		OpenFileWrite( const char* relativePath, const char* basePath = "fs_savepath" ) = 0;
 	// Opens a file for writing at the end.

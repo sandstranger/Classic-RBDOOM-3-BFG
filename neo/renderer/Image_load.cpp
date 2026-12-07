@@ -388,6 +388,14 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 	idStrStatic< MAX_OSPATH > generatedName = GetName();
 	GetGeneratedName(generatedName, usage, cubeFiles);
 
+#if defined( ANDROID )
+	// ETC2 by source: the levels of an earlier load of this generated file, from the texture cache
+	if( UploadBySource( generatedName ) )
+	{
+		return;
+	}
+#endif
+	
 	idBinaryImage im(generatedName);
 	binaryFileTime = im.LoadFromGeneratedFile(sourceFileTime);
 
@@ -443,6 +451,9 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 		}
 	}
 	const bimageFile_t& header = im.GetFileHeader();
+#if defined( ANDROID )
+	bool fromBinary = false;	// (the binary file as it is: its uploads are recorded by source)
+#endif
 
 	if ((fileSystem->InProductionMode() && binaryFileTime != FILE_NOT_FOUND_TIMESTAMP) ||
 		((binaryFileTime != FILE_NOT_FOUND_TIMESTAMP)
@@ -471,6 +482,9 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 			opts.format = ( textureFormat_t )header.format;
 		}
 		actuallyloaded = true;
+#if defined( ANDROID )
+		fromBinary = true;
+#endif
 		opts.width = header.width;
 		opts.height = header.height;
 		opts.numLevels = header.numLevels;
@@ -618,6 +632,16 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 	}
 
 	int mipmapsToSkip = MipLevelsToSkip();
+#if defined( ANDROID )
+	if( fromBinary )
+	{
+		BeginSourceRecord();
+	}
+	else
+	{
+		sourceKey = 0;
+	}
+#endif
 	for( int i = 0; i < im.NumImages(); i++ )
 	{
         if (i < mipmapsToSkip){
@@ -628,6 +652,9 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 		const byte* data = im.GetImageData( i );
 		SubImageUpload( img.level, mipmapsToSkip, 0, 0, img.destZ, img.width, img.height, data );
 	}
+#if defined( ANDROID )
+	EndSourceRecord();
+#endif
 }
 
 /*

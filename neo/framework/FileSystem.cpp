@@ -126,6 +126,7 @@ struct searchpath_t
 // search flags when opening a file
 #define FSFLAG_SEARCH_DIRS		( 1 << 0 )
 #define FSFLAG_RETURN_FILE_MEM	( 1 << 1 )
+#define FSFLAG_NO_READ			( 1 << 2 )	// (GetFileSourceStamp: a resource file is not read into memory)
 
 #if ANDROID
 extern "C" void ClearRamCache();
@@ -158,6 +159,7 @@ public:
 	virtual bool			RenameFile( const char* relativePath, const char* newName, const char* basePath = "fs_savepath" );
 	virtual idFile* 		OpenFileReadFlags( const char* relativePath, int searchFlags, bool allowCopyFiles = true, const char* gamedir = NULL );
 	virtual idFile* 		OpenFileRead( const char* relativePath, bool allowCopyFiles = true, const char* gamedir = NULL );
+	virtual idStr			GetFileSourceStamp( const char* relativePath );
 	virtual idFile* 		OpenFileReadMemory( const char* relativePath, bool allowCopyFiles = true, const char* gamedir = NULL );
 	virtual idFile* 		OpenFileWrite( const char* relativePath, const char* basePath = "fs_savepath" );
 	virtual idFile* 		OpenFileAppend( const char* relativePath, bool sync = false, const char* basePath = "fs_basepath" );
@@ -197,7 +199,7 @@ public:
 	
 	virtual void			StartPreload( const idStrList& _preload );
 	virtual void			StopPreload();
-	idFile* 				GetResourceFile( const char* fileName, bool memFile );
+	idFile* 				GetResourceFile( const char* fileName, bool memFile, bool noRead = false );
 	bool					GetResourceCacheEntry( const char* fileName, idResourceCacheEntry& rc );
 	virtual int				ReadFromBGL( idFile* _resourceFile, void* _buffer, int _offset, int _len );
 	virtual bool			IsBinaryModel( const idStr& resName ) const;
@@ -3415,7 +3417,7 @@ Returns NULL
 ========================
 */
 
-idFile* idFileSystemLocal::GetResourceFile( const char* fileName, bool memFile )
+idFile* idFileSystemLocal::GetResourceFile( const char* fileName, bool memFile, bool noRead )
 {
 
 	if( resourceFiles.Num() == 0 )
@@ -3432,7 +3434,7 @@ idFile* idFileSystemLocal::GetResourceFile( const char* fileName, bool memFile )
 		}
 		idFile_InnerResource* file = new idFile_InnerResource( rc.filename, resourceFiles[ rc.containerIndex ]->resourceFile, rc.offset, rc.length );
 		// DG: add parenthesis to make sure this block is only entered when file != NULL - bug found by clang.
-		if( file != NULL && ( ( memFile || rc.length <= resourceBufferAvailable ) || rc.length < 8 * 1024 * 1024 ) )
+		if( file != NULL && !noRead && ( ( memFile || rc.length <= resourceBufferAvailable ) || rc.length < 8 * 1024 * 1024 ) )
 		{
 			byte* buf = NULL;
 			if( rc.length < resourceBufferAvailable )
@@ -3527,7 +3529,7 @@ idFile* idFileSystemLocal::OpenFileReadFlags( const char* relativePath, int sear
 	
 	if( resourceFiles.Num() > 0 && fs_resourceLoadPriority.GetInteger() ==  1 )
 	{
-		idFile* rf = GetResourceFile( relativePath, ( searchFlags & FSFLAG_RETURN_FILE_MEM ) != 0 );
+		idFile* rf = GetResourceFile( relativePath, ( searchFlags & FSFLAG_RETURN_FILE_MEM ) != 0, ( searchFlags & FSFLAG_NO_READ ) != 0 );
 		if( rf != NULL )
 		{
 			return rf;
@@ -3665,7 +3667,7 @@ idFile* idFileSystemLocal::OpenFileReadFlags( const char* relativePath, int sear
 	
 	if( resourceFiles.Num() > 0 && fs_resourceLoadPriority.GetInteger() ==  0 )
 	{
-		idFile* rf = GetResourceFile( relativePath, ( searchFlags & FSFLAG_RETURN_FILE_MEM ) != 0 );
+		idFile* rf = GetResourceFile( relativePath, ( searchFlags & FSFLAG_RETURN_FILE_MEM ) != 0, ( searchFlags & FSFLAG_NO_READ ) != 0 );
 		if( rf != NULL )
 		{
 			return rf;
@@ -3688,6 +3690,25 @@ idFileSystemLocal::OpenFileRead
 idFile* idFileSystemLocal::OpenFileRead( const char* relativePath, bool allowCopyFiles, const char* gamedir )
 {
 	return OpenFileReadFlags( relativePath, FSFLAG_SEARCH_DIRS, allowCopyFiles, gamedir );
+}
+
+/*
+===========
+idFileSystemLocal::GetFileSourceStamp
+
+The file OpenFileRead finds, opened without reading it (a resource file stays in its container)
+===========
+*/
+idStr idFileSystemLocal::GetFileSourceStamp( const char* relativePath )
+{
+	idFile* f = OpenFileReadFlags( relativePath, FSFLAG_SEARCH_DIRS | FSFLAG_NO_READ, false, NULL );
+	if( f == NULL )
+	{
+		return idStr();
+	}
+	idStr stamp = f->SourceStamp();
+	delete f;
+	return stamp;
 }
 
 /*

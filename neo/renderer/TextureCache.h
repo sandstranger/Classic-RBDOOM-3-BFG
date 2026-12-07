@@ -8,6 +8,8 @@
 #include <atomic>
 #include <list>
 #include <iostream>
+#include <unordered_set>
+#include <vector>
 
 inline uint64_t FNV1a_Hash(const void* data, size_t size) {
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
@@ -57,6 +59,7 @@ struct CacheWriteJob {
     uint32_t mipCount;
     uint32_t format;
     uint64_t timestamp;
+    std::vector<uint8_t> record;    // not empty: a source record (its key in hash), no texture data
 };
 
 class idTextureCache {
@@ -76,6 +79,18 @@ public:
                           const void* dxtData, size_t dxtSize,
                           int width, int height, int format, int mipCount,
                           const void* etc2Data, size_t etc2Size);
+
+    // The same with the hash (ComputeTextureHash) the caller has: the data is not hashed again
+    bool TryGetCachedETC2(uint64_t hash, int width, int height, int format, int mipCount,
+                          std::vector<uint8_t>& outBuffer, size_t* outSize);
+    void SaveToCacheAsync(uint64_t hash, int width, int height, int format, int mipCount,
+                          const void* etc2Data, size_t etc2Size);
+
+    // By source (idImage::UploadBySource): a small record under a key of an image's file and processing, naming
+    // its levels in this cache, so that the next load neither reads the file nor hashes its data.
+    // <cacheDir>/source/<key>.src, written by the worker; read once, then kept in memory.
+    bool TryGetSourceRecord(uint64_t key, std::vector<uint8_t>& out);
+    void SaveSourceRecordAsync(uint64_t key, const void* data, size_t size);
 
     size_t GetPendingJobsCount() const { return m_pendingJobs.load(); }
     void Flush();
@@ -97,6 +112,7 @@ private:
     ~idTextureCache();
 
     std::string GetCachePath(uint64_t hash);
+    std::string GetSourcePath(uint64_t key);    // m_indexMutex held
     bool ValidateCacheFile(const char* path, uint64_t expectedHash,
                            int expectedWidth, int expectedHeight,
                            int expectedFormat, int expectedMipCount);
@@ -119,6 +135,11 @@ private:
     std::atomic<bool> m_shutdownRequested{false};
     std::atomic<size_t> m_pendingJobs{0};
     std::atomic<size_t> m_maxQueueSize{64};
+
+    // the source records read or written in this run, the keys found to have none
+    std::mutex m_sourceMutex;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> m_sourceRecords;
+    std::unordered_set<uint64_t> m_sourceMissing;
 
     std::unordered_map<uint64_t, std::list<RamCacheEntry>::iterator> m_ramCacheIndex;
     std::list<RamCacheEntry> m_ramCacheList;

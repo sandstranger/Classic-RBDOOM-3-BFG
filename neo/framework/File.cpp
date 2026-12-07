@@ -227,6 +227,49 @@ ID_TIME_T idFile::Timestamp() const
 
 /*
 =================
+idFile::SourceStamp
+=================
+*/
+idStr idFile::SourceStamp() const
+{
+	return idStr();
+}
+
+/*
+=================
+idFile_Permanent::SourceStamp
+=================
+*/
+idStr idFile_Permanent::SourceStamp() const
+{
+	idStr stamp;
+	stamp.Format( "%s|%lld|%lld", fullPath.c_str(), ( long long )Length(), ( long long )Timestamp() );
+	return stamp;
+}
+
+/*
+=================
+idFile_InnerResource::SourceStamp
+=================
+*/
+idStr idFile_InnerResource::SourceStamp() const
+{
+	if( resourceFile == NULL )
+	{
+		return idStr();
+	}
+	idStr stamp = resourceFile->SourceStamp();
+	if( stamp.IsEmpty() )
+	{
+		return idStr();
+	}
+	idStr place;
+	place.Format( "@%lld:%lld:", ( long long )offset, ( long long )length );
+	return stamp + place + name;
+}
+
+/*
+=================
 idFile::Tell
 =================
 */

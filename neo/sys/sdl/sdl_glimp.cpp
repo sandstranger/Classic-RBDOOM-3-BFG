@@ -50,8 +50,6 @@ If you have questions concerning this license or the applicable additional terms
 #include "SwappyController.h"
 #endif
 
-//idCVar in_nograb( "in_nograb", "0", CVAR_SYSTEM | CVAR_NOCHEAT, "prevents input grabbing" );
-
 // RB: only relevant if using SDL 2.0
 #if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
 // only core profile is supported on OS X
@@ -426,7 +424,9 @@ bool GLimp_Init( glimpParms_t parms )
 	// DG: disable cursor, we have two cursors in menu (because mouse isn't grabbed in menu)
 	SDL_HideCursor();
 	// DG end
-	SDL_SetWindowMouseGrab(window, true);
+	//GK: Try to turn mouse grab off and on 
+	Sys_GrabMouseCursor(false);
+	Sys_GrabMouseCursor(true);
 	//GK: Properly apply screen parms
 	GLimp_SetScreenParms(parms);
 	return true;

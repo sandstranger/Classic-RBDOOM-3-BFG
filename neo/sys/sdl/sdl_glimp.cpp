@@ -713,36 +713,6 @@ GLExtension_t GLimp_ExtensionPointer(const char *name) {
 }
 */
 
-static bool grabLastState = false;
-
-void GLimp_GrabInput( int flags )
-{
-	bool grab = flags & GRAB_ENABLE;
-	
-	if( grab && ( flags & GRAB_REENABLE ) )
-		grab = false;
-		
-	if( flags & GRAB_SETSTATE )
-		grabbed = grab;
-		
-	/*if( in_nograb.GetBool() )
-		grab = false;*/
-		
-	if( !window )
-	{
-		common->Warning( "GLimp_GrabInput called without window" );
-		return;
-	}
-
-	if (grabLastState != grab){
-		grabLastState = grab;
-		// DG: disabling the cursor is now done once in GLimp_Init() because it should always be disabled
-		// DG: check for GRAB_ENABLE instead of GRAB_HIDECURSOR because we always wanna hide it
-		SDL_SetWindowRelativeMouseMode(window, flags & GRAB_ENABLE ? true : false );
-		SDL_SetWindowMouseGrab( window, grab ? true : false );
-	}
-}
-
 /*
 ====================
 DumpAllDisplayDevices

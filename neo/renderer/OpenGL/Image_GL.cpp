@@ -88,8 +88,16 @@ Recorded only when every upload of the load came from the ETC2 cache path.
 ================================================================================================
 */
 
-// Bump when what a load makes of a file changes in a way the key does not tell (the transcoders, this record)
-static const uint32_t ETC2_SOURCE_VERSION = 1;
+// Bump when what a load makes of a file changes in a way the key does not tell (the transcoders, this record).
+// 2: the DXT levels whose size is no multiple of 4 transcode right and have keys of their own (DXT_PADDED_LEVEL_KEY):
+// the records of version 1 name their wrong chains.
+static const uint32_t ETC2_SOURCE_VERSION = 2;
+
+// Mixed into the cache key of a DXT level whose width or height is no multiple of 4 (the mips below 4 pixels, the
+// sizes that are not). Those were decoded and handed to etcpak with the level's width as the rows' stride, while the
+// decoder writes whole 4x4 blocks and etcpak reads them: their rows came out shifted, the smallest mips garbage. The
+// ETC2 the texture cache keeps of them is not taken again; the levels of whole blocks were right and keep theirs.
+static const uint64_t DXT_PADDED_LEVEL_KEY = 0x9e3779b97f4a7c15ULL;
 
 struct idImageSourceHeader {
     uint32_t version;
@@ -833,6 +841,9 @@ void idImage::SubImageUpload(int mipLevel, int mipLevelToSkip, int x, int y, int
             if (R_TextureCacheEnabled()) {
                 hash = ComputeTextureHash(static_cast<const uint8_t *>(pic), compressedSize, width,
                                           height, etc2Format);
+                if ((width & 3) || (height & 3)) {
+                    hash ^= DXT_PADDED_LEVEL_KEY;
+                }
                 std::byte *cachedEtc2 = nullptr;
                 size_t cachedSize = 0;
 
@@ -878,17 +889,23 @@ void idImage::SubImageUpload(int mipLevel, int mipLevelToSkip, int x, int y, int
                 }
                 uint8_t *dpic = s_decodeBuffer.data();
 
+                // The level's blocks decoded into rows of whole blocks (dxtWidth): the decoder writes each 4x4
+                // block at the stride it is given, etcpak reads them at the stride it is given. With the level's
+                // own width (no multiple of 4: the mips below 4 pixels, the sizes that are not) the blocks wrapped
+                // into the wrong rows and the 1x1 and 2x2 mips were read as garbage.
+                const int paddedWidth = static_cast<int>(dxtWidth);
+                const int paddedHeight = static_cast<int>(dxtHeight);
                 idDxtDecoder decoder;
                 if (opts.format == FMT_DXT1) {
-                    decoder.DecompressImageDXT1((const byte *) pic, dpic, width, height);
+                    decoder.DecompressImageDXT1((const byte *) pic, dpic, paddedWidth, paddedHeight);
                 } else {
                     if (opts.colorFormat == CFM_YCOCG_DXT5) {
-                        decoder.DecompressYCoCgDXT5((const byte *) pic, dpic, width, height);
+                        decoder.DecompressYCoCgDXT5((const byte *) pic, dpic, paddedWidth, paddedHeight);
                     } else if (opts.colorFormat == CFM_NORMAL_DXT5) {
-                        decoder.DecompressNormalMapDXT5Renormalize((const byte *) pic, dpic, width,
-                                                                   height);
+                        decoder.DecompressNormalMapDXT5Renormalize((const byte *) pic, dpic, paddedWidth,
+                                                                   paddedHeight);
                     } else {
-                        decoder.DecompressImageDXT5((const byte *) pic, dpic, width, height);
+                        decoder.DecompressImageDXT5((const byte *) pic, dpic, paddedWidth, paddedHeight);
                     }
                 }
 
@@ -902,12 +919,13 @@ void idImage::SubImageUpload(int mipLevel, int mipLevelToSkip, int x, int y, int
                 }
                 uint8_t *etc2Data = s_etc2Buffer.data();
 
+                // (etcpak's width is the rows' stride, the padded one: it reads the blocks 4 rows at a time)
                 if (etc2Format == GL_COMPRESSED_RGB8_ETC2) {
                     CompressEtc2Rgb(
                             reinterpret_cast<const uint32_t *>(dpic),
                             reinterpret_cast<uint64_t *>(etc2Data),
                             blocks,
-                            width,
+                            dxtWidth,
                             true
                     );
                 } else {
@@ -915,7 +933,7 @@ void idImage::SubImageUpload(int mipLevel, int mipLevelToSkip, int x, int y, int
                             reinterpret_cast<const uint32_t *>(dpic),
                             reinterpret_cast<uint64_t *>(etc2Data),
                             blocks,
-                            width,
+                            dxtWidth,
                             true
                     );
                 }

@@ -254,6 +254,10 @@ enum imageFileType_t
 
 #define	MAX_IMAGE_NAME	256
 
+// (Image_GL.cpp)
+struct idImageLevelUpload;
+struct idImagePendingLoad;
+
 class idImage
 {
 	friend class Framebuffer;
@@ -428,15 +432,33 @@ private:
 	// the top mip levels the GPU never gets: the launcher's texture shrinking and image_maxTextureSize,
 	// the same for the storage (AllocImage) and the uploads
 	int			MipLevelsToSkip() const;
+	// One SubImageUpload (Image_GL.cpp): described on the GL thread with what its work needs of the image, that work
+	// (the ETC2 transcode) done on any thread, the upload on the GL thread again
+	void		DescribeLevelUpload( idImageLevelUpload& level, int gpuMipLevel, int x, int y, int z, int width, int height,
+									 const void* pic, int pixelPitch ) const;
+	void		CommitLevelUpload( const idImageLevelUpload& level );
 #if defined( ANDROID )
+	friend class idImageLoadBatch;
 	// ETC2 by source (Image_GL.cpp): the GPU levels an earlier load of the same generated file made, taken from the
-	// texture cache without reading the file or hashing its data. True: the image is loaded.
+	// texture cache without reading the file or hashing its data. True: the image is loaded, or its load queued
+	// (its chains read on the image loader's threads; when one is gone, the load from the file follows).
 	bool		UploadBySource( const char* generatedName );
+	bool		FinishBySource( idImagePendingLoad& load );
 	// The uploads of a load UploadBySource found no record for (SubImageUpload), recorded under its key
 	void		BeginSourceRecord();
 	void		EndSourceRecord();
 	uint64		sourceKey = 0;
 	struct idImageSourceRecorder* sourceRecorder = nullptr;
+	bool		skipSourceOnce = false;		// the record's chains were gone: the next load is from the file, recorded again
+
+	// The image loader (Image_GL.cpp): ActuallyLoadImage reads the file and allocates the texture on the GL thread,
+	// the CPU work of the levels runs on the loader's threads, the uploads after it on the GL thread. A load of
+	// LoadLevelImages (idImageLoadBatch) is finished later, any other at once.
+	void		QueueLevelUploads( idBinaryImage* binary, int mipmapsToSkip );
+	void		RunLoad( idImagePendingLoad* load );
+	void		FinishPendingLoad();	// the work waited for, the uploads
+	void		CancelPendingLoad();	// the work waited for, nothing uploaded (the texture is purged)
+	idImagePendingLoad* pendingLoad = nullptr;
 #endif
 	void		SetSamplerState( textureFilter_t tf, textureRepeat_t tr );
 	
@@ -537,6 +559,31 @@ void	R_WritePNG( const char* filename, const byte* data, int bytesPerPixel, int 
 // GK begin
 void	R_WriteJPG( const char* filename, const byte* data, int bytesPerPixel, int width, int height, bool flipVertical = false, const char* basePath = "fs_savepath" );
 // GK end
+
+#if defined( ANDROID )
+/*
+LoadLevelImages' loads, several in flight (Image_GL.cpp): the file of an image is read and its texture allocated on
+the GL thread while the levels of the ones before it are transcoded on the image loader's threads, each finished
+(its uploads) once its work is done. A load in flight is bound only after it is finished (idImage::Bind).
+*/
+class idImageLoadBatch
+{
+public:
+	void		Load( idImage* image );
+	void		Finish();			// the loads still in flight
+
+private:
+	void		FinishDone( bool waitForOne );
+
+	struct inFlight_t
+	{
+		idImage*	image;
+		size_t		bytes;
+	};
+	idList< inFlight_t >	inFlight;
+	size_t		inFlightBytes = 0;
+};
+#endif
 
 class idImageManager
 {

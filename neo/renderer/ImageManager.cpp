@@ -883,6 +883,10 @@ idImageManager::LoadLevelImages
 int idImageManager::LoadLevelImages( bool pacifier )
 {
 	int	loadCount = 0;
+#if defined( ANDROID )
+	// several loads in flight, the CPU work of their levels on the image loader's threads (Image_GL.cpp)
+	idImageLoadBatch batch;
+#endif
 	for( int i = 0 ; i < images.Num() ; i++ )
 	{
 		if( pacifier )
@@ -899,9 +903,16 @@ int idImageManager::LoadLevelImages( bool pacifier )
 		if( image->levelLoadReferenced && !image->IsLoaded() )
 		{
 			loadCount++;
+#if defined( ANDROID )
+			batch.Load( image );
+#else
 			image->ActuallyLoadImage( false );
+#endif
 		}
 	}
+#if defined( ANDROID )
+	batch.Finish();
+#endif
 	return loadCount;
 }
 

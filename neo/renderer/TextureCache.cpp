@@ -27,49 +27,63 @@ struct SourceHeader {
 #pragma pack(pop)
 extern std::atomic<bool> g_enableTextureCache;  // (Image_GL.cpp)
 
+/*
+The buffers of the RAM cache and of the queued writes. Never destroyed (see idTextureCache): its destructor ran at
+exit() before the cache's and freed every buffer, those the RAM cache, a running write and the java side's
+ClearRamCache still used.
+*/
 class BufferPool {
 public:
     static BufferPool& Instance() {
-        static BufferPool instance;
-        return instance;
+        static BufferPool* instance = new BufferPool();
+        return *instance;
     }
 
     uint8_t* Acquire(size_t requestedSize) {
         if (requestedSize == 0) return nullptr;
 
-        size_t bucketSize = RoundUpToPowerOfTwo(requestedSize);
-        if (bucketSize < 4096) bucketSize = 4096;
-
-        size_t idx = GetBucketIndex(bucketSize);
+        const size_t bucketSize = BucketSize(requestedSize);
+        const size_t idx = GetBucketIndex(bucketSize);
         if (idx >= NUM_BUCKETS) return nullptr;
 
         Bucket& bucket = m_buckets[idx];
-        std::lock_guard<std::mutex> lock(bucket.mutex);
-
-        if (bucket.freeBuffers.empty()) {
-            uint8_t* newBuf = new (std::nothrow) uint8_t[bucketSize];
-            if (!newBuf) return nullptr;
-            bucket.allBuffers.push_back(newBuf);
-            m_totalAllocated.fetch_add(bucketSize, std::memory_order_relaxed);
-            return newBuf;
+        {
+            std::lock_guard<std::mutex> lock(bucket.mutex);
+            if (!bucket.freeBuffers.empty()) {
+                uint8_t* buf = bucket.freeBuffers.back();
+                bucket.freeBuffers.pop_back();
+                return buf;
+            }
         }
-        uint8_t* buf = bucket.freeBuffers.front();
-        bucket.freeBuffers.pop();
-        return buf;
+
+        // allocated without the bucket's lock: a failed allocation runs the out of memory handler, which frees the
+        // RAM cache's buffers (TryClearRamCache)
+        uint8_t* newBuf = new (std::nothrow) uint8_t[bucketSize];
+        if (!newBuf) return nullptr;
+        m_totalAllocated.fetch_add(bucketSize, std::memory_order_relaxed);
+        return newBuf;
     }
 
     void Release(uint8_t* buf, size_t originalRequestedSize) {
         if (!buf) return;
 
-        size_t bucketSize = RoundUpToPowerOfTwo(originalRequestedSize);
-        if (bucketSize < 4096) bucketSize = 4096;
-
-        size_t idx = GetBucketIndex(bucketSize);
-        if (idx >= NUM_BUCKETS) return;
+        const size_t bucketSize = BucketSize(originalRequestedSize);
+        const size_t idx = GetBucketIndex(bucketSize);
+        if (idx >= NUM_BUCKETS) {
+            Free(buf, originalRequestedSize);
+            return;
+        }
 
         Bucket& bucket = m_buckets[idx];
         std::lock_guard<std::mutex> lock(bucket.mutex);
-        bucket.freeBuffers.push(buf);
+        bucket.freeBuffers.push_back(buf);
+    }
+
+    // back to the system, without a lock of the pool: the out of memory handler, whose thread may hold one
+    void Free(uint8_t* buf, size_t originalRequestedSize) {
+        if (!buf) return;
+        delete[] buf;
+        m_totalAllocated.fetch_sub(BucketSize(originalRequestedSize), std::memory_order_relaxed);
     }
 
     size_t GetTotalAllocated() const { return m_totalAllocated.load(std::memory_order_relaxed); }
@@ -85,41 +99,28 @@ public:
                 continue;
             }
             const size_t bucketSize = static_cast<size_t>(4096) << idx;
-            while (!bucket.freeBuffers.empty()) {
-                uint8_t* buf = bucket.freeBuffers.front();
-                bucket.freeBuffers.pop();
-                auto it = std::find(bucket.allBuffers.begin(), bucket.allBuffers.end(), buf);
-                if (it != bucket.allBuffers.end()) {
-                    *it = bucket.allBuffers.back();
-                    bucket.allBuffers.pop_back();
-                }
+            for (uint8_t* buf : bucket.freeBuffers) {
                 delete[] buf;
                 freed += bucketSize;
             }
+            std::vector<uint8_t*>().swap(bucket.freeBuffers);
         }
         m_totalAllocated.fetch_sub(freed, std::memory_order_relaxed);
         return freed;
     }
 
-    void Shutdown() {
-        for (auto& bucket : m_buckets) {
-            std::lock_guard<std::mutex> lock(bucket.mutex);
-            for (uint8_t* buf : bucket.allBuffers) {
-                delete[] buf;
-            }
-            bucket.allBuffers.clear();
-            while (!bucket.freeBuffers.empty()) bucket.freeBuffers.pop();
-        }
-        m_totalAllocated.store(0, std::memory_order_relaxed);
-    }
-
 private:
     BufferPool() = default;
-    ~BufferPool() { Shutdown(); }
+    ~BufferPool() = default;    // (never called)
 
     static inline size_t RoundUpToPowerOfTwo(size_t v) {
         if (v <= 1) return 1;
         return (size_t)1 << (64 - __builtin_clzll(v - 1));
+    }
+
+    static inline size_t BucketSize(size_t requestedSize) {
+        const size_t bucketSize = RoundUpToPowerOfTwo(requestedSize);
+        return bucketSize < 4096 ? 4096 : bucketSize;
     }
 
     static inline size_t GetBucketIndex(size_t size) {
@@ -127,8 +128,7 @@ private:
     }
 
     struct Bucket {
-        std::vector<uint8_t*> allBuffers;
-        std::queue<uint8_t*> freeBuffers;
+        std::vector<uint8_t*> freeBuffers;
         std::mutex mutex;
     };
 
@@ -152,29 +152,14 @@ struct CacheHeader {
 #pragma pack(pop)
 
 idTextureCache& idTextureCache::Instance() {
-    static idTextureCache instance;
-    return instance;
-}
-
-// Exits that skip the engine shutdown (Sys_Error, a recursive error) never call Shutdown(), and exit() then
-// destroys this with the writer thread still joinable, which is std::terminate. Stop it without the pending
-// writes: by now their buffers (BufferPool is destroyed first) and the filesystem may already be gone.
-idTextureCache::~idTextureCache() {
-    {
-        std::lock_guard<std::mutex> lock(m_queueMutex);
-        while (!m_jobQueue.empty()) m_jobQueue.pop();
-        m_shutdownRequested.store(true);
-    }
-    m_queueCV.notify_one();
-
-    if (m_workerThread.joinable()) {
-        m_workerThread.join();
-    }
+    // (never destroyed, see TextureCache.h: exit() destroyed it with the writer thread and its users alive)
+    static idTextureCache* instance = new idTextureCache();
+    return *instance;
 }
 
 void idTextureCache::Init(const char* cacheDir, uint64_t maxSizeBytes) {
     std::lock_guard<std::mutex> lock(m_indexMutex);
-    if (m_initialized) return;
+    if (m_initialized.load()) return;
 
     m_cacheDir = cacheDir;
     m_maxSizeBytes = maxSizeBytes;
@@ -209,13 +194,18 @@ void idTextureCache::Init(const char* cacheDir, uint64_t maxSizeBytes) {
         closedir(dir);
     }
 
-    m_initialized = true;
-    m_shutdownRequested.store(false);
+    {
+        std::lock_guard<std::mutex> queueLock(m_queueMutex);
+        m_shutdownRequested.store(false);
+        m_workerRunning = true;
+    }
     m_workerThread = std::thread(&idTextureCache::WorkerThreadFunc, this);
 
     struct sched_param param;
     param.sched_priority = 0;
     pthread_setschedparam(m_workerThread.native_handle(), SCHED_NORMAL, &param);
+
+    m_initialized.store(true);
 
     common->Printf("TextureCache initialized: %zu entries, %zu MB used\n",
                    m_entries.size(), (size_t)(m_currentSizeBytes / (1024 * 1024)));
@@ -234,6 +224,21 @@ void idTextureCache::Shutdown() {
     }
 
     {
+        // (the producers refuse once shutdown is requested, nothing should be left: their buffers back if it is)
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        m_workerRunning = false;
+        while (!m_jobQueue.empty()) {
+            CacheWriteJob& job = m_jobQueue.front();
+            BufferPool::Instance().Release(job.etc2Data, job.etc2Size);
+            m_jobQueue.pop();
+        }
+        m_pendingJobs.store(0);
+        m_queuedBytes = 0;
+        m_jobsDone = m_jobsQueued;
+    }
+    m_queueSpaceCV.notify_all();
+
+    {
         std::lock_guard<std::mutex> lock(m_sourceMutex);
         m_sourceRecords.clear();
         m_sourceMissing.clear();
@@ -242,13 +247,23 @@ void idTextureCache::Shutdown() {
     std::lock_guard<std::mutex> lock(m_indexMutex);
     m_entries.clear();
     m_currentSizeBytes = 0;
-    m_initialized = false;
+    m_initialized.store(false);
 }
 
 void idTextureCache::Flush() {
-    while (m_pendingJobs.load(std::memory_order_relaxed) > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
+    std::unique_lock<std::mutex> lock(m_queueMutex);
+    const uint64_t ticket = m_jobsQueued;
+    m_queueSpaceCV.wait(lock, [this, ticket]() {
+        return !m_workerRunning || m_jobsDone >= ticket;
+    });
+}
+
+bool idTextureCache::WaitForQueueRoom(std::unique_lock<std::mutex>& lock, size_t bytes) {
+    m_queueSpaceCV.wait(lock, [this, bytes]() {
+        return m_shutdownRequested.load(std::memory_order_acquire) || !m_workerRunning || m_queuedBytes == 0 ||
+               m_queuedBytes + bytes <= MAX_QUEUED_BYTES;
+    });
+    return m_workerRunning && !m_shutdownRequested.load(std::memory_order_acquire);
 }
 
 std::string idTextureCache::GetCachePath(uint64_t hash) {
@@ -278,7 +293,7 @@ bool idTextureCache::TryGetSourceRecord(uint64_t key, std::vector<uint8_t>& out)
     std::string path;
     {
         std::lock_guard<std::mutex> lock(m_indexMutex);
-        if (!m_initialized) return false;
+        if (!m_initialized.load()) return false;
         path = GetSourcePath(key);
     }
 
@@ -305,26 +320,22 @@ bool idTextureCache::TryGetSourceRecord(uint64_t key, std::vector<uint8_t>& out)
 }
 
 void idTextureCache::SaveSourceRecordAsync(uint64_t key, const void* data, size_t size) {
-    if (!m_initialized || data == nullptr || size == 0 || size > 64 * 1024) return;
+    if (!m_initialized.load() || data == nullptr || size == 0 || size > 64 * 1024) return;
     const uint8_t* bytes = static_cast<const uint8_t*>(data);
     {
         std::lock_guard<std::mutex> lock(m_sourceMutex);
         auto it = m_sourceRecords.find(key);
         if (it != m_sourceRecords.end() && it->second.size() == size && memcmp(it->second.data(), bytes, size) == 0) {
-            return;    // (on disk already)
+            return;    // (on disk already, or queued)
         }
         m_sourceRecords[key].assign(bytes, bytes + size);
         m_sourceMissing.erase(key);
     }
 
-    if (m_pendingJobs.load(std::memory_order_relaxed) >= m_maxQueueSize.load(std::memory_order_relaxed)) {
-        return;    // (written the next time)
-    }
-
     CacheWriteJob job;
     {
         std::lock_guard<std::mutex> lock(m_indexMutex);
-        if (!m_initialized) return;
+        if (!m_initialized.load()) return;
         job.cachePath = GetSourcePath(key);
     }
     job.tempPath = job.cachePath + ".tmp";
@@ -336,34 +347,14 @@ void idTextureCache::SaveSourceRecordAsync(uint64_t key, const void* data, size_
     job.record.assign(bytes, bytes + size);
 
     {
+        // never dropped: the record above counts as written, a dropped one was never written at all
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        if (m_shutdownRequested.load(std::memory_order_acquire)) return;
+        if (m_shutdownRequested.load(std::memory_order_acquire) || !m_workerRunning) return;
         m_jobQueue.push(std::move(job));
         m_pendingJobs.fetch_add(1, std::memory_order_release);
+        m_jobsQueued++;
     }
     m_queueCV.notify_one();
-}
-
-bool idTextureCache::ValidateCacheFile(const char* path, uint64_t expectedHash,
-                                       int expectedWidth, int expectedHeight,
-                                       int expectedFormat, int expectedMipCount) {
-    idFile* file = fileSystem->OpenFileRead(path);
-    if (!file) return false;
-
-    CacheHeader header;
-    if (file->Read(&header, sizeof(header)) != sizeof(header)) {
-        delete file;
-        return false;
-    }
-    delete file;
-
-    return (memcmp(header.magic, CACHE_MAGIC, 4) == 0 &&
-            header.version == CACHE_VERSION &&
-            header.hash == expectedHash &&
-            (int)header.width == expectedWidth &&
-            (int)header.height == expectedHeight &&
-            (int)header.format == expectedFormat &&
-            (int)header.mipCount == expectedMipCount);
 }
 
 bool idTextureCache::TryGetCachedETC2(const char* textureName,
@@ -382,7 +373,7 @@ bool idTextureCache::TryGetCachedETC2(uint64_t hash, int width, int height, int 
 
     {
         std::lock_guard<std::mutex> lock(m_indexMutex);
-        if (!m_initialized) return false;
+        if (!m_initialized.load()) return false;
 
         auto it = m_entries.find(fileName);
         if (it == m_entries.end()) return false;
@@ -390,10 +381,36 @@ bool idTextureCache::TryGetCachedETC2(uint64_t hash, int width, int height, int 
         it->second.lastAccessTime = time(nullptr);
     }
 
-    struct stat st;
-    if (stat(cachePath.c_str(), &st) != 0) return false;
+    // stdio, one open: the loader's threads read here too (idFileSystem is the main thread's), and the file was
+    // opened three times (stat, the header, the data)
+    FILE* f = fopen(cachePath.c_str(), "rb");
+    if (f == nullptr) {
+        // evicted meanwhile, or removed: the entry goes
+        std::lock_guard<std::mutex> lock(m_indexMutex);
+        auto it = m_entries.find(fileName);
+        if (it != m_entries.end()) {
+            m_currentSizeBytes -= it->second.size;
+            m_entries.erase(it);
+        }
+        return false;
+    }
 
-    if (!ValidateCacheFile(cachePath.c_str(), hash, width, height, format, mipCount)) {
+    CacheHeader header;
+    struct stat st;
+    // the size the header gives must be what follows it: a damaged header never sizes the buffer
+    const bool valid = fread(&header, sizeof(header), 1, f) == 1 &&
+                       fstat(fileno(f), &st) == 0 &&
+                       memcmp(header.magic, CACHE_MAGIC, 4) == 0 &&
+                       header.version == CACHE_VERSION &&
+                       header.hash == hash &&
+                       (int)header.width == width &&
+                       (int)header.height == height &&
+                       (int)header.format == format &&
+                       (int)header.mipCount == mipCount &&
+                       header.dataSize > 0 &&
+                       static_cast<uint64_t>(st.st_size) == sizeof(header) + static_cast<uint64_t>(header.dataSize);
+    if (!valid) {
+        fclose(f);
         remove(cachePath.c_str());
         std::lock_guard<std::mutex> lock(m_indexMutex);
         auto it = m_entries.find(fileName);
@@ -404,21 +421,14 @@ bool idTextureCache::TryGetCachedETC2(uint64_t hash, int width, int height, int 
         return false;
     }
 
-    idFile* file = fileSystem->OpenFileRead(cachePath.c_str());
-    if (!file) return false;
-
-    CacheHeader header;
-    file->Read(&header, sizeof(header));
-    if (outBuffer.size() < header.dataSize)
-    {
+    if (outBuffer.size() < header.dataSize) {
         outBuffer.resize(header.dataSize);
     }
-    auto* buffer = reinterpret_cast<std::byte *>(outBuffer.data());
-    if (file->Read(buffer, header.dataSize) != (int)header.dataSize) {
-        delete file;
+    const bool ok = fread(outBuffer.data(), 1, header.dataSize, f) == header.dataSize;
+    fclose(f);
+    if (!ok) {
         return false;
     }
-    delete file;
     utimes(cachePath.c_str(), nullptr);
     *outSize = header.dataSize;
     return true;
@@ -429,11 +439,7 @@ void idTextureCache::SaveToCacheAsync(const char* textureName,
                                       int width, int height, int format, int mipCount,
                                       const void* etc2Data, size_t etc2Size) {
     (void)textureName;
-    if (!m_initialized) return;
-
-    if (m_pendingJobs.load(std::memory_order_relaxed) >= m_maxQueueSize.load(std::memory_order_relaxed)) {
-        return;
-    }
+    if (!m_initialized.load()) return;
 
     SaveToCacheAsync(ComputeTextureHash(dxtData, dxtSize, width, height, format), width, height, format, mipCount,
                      etc2Data, etc2Size);
@@ -441,11 +447,7 @@ void idTextureCache::SaveToCacheAsync(const char* textureName,
 
 void idTextureCache::SaveToCacheAsync(uint64_t hash, int width, int height, int format, int mipCount,
                                       const void* etc2Data, size_t etc2Size) {
-    if (!m_initialized) return;
-
-    if (m_pendingJobs.load(std::memory_order_relaxed) >= m_maxQueueSize.load(std::memory_order_relaxed)) {
-        return;
-    }
+    if (!m_initialized.load() || etc2Data == nullptr || etc2Size == 0) return;
 
     std::string cachePath = GetCachePath(hash);
     std::string fileName = cachePath.substr(cachePath.find_last_of('/') + 1);
@@ -472,9 +474,18 @@ void idTextureCache::SaveToCacheAsync(uint64_t hash, int width, int height, int 
     job.etc2Size = etc2Size;
 
     {
-        std::lock_guard<std::mutex> lock(m_queueMutex);
+        // The loader's threads make the chains faster than the writer writes them: a full queue dropped them, and
+        // the next start transcoded those again. Now the producer waits for room (64 MB, 16 MB on 32 bit).
+        std::unique_lock<std::mutex> lock(m_queueMutex);
+        if (!WaitForQueueRoom(lock, etc2Size)) {
+            lock.unlock();
+            BufferPool::Instance().Release(buffer, etc2Size);
+            return;
+        }
         m_jobQueue.push(std::move(job));
         m_pendingJobs.fetch_add(1, std::memory_order_release);
+        m_jobsQueued++;
+        m_queuedBytes += etc2Size;
     }
     m_queueCV.notify_one();
 }
@@ -497,10 +508,18 @@ void idTextureCache::WorkerThreadFunc() {
         }
 
         ProcessJob(job);
-        m_pendingJobs.fetch_sub(1, std::memory_order_release);
+
+        {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            m_queuedBytes -= std::min(m_queuedBytes, job.etc2Size);
+            m_pendingJobs.fetch_sub(1, std::memory_order_release);
+            m_jobsDone++;
+        }
+        m_queueSpaceCV.notify_all();
     }
 }
 
+// The writer thread: stdio only (no idFileSystem, no printing), it may still run while exit() destroys the engine
 void idTextureCache::ProcessJob(const CacheWriteJob& job) {
     if (!job.record.empty()) {
         // a source record: not counted, never evicted (a few hundred bytes)
@@ -520,10 +539,14 @@ void idTextureCache::ProcessJob(const CacheWriteJob& job) {
         return;
     }
 
-    idFile* file = fileSystem->OpenFileWrite(job.tempPath.c_str());
-    if (!file) {
-        BufferPool::Instance().Release(job.etc2Data, job.etc2Size);
-        return;
+    const std::string fileName = job.cachePath.substr(job.cachePath.find_last_of('/') + 1);
+    {
+        // two loads of the same data (two threads, or a load before the first one's write) queue it twice
+        std::lock_guard<std::mutex> lock(m_indexMutex);
+        if (m_entries.find(fileName) != m_entries.end()) {
+            BufferPool::Instance().Release(job.etc2Data, job.etc2Size);
+            return;
+        }
     }
 
     CacheHeader header;
@@ -537,32 +560,37 @@ void idTextureCache::ProcessJob(const CacheWriteJob& job) {
     header.timestamp = job.timestamp;
     header.dataSize = (uint32_t)job.etc2Size;
 
-    file->Write(&header, sizeof(header));
-    file->Write(job.etc2Data, job.etc2Size);
-    delete file;
+    bool ok = false;
+    if (FILE* f = fopen(job.tempPath.c_str(), "wb")) {
+        ok = fwrite(&header, sizeof(header), 1, f) == 1 &&
+             fwrite(job.etc2Data, 1, job.etc2Size, f) == job.etc2Size;
+        ok = (fclose(f) == 0) && ok;
+    }
+    BufferPool::Instance().Release(job.etc2Data, job.etc2Size);
 
-    if (rename(job.tempPath.c_str(), job.cachePath.c_str()) != 0) {
+    if (!ok || rename(job.tempPath.c_str(), job.cachePath.c_str()) != 0) {
         remove(job.tempPath.c_str());
-        BufferPool::Instance().Release(job.etc2Data, job.etc2Size);
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(m_indexMutex);
-        std::string fileName = job.cachePath.substr(job.cachePath.find_last_of('/') + 1);
-        CacheEntry entry;
-        entry.filename = job.cachePath;
-        entry.hash = job.hash;
-        entry.size = sizeof(CacheHeader) + job.etc2Size;
-        entry.lastAccessTime = job.timestamp;
-
-        m_entries[fileName] = entry;
-        m_currentSizeBytes += entry.size;
-
-        EvictIfNeeded();
+    std::lock_guard<std::mutex> lock(m_indexMutex);
+    if (!m_initialized.load()) {
+        return;
     }
+    CacheEntry entry;
+    entry.filename = job.cachePath;
+    entry.hash = job.hash;
+    entry.size = sizeof(CacheHeader) + job.etc2Size;
+    entry.lastAccessTime = job.timestamp;
 
-    BufferPool::Instance().Release(job.etc2Data, job.etc2Size);
+    auto it = m_entries.find(fileName);
+    if (it != m_entries.end()) {
+        m_currentSizeBytes -= it->second.size;
+    }
+    m_entries[fileName] = entry;
+    m_currentSizeBytes += entry.size;
+
+    EvictIfNeeded();
 }
 
 void idTextureCache::EvictIfNeeded() {
@@ -602,6 +630,7 @@ bool idTextureCache::TryGetFromRamCache(uint64_t hash, std::vector<uint8_t>& out
         dataSize = it->second->etc2Size;
     }
 
+    // (sized without the lock: an allocation that fails runs the out of memory handler, which clears this cache)
     if (outBuffer.size() < dataSize) {
         outBuffer.resize(dataSize);
     }
@@ -614,6 +643,11 @@ bool idTextureCache::TryGetFromRamCache(uint64_t hash, std::vector<uint8_t>& out
         if (it == m_ramCacheIndex.end()) return false;
 
         auto& entry = *it->second;
+        // Evicted and saved again between the two locks: its size is the one to copy. The first lookup's was
+        // copied out of the new entry's buffer, past its end when that one was smaller.
+        if (entry.etc2Size > outBuffer.size()) return false;
+        dataSize = entry.etc2Size;
+
         m_ramCacheList.splice(m_ramCacheList.begin(), m_ramCacheList, it->second);
 
         static thread_local uint64_t accessCounter = 0;
@@ -693,8 +727,9 @@ bool idTextureCache::TryClearRamCache() {
     if (!lock.owns_lock() || m_ramCacheList.empty()) {
         return false;
     }
+    // straight back to the system: Release takes a lock of the pool, which the failed allocation's thread may hold
     for (auto& entry : m_ramCacheList) {
-        BufferPool::Instance().Release(entry.etc2Data, entry.etc2Size);
+        BufferPool::Instance().Free(entry.etc2Data, entry.etc2Size);
     }
     m_ramCacheList.clear();
     m_ramCacheIndex.clear();

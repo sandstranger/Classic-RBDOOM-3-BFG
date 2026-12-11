@@ -62,6 +62,13 @@ struct CacheWriteJob {
     std::vector<uint8_t> record;    // not empty: a source record (its key in hash), no texture data
 };
 
+/*
+The ETC2 cache of the texture loads (Image_GL.cpp), used by the thread with the GL context and by the image loader's
+threads at once: every member is under its lock, the files are read and written with stdio (idFileSystem is the main
+thread's). The one instance is never destroyed: exit() runs no destructor of it, nor of the buffer pool, while the
+writer thread, a loader thread or the java side's thread (ClearRamCache) may still use them - the pool destroyed
+first freed the buffers of the RAM cache and of the writes under them.
+*/
 class idTextureCache {
 public:
     static idTextureCache& Instance();
@@ -93,6 +100,8 @@ public:
     void SaveSourceRecordAsync(uint64_t key, const void* data, size_t size);
 
     size_t GetPendingJobsCount() const { return m_pendingJobs.load(); }
+    // waits for the writes queued so far (not for those queued meanwhile: the loader's threads may queue writes for
+    // as long as a level loads, the java side's thread flushes); returns at once when no writer runs
     void Flush();
 
     bool TryGetFromRamCache(uint64_t hash,
@@ -109,14 +118,13 @@ public:
 
 private:
     idTextureCache() = default;
-    ~idTextureCache();
+    ~idTextureCache() = default;    // (never called, see above)
 
     std::string GetCachePath(uint64_t hash);
     std::string GetSourcePath(uint64_t key);    // m_indexMutex held
-    bool ValidateCacheFile(const char* path, uint64_t expectedHash,
-                           int expectedWidth, int expectedHeight,
-                           int expectedFormat, int expectedMipCount);
 
+    // the queue's lock held: room for a write of 'bytes' (the producers wait for the writer instead of dropping it)
+    bool WaitForQueueRoom(std::unique_lock<std::mutex>& lock, size_t bytes);
     void WorkerThreadFunc();
     void ProcessJob(const CacheWriteJob& job);
     void EvictIfNeeded();
@@ -126,15 +134,24 @@ private:
     uint64_t m_currentSizeBytes = 0;
     std::unordered_map<std::string, CacheEntry> m_entries;
     std::mutex m_indexMutex;
-    bool m_initialized = false;
+    std::atomic<bool> m_initialized{false};
 
     std::mutex m_queueMutex;
     std::condition_variable m_queueCV;
+    std::condition_variable m_queueSpaceCV;     // the writer took a job: room in the queue, or no more pending
     std::queue<CacheWriteJob> m_jobQueue;
     std::thread m_workerThread;
+    bool m_workerRunning = false;               // (m_queueMutex)
     std::atomic<bool> m_shutdownRequested{false};
     std::atomic<size_t> m_pendingJobs{0};
-    std::atomic<size_t> m_maxQueueSize{64};
+    size_t m_queuedBytes = 0;                   // the texture data of the queued and running writes (m_queueMutex)
+    uint64_t m_jobsQueued = 0;                  // every write queued, and done (m_queueMutex): Flush's tickets
+    uint64_t m_jobsDone = 0;
+#if defined( ID_LOW_MEMORY )
+    static constexpr size_t MAX_QUEUED_BYTES = 16 * 1024 * 1024;
+#else
+    static constexpr size_t MAX_QUEUED_BYTES = 64 * 1024 * 1024;
+#endif
 
     // the source records read or written in this run, the keys found to have none
     std::mutex m_sourceMutex;

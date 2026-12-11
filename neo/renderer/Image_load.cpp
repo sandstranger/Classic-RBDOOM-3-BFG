@@ -31,6 +31,7 @@ If you have questions concerning this license or the applicable additional terms
 
 #pragma hdrstop
 #include "precompiled.h"
+#include <memory>
 
 #include "framework/Common_local.h"
 #include "RenderCommon.h"
@@ -341,6 +342,15 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 	//	return;
 	//}
 
+#if defined( ANDROID )
+	// a load of LoadLevelImages still on the image loader's threads: finished now
+	if( pendingLoad != nullptr )
+	{
+		FinishPendingLoad();
+		return;
+	}
+#endif
+
 	// this is the ONLY place generatorFunction will ever be called
 	if (generatorFunction)
 	{
@@ -400,7 +410,9 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 	}
 #endif
 	
-	idBinaryImage im(generatedName);
+	// (on the heap: on Android the image loader's threads transcode its levels after this returns, see QueueLevelUploads)
+	std::unique_ptr< idBinaryImage > binaryImage( new idBinaryImage( generatedName ) );
+	idBinaryImage& im = *binaryImage;
 	binaryFileTime = im.LoadFromGeneratedFile(sourceFileTime);
 
 	//GK: Load hack. If it fails to find generated file with the file extension (jpg, png) remove it and try again
@@ -645,7 +657,10 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 	{
 		sourceKey = 0;
 	}
-#endif
+	// the levels' ETC2 work on the image loader's threads, the uploads after it (FinishPendingLoad, which ends the
+	// record): at once, or later for LoadLevelImages
+	QueueLevelUploads( binaryImage.release(), mipmapsToSkip );
+#else
 	for( int i = 0; i < im.NumImages(); i++ )
 	{
         if (i < mipmapsToSkip){
@@ -656,8 +671,6 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 		const byte* data = im.GetImageData( i );
 		SubImageUpload( img.level, mipmapsToSkip, 0, 0, img.destZ, img.width, img.height, data );
 	}
-#if defined( ANDROID )
-	EndSourceRecord();
 #endif
 }
 

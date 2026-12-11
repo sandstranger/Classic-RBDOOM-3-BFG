@@ -36,6 +36,13 @@ If you have questions concerning this license or the applicable additional terms
 #include <string>
 #include <cstring>
 #include <vector>
+#include <deque>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <algorithm>
+#include <pthread.h>
 #include "../TextureCache.h"
 
 #endif
@@ -70,9 +77,9 @@ static std::atomic<bool> g_enableTexturesShrinking(false);
 std::atomic<bool> g_enableTextureCache(false);
 static std::mutex g_textureCacheDirMutex;
 static std::string g_pathToTextureCacheDir;
+// SubImageUpload's (the GL thread's, imageMutex): the image loader's threads have their own
 static std::vector<uint8_t> s_decodeBuffer;
 static std::vector<uint8_t> s_etc2Buffer;
-static std::vector<uint8_t> s_etc2CacheBuffer;
 static std::mutex imageMutex;
 
 /*
@@ -501,7 +508,13 @@ void idImage::Bind() {
     RENDERLOG_PRINTF("idImage::Bind( %s )\n", GetName());
 
 
-    if (!IsLoaded()) {
+#if ANDROID
+    // (a load of LoadLevelImages still on the image loader's threads is finished first)
+    const bool needsLoad = !IsLoaded() || pendingLoad != nullptr;
+#else
+    const bool needsLoad = !IsLoaded();
+#endif
+    if (needsLoad) {
         ActuallyLoadImage(true);
     }
 
@@ -718,6 +731,646 @@ void idImage::CopyDepthbuffer(int x, int y, int imageWidth, int imageHeight) {
 }
 
 /*
+================================================================================================
+Level uploads and the image loader's threads
+
+A SubImageUpload is described (idImageLevelUpload, on the GL thread: what its work needs of the image is copied into
+it), its CPU work is done - the hashes and the ETC2 cache, the DXT decode, the ETC2 compression, the chain a source
+record names read from the cache - and it is uploaded on the GL thread (CommitLevelUpload).
+
+SubImageUpload does all of it at once on its thread, in the shared buffers (imageMutex). The loads of files
+(ActuallyLoadImage, UploadBySource) leave the work to the loader's threads: the file is read and the texture
+allocated on the GL thread, the levels are transcoded on all the loader's threads at once, the uploads follow on the
+GL thread (FinishPendingLoad). LoadLevelImages keeps several loads in flight (idImageLoadBatch): the next file is read
+while the levels of the ones before it are transcoded - all of that was the GL thread's, one level after the other.
+
+The loader's threads touch no idImage, no GL and no idFileSystem (the texture cache reads and writes with stdio).
+The pool is never destroyed: exit() runs no destructor of it, see idTextureCache.
+================================================================================================
+*/
+
+enum levelWork_t {
+    LEVEL_RAW,              // the data as it is (glTexSubImage2D)
+    LEVEL_COMPRESSED,       // DXT on a GPU with S3TC (glCompressedTexSubImage2D)
+    LEVEL_DXT_TO_ETC2,      // DXT decoded and compressed to ETC2, or the cache's chain of it
+    LEVEL_RGBA_TO_ETC2,     // RGBA, XRGB or 565 compressed to ETC2, or the cache's chain of it
+    LEVEL_SOURCE_CHAIN      // a chain a source record names, from the cache (UploadBySource)
+};
+
+struct idImageLevelUpload {
+    levelWork_t work = LEVEL_RAW;
+    GLenum target = GL_TEXTURE_2D;
+    GLenum uploadTarget = GL_TEXTURE_2D;
+    int gpuMipLevel = 0;
+    int x = 0;
+    int y = 0;
+    int z = 0;
+    int width = 0;
+    int height = 0;
+    int pixelPitch = 0;
+    const void *pic = nullptr;
+    size_t compressedSize = 0;          // DXT: the level's blocks
+    // the image's state then
+    textureFormat_t format = FMT_NONE;
+    textureColor_t colorFormat = CFM_DEFAULT;
+    textureUsage_t usage = TD_DEFAULT;
+    GLenum internalFormat = 0;
+    GLenum dataFormat = 0;
+    GLenum dataType = 0;
+    bool useCache = false;              // R_TextureCacheEnabled, asked on the GL thread (its first call starts the cache)
+    // LEVEL_SOURCE_CHAIN: the record's level
+    uint64_t sourceHash = 0;
+    size_t sourceSize = 0;
+    // the ETC2 work's result: the chain to upload and its key in the cache (0: none, the level is not recorded)
+    const uint8_t *chainData = nullptr;
+    size_t chainSize = 0;
+    GLenum chainFormat = 0;
+    uint64_t chainHash = 0;
+    bool failed = false;                // LEVEL_SOURCE_CHAIN: the chain is gone
+};
+
+static inline bool R_LevelNeedsWork(const idImageLevelUpload &level) {
+    return level.work == LEVEL_DXT_TO_ETC2 || level.work == LEVEL_RGBA_TO_ETC2 || level.work == LEVEL_SOURCE_CHAIN;
+}
+
+/*
+========================
+idImage::DescribeLevelUpload
+========================
+*/
+void idImage::DescribeLevelUpload(idImageLevelUpload &level, int gpuMipLevel, int x, int y, int z, int width,
+                                  int height, const void *pic, int pixelPitch) const {
+    level.gpuMipLevel = gpuMipLevel;
+    level.x = x;
+    level.y = y;
+    level.z = z;
+    level.pic = pic;
+    level.pixelPitch = pixelPitch;
+    level.format = opts.format;
+    level.colorFormat = opts.colorFormat;
+    level.usage = usage;
+    level.internalFormat = internalFormat;
+    level.dataFormat = dataFormat;
+    level.dataType = dataType;
+
+    const bool isDXT = (opts.format == FMT_DXT1 || opts.format == FMT_DXT5);
+#if ANDROID
+    const bool isForcedEtc2 = IsForcedEtc2Format(opts.format, usage, opts.isRenderTarget, cubeFiles);
+#else
+    const bool isForcedEtc2 = false;
+#endif
+
+    if (isDXT) {
+        assert(!(x & 3) && !(y & 3));
+
+        const int quadW = (width + 3) & ~3;
+        const int quadH = (height + 3) & ~3;
+        level.compressedSize = static_cast<size_t>(quadW) * quadH * BitsForFormat(opts.format) / 8;
+
+        if (x + width > opts.width) {
+            width = opts.width - x;
+        }
+        if (y + height > opts.height) {
+            height = opts.height - y;
+        }
+#if ANDROID
+        level.work = glConfig.textureCompressionAvailable ? LEVEL_COMPRESSED : LEVEL_DXT_TO_ETC2;
+#else
+        level.work = LEVEL_COMPRESSED;
+#endif
+    } else if (isForcedEtc2) {
+        assert(!(x & 3) && !(y & 3));
+
+        if (x + width > opts.width) {
+            width = opts.width - x;
+        }
+        if (y + height > opts.height) {
+            height = opts.height - y;
+        }
+        level.work = LEVEL_RGBA_TO_ETC2;
+    } else {
+        assert(x + width <= opts.width && y + height <= opts.height);
+        level.work = LEVEL_RAW;
+    }
+    level.width = width;
+    level.height = height;
+
+    if (opts.textureType == TT_2D) {
+        level.target = level.uploadTarget = GL_TEXTURE_2D;
+    } else if (opts.textureType == TT_CUBIC) {
+        level.target = GL_TEXTURE_CUBE_MAP;
+        level.uploadTarget = GL_TEXTURE_CUBE_MAP_POSITIVE_X + z;
+    } else {
+        assert(!"invalid opts.textureType");
+        level.target = level.uploadTarget = GL_TEXTURE_2D;
+    }
+#if ANDROID
+    level.useCache = (level.work == LEVEL_DXT_TO_ETC2 || level.work == LEVEL_RGBA_TO_ETC2) && R_TextureCacheEnabled();
+#endif
+}
+
+/*
+========================
+idImage::CommitLevelUpload
+
+The GL thread, imageMutex held.
+========================
+*/
+void idImage::CommitLevelUpload(const idImageLevelUpload &level) {
+    R_DirectBindTexture(level.target, texnum);
+
+    if (level.pixelPitch != 0) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, level.pixelPitch);
+    }
+#if !defined(USE_GLES3) && !ANDROID
+    if (level.format == FMT_RGB565) {
+        glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_TRUE);
+    }
+#endif
+
+    bool recorded = false;
+    switch (level.work) {
+        case LEVEL_COMPRESSED:
+            glCompressedTexSubImage2D(level.uploadTarget, level.gpuMipLevel, level.x, level.y, level.width,
+                                      level.height, level.internalFormat, static_cast<GLsizei>(level.compressedSize),
+                                      level.pic);
+            break;
+
+        case LEVEL_DXT_TO_ETC2:
+        case LEVEL_RGBA_TO_ETC2:
+        case LEVEL_SOURCE_CHAIN:
+            // the level has its logical size (glTexStorage), the chain whole blocks: GLES 3 takes a size that is
+            // no multiple of 4 when the update reaches the edge of the level
+            glCompressedTexSubImage2D(level.uploadTarget, level.gpuMipLevel, level.x, level.y, level.width,
+                                      level.height, level.chainFormat, static_cast<GLsizei>(level.chainSize),
+                                      level.chainData);
+#if ANDROID
+            // ETC2 by source: this upload into the record of the load (BeginSourceRecord), its chain in the cache
+            if (sourceRecorder != nullptr && level.chainHash != 0) {
+                idImageSourceLevel record;
+                memset(&record, 0, sizeof(record));
+                record.hash = level.chainHash;
+                record.size = static_cast<uint32_t>(level.chainSize);
+                record.format = static_cast<uint32_t>(level.chainFormat);
+                record.gpuMipLevel = level.gpuMipLevel;
+                record.x = level.x;
+                record.y = level.y;
+                record.z = level.z;
+                record.width = level.width;
+                record.height = level.height;
+                sourceRecorder->levels.push_back(record);
+                recorded = true;
+            }
+#endif
+            break;
+
+        default: {
+            const int unpackAlignment = level.width * BitsForFormat(level.format) / 8;
+            glPixelStorei(GL_UNPACK_ALIGNMENT, ((unpackAlignment & 3) == 0) ? 4 : 1);
+            glTexSubImage2D(level.uploadTarget, level.gpuMipLevel, level.x, level.y, level.width, level.height,
+                            level.dataFormat, level.dataType, level.pic);
+            break;
+        }
+    }
+
+#if !defined(USE_GLES3) && !ANDROID
+    if (level.format == FMT_RGB565) {
+        glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_FALSE);
+    }
+#endif
+    if (level.pixelPitch != 0) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    }
+#if ANDROID
+    if (sourceRecorder != nullptr && !recorded) {
+        sourceRecorder->complete = false;    // (an upload not from the ETC2 cache: the file's data is needed again)
+    }
+#else
+    (void)recorded;
+#endif
+}
+
+#if ANDROID
+/*
+========================
+R_TranscodeLevel
+
+The CPU work of a level, on any thread: 'decode' is that thread's scratch, 'out' the buffer of the chain.
+========================
+*/
+static void R_TranscodeLevel(idImageLevelUpload &level, std::vector<uint8_t> &decode, std::vector<uint8_t> &out) {
+    idTextureCache &cache = idTextureCache::Instance();
+    const int width = level.width;
+    const int height = level.height;
+
+    if (level.work == LEVEL_SOURCE_CHAIN) {
+        size_t size = 0;
+        bool found = cache.TryGetFromRamCache(level.sourceHash, out, &size) && size == level.sourceSize;
+        if (!found) {
+            found = cache.TryGetCachedETC2(level.sourceHash, width, height, level.chainFormat, level.gpuMipLevel, out,
+                                           &size) && size == level.sourceSize;
+            if (found) {
+                cache.SaveToRamCache(level.sourceHash, out.data(), size, width, height, level.chainFormat);
+            }
+        }
+        level.failed = !found;
+        level.chainData = out.data();
+        level.chainSize = size;
+        level.chainHash = level.sourceHash;
+        return;
+    }
+
+    // what AllocImage gave the texture: R_Etc2FormatForDxt of a DXT image, the RGBA ETC2 of a forced one
+    const GLenum etc2Format = level.internalFormat;
+    const bool fromDxt = (level.work == LEVEL_DXT_TO_ETC2);
+    const size_t paddedWidth = ((static_cast<size_t>(width) + 3) / 4) * 4;
+    const size_t paddedHeight = ((static_cast<size_t>(height) + 3) / 4) * 4;
+    const size_t blocks = (paddedWidth / 4) * (paddedHeight / 4);
+    const size_t etc2Size = blocks * R_Etc2BlockBytes(etc2Format);
+
+    uint64_t hash = 0;
+    size_t size = 0;
+    bool hit = false;
+    if (level.useCache) {
+        if (fromDxt) {
+            hash = ComputeTextureHash(level.pic, level.compressedSize, width, height, etc2Format);
+            if ((width & 3) || (height & 3)) {
+                hash ^= DXT_PADDED_LEVEL_KEY;
+            }
+        } else {
+            const size_t rawSourceSize = static_cast<size_t>(width) * height * ((level.format == FMT_RGB565) ? 2 : 4);
+            hash = ComputeTextureHash(level.pic, rawSourceSize, width, height, etc2Format);
+        }
+        // (a chain of another size is none of this level: it is made again)
+        hit = cache.TryGetFromRamCache(hash, out, &size) && size == etc2Size;
+        if (!hit) {
+            hit = cache.TryGetCachedETC2(hash, width, height, etc2Format, level.gpuMipLevel, out, &size) &&
+                  size == etc2Size;
+            if (hit) {
+                cache.SaveToRamCache(hash, out.data(), size, width, height, etc2Format);
+            }
+        }
+    }
+
+    if (!hit) {
+        const size_t decodeSize = paddedWidth * paddedHeight * 4;
+        if (decode.size() < decodeSize) {
+            decode.resize(decodeSize);
+        }
+        uint8_t *dpic = decode.data();
+
+        if (fromDxt) {
+            // The level's blocks decoded into rows of whole blocks (paddedWidth): the decoder writes each 4x4 block at
+            // the stride it is given, etcpak reads them at the stride it is given. With the level's own width (no
+            // multiple of 4: the mips below 4 pixels, the sizes that are not) the blocks wrapped into the wrong rows
+            // and the 1x1 and 2x2 mips were read as garbage.
+            const byte *src = static_cast<const byte *>(level.pic);
+            const int decodeWidth = static_cast<int>(paddedWidth);
+            const int decodeHeight = static_cast<int>(paddedHeight);
+            idDxtDecoder decoder;
+            if (level.format == FMT_DXT1) {
+                decoder.DecompressImageDXT1(src, dpic, decodeWidth, decodeHeight);
+            } else if (level.colorFormat == CFM_YCOCG_DXT5) {
+                decoder.DecompressYCoCgDXT5(src, dpic, decodeWidth, decodeHeight);
+            } else if (level.colorFormat == CFM_NORMAL_DXT5) {
+                decoder.DecompressNormalMapDXT5Renormalize(src, dpic, decodeWidth, decodeHeight);
+            } else {
+                decoder.DecompressImageDXT5(src, dpic, decodeWidth, decodeHeight);
+            }
+        } else {
+            ConvertRawToRgba(level.pic, dpic, level.dataFormat, level.dataType, width, height, level.pixelPitch);
+            if (level.usage == TD_SPECULAR) {
+                ZeroAlphaChannel(dpic, static_cast<size_t>(width) * height);
+            }
+            // every byte of the decode buffer is written here, no memset first
+            R_PadRgbaToBlocks(dpic, width, height, static_cast<int>(paddedWidth), static_cast<int>(paddedHeight));
+        }
+        SwapRB_NEON(dpic, paddedWidth * paddedHeight);
+
+        if (out.size() < etc2Size) {
+            out.resize(etc2Size);
+        }
+        // (etcpak's width is the rows' stride, the padded one: it reads the blocks 4 rows at a time)
+        if (etc2Format == GL_COMPRESSED_RGB8_ETC2) {
+            CompressEtc2Rgb(reinterpret_cast<const uint32_t *>(dpic), reinterpret_cast<uint64_t *>(out.data()),
+                            static_cast<uint32_t>(blocks), paddedWidth, true);
+        } else {
+            CompressEtc2Rgba(reinterpret_cast<const uint32_t *>(dpic), reinterpret_cast<uint64_t *>(out.data()),
+                             static_cast<uint32_t>(blocks), paddedWidth, true);
+        }
+        size = etc2Size;
+
+        if (level.useCache && hash != 0) {
+            cache.SaveToRamCache(hash, out.data(), size, width, height, etc2Format);
+            cache.SaveToCacheAsync(hash, width, height, etc2Format, level.gpuMipLevel, out.data(), size);
+        }
+    }
+
+    level.chainData = out.data();
+    level.chainSize = size;
+    level.chainFormat = etc2Format;
+    level.chainHash = hash;
+}
+
+// A load whose levels are on the loader's threads (idImage::pendingLoad)
+struct idImagePendingLoad {
+    idImage *image = nullptr;
+    bool bySource = false;
+    idBinaryImage *binary = nullptr;                // the file's data the levels point into
+    std::vector<idImageLevelUpload> levels;
+    std::vector<std::vector<uint8_t>> chains;       // the levels' ETC2
+    std::atomic<int> remaining{0};                  // the levels still on the loader's threads
+    std::atomic<bool> failed{false};                // by source: a chain of the record is gone
+    size_t bytes = 0;                               // what it holds, for idImageLoadBatch
+    idImageSourceHeader header;                     // by source: the record
+    uint64_t startUs = 0;
+
+    ~idImagePendingLoad() {
+        delete binary;
+    }
+};
+
+// The loader's threads: one fewer than the cores, at most 4 (2 in a 32 bit process, each keeps a scratch of its
+// biggest level until it idles: 16 MB for 2048x2048)
+class idImageLoadPool {
+public:
+    static idImageLoadPool &Get() {
+        static idImageLoadPool *pool = new idImageLoadPool();    // (never destroyed, see above)
+        return *pool;
+    }
+
+    void Submit(idImagePendingLoad *load) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (int i = 0; i < static_cast<int>(load->levels.size()); i++) {
+                if (R_LevelNeedsWork(load->levels[i])) {
+                    tasks.push_back({load, i});
+                }
+            }
+        }
+        taskCv.notify_all();
+    }
+
+    void Wait(const idImagePendingLoad *load) {
+        std::unique_lock<std::mutex> lock(mutex);
+        doneCv.wait(lock, [load]() { return load->remaining.load(std::memory_order_acquire) == 0; });
+    }
+
+    // until 'done' is true, checked under the lock after each level the threads finish
+    template<typename Done>
+    void WaitUntil(Done done) {
+        std::unique_lock<std::mutex> lock(mutex);
+        doneCv.wait(lock, done);
+    }
+
+private:
+    idImageLoadPool() {
+        unsigned cores = std::thread::hardware_concurrency();
+        if (cores == 0) {
+            cores = 4;
+        }
+#if defined( ID_LOW_MEMORY )
+        const unsigned maxThreads = 2;
+#else
+        const unsigned maxThreads = 4;
+#endif
+        const unsigned count = std::max(1u, std::min(maxThreads, cores - 1));
+        for (unsigned i = 0; i < count; i++) {
+            std::thread thread(&idImageLoadPool::Worker, this);
+            pthread_setname_np(thread.native_handle(), "ImageLoader");
+            thread.detach();
+        }
+    }
+
+    void Worker() {
+        std::vector<uint8_t> decode;    // this thread's scratch
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            if (tasks.empty() &&
+                !taskCv.wait_for(lock, std::chrono::seconds(2), [this]() { return !tasks.empty(); })) {
+                // idle: the scratch back, then asleep until there is work
+                std::vector<uint8_t>().swap(decode);
+                taskCv.wait(lock, [this]() { return !tasks.empty(); });
+            }
+            const task_t task = tasks.front();
+            tasks.pop_front();
+            lock.unlock();
+
+            idImagePendingLoad *load = task.load;
+            idImageLevelUpload &level = load->levels[task.level];
+            if (level.work != LEVEL_SOURCE_CHAIN || !load->failed.load(std::memory_order_relaxed)) {
+                R_TranscodeLevel(level, decode, load->chains[task.level]);
+                if (level.failed) {
+                    load->failed.store(true, std::memory_order_relaxed);
+                }
+            }
+
+            lock.lock();
+            // (under the lock, as the waiters check it: no wakeup is lost)
+            if (load->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                doneCv.notify_all();
+            }
+        }
+    }
+
+    struct task_t {
+        idImagePendingLoad *load;
+        int level;
+    };
+    std::mutex mutex;
+    std::condition_variable taskCv;
+    std::condition_variable doneCv;
+    std::deque<task_t> tasks;
+};
+
+// idImageLoadBatch's ActuallyLoadImage: the load of that image is left to the batch (the GL thread's). Only that
+// image's: a frame of the load screen drawn meanwhile (the binarize pacifier) may load another, finished at once.
+static idImage *s_queueFor = nullptr;
+static idImagePendingLoad *s_queuedLoad = nullptr;
+
+/*
+========================
+idImage::QueueLevelUploads
+
+ActuallyLoadImage's levels, the texture allocated: their work on the loader's threads, the uploads after it.
+========================
+*/
+void idImage::QueueLevelUploads(idBinaryImage *binary, int mipmapsToSkip) {
+    idImagePendingLoad *load = new idImagePendingLoad;
+    load->image = this;
+    load->binary = binary;
+    for (int i = 0; i < binary->NumImages(); i++) {
+        if (i < mipmapsToSkip) {
+            continue;
+        }
+        const bimageImage_t &img = binary->GetImageHeader(i);
+        if (img.level < mipmapsToSkip) {
+            continue;    // (SubImageUpload's own test)
+        }
+        idImageLevelUpload level;
+        DescribeLevelUpload(level, img.level - mipmapsToSkip, 0, 0, img.destZ, img.width, img.height,
+                            binary->GetImageData(i), 0);
+        load->bytes += static_cast<size_t>(img.dataSize);
+        if (R_LevelNeedsWork(level)) {
+            load->bytes += static_cast<size_t>(img.dataSize) * 2;    // its chain (RGBA ETC2 of DXT1 is twice the size)
+        }
+        load->levels.push_back(level);
+    }
+    RunLoad(load);
+}
+
+/*
+========================
+idImage::RunLoad
+========================
+*/
+void idImage::RunLoad(idImagePendingLoad *load) {
+    int work = 0;
+    for (const idImageLevelUpload &level : load->levels) {
+        if (R_LevelNeedsWork(level)) {
+            work++;
+        }
+    }
+    load->chains.resize(load->levels.size());
+    load->remaining.store(work, std::memory_order_release);
+    pendingLoad = load;
+
+    if (work > 0) {
+        idImageLoadPool::Get().Submit(load);
+        if (s_queueFor == this && s_queuedLoad == nullptr) {
+            s_queuedLoad = load;    // idImageLoadBatch finishes it
+            return;
+        }
+    }
+    FinishPendingLoad();
+}
+
+/*
+========================
+idImage::FinishPendingLoad
+========================
+*/
+void idImage::FinishPendingLoad() {
+    idImagePendingLoad *load = pendingLoad;
+    if (load == nullptr) {
+        return;
+    }
+    pendingLoad = nullptr;
+    idImageLoadPool::Get().Wait(load);
+
+    if (load->bySource) {
+        const bool taken = !load->failed.load(std::memory_order_acquire) && FinishBySource(*load);
+        delete load;
+        if (!taken) {
+            // a chain of the record is gone (evicted, the cache emptied) or the record no longer fits the image:
+            // the load from the file, which records it again
+            idImage *const queueFor = s_queueFor;
+            s_queueFor = nullptr;
+            skipSourceOnce = true;
+            ActuallyLoadImage(false);
+            s_queueFor = queueFor;
+        }
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(imageMutex);
+        for (const idImageLevelUpload &level : load->levels) {
+            CommitLevelUpload(level);
+        }
+    }
+    EndSourceRecord();
+    delete load;
+}
+
+/*
+========================
+idImage::CancelPendingLoad
+========================
+*/
+void idImage::CancelPendingLoad() {
+    idImagePendingLoad *load = pendingLoad;
+    if (load == nullptr) {
+        return;
+    }
+    pendingLoad = nullptr;
+    idImageLoadPool::Get().Wait(load);    // (its levels point into it)
+    delete load;
+    delete sourceRecorder;
+    sourceRecorder = nullptr;
+    sourceKey = 0;
+}
+
+/*
+========================
+idImageLoadBatch
+========================
+*/
+void idImageLoadBatch::Load(idImage *image) {
+#if defined( ID_LOW_MEMORY )
+    static const size_t MAX_BYTES = 24 * 1024 * 1024;    // (a 32 bit process: its address space)
+#else
+    static const size_t MAX_BYTES = 128 * 1024 * 1024;
+#endif
+    static const int MAX_LOADS = 32;
+
+    // room: the loads in flight hold their files' data and their chains
+    while (inFlight.Num() > 0 && (inFlightBytes >= MAX_BYTES || inFlight.Num() >= MAX_LOADS)) {
+        FinishDone(true);
+    }
+
+    s_queueFor = image;
+    s_queuedLoad = nullptr;
+    image->ActuallyLoadImage(false);
+    s_queueFor = nullptr;
+    idImagePendingLoad *load = s_queuedLoad;
+    s_queuedLoad = nullptr;
+    if (load != nullptr && image->pendingLoad == load) {
+        inFlight_t entry;
+        entry.image = image;
+        entry.bytes = load->bytes;
+        inFlight.Append(entry);
+        inFlightBytes += load->bytes;
+    }
+
+    FinishDone(false);
+}
+
+void idImageLoadBatch::FinishDone(bool waitForOne) {
+    if (waitForOne && inFlight.Num() > 0) {
+        idImageLoadPool::Get().WaitUntil([this]() {
+            for (int i = 0; i < inFlight.Num(); i++) {
+                const idImagePendingLoad *load = inFlight[i].image->pendingLoad;
+                if (load == nullptr || load->remaining.load(std::memory_order_acquire) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    for (int i = 0; i < inFlight.Num();) {
+        idImage *image = inFlight[i].image;
+        const idImagePendingLoad *load = image->pendingLoad;
+        if (load != nullptr && load->remaining.load(std::memory_order_acquire) != 0) {
+            i++;
+            continue;
+        }
+        inFlightBytes -= (inFlight[i].bytes < inFlightBytes) ? inFlight[i].bytes : inFlightBytes;
+        inFlight.RemoveIndexFast(i);
+        // (none when it was finished meanwhile: bound by a frame of the load screen)
+        image->FinishPendingLoad();
+    }
+}
+
+void idImageLoadBatch::Finish() {
+    while (inFlight.Num() > 0) {
+        FinishDone(true);
+    }
+}
+#endif
+
+/*
 ========================
 idImage::SubImageUpload
 ========================
@@ -732,381 +1385,15 @@ void idImage::SubImageUpload(int mipLevel, int mipLevelToSkip, int x, int y, int
     assert(x >= 0 && y >= 0 && mipLevel >= 0 && width >= 0 && height >= 0 &&
            mipLevel < opts.numLevels);
     std::lock_guard<std::mutex> lock(imageMutex);
-    int compressedSize = 0;
-    const int gpuMipLevel = mipLevel - mipLevelToSkip;
+    idImageLevelUpload level;
+    DescribeLevelUpload(level, mipLevel - mipLevelToSkip, x, y, z, width, height, pic, pixelPitch);
 #if ANDROID
-    // ETC2 by source: this upload into the record of the load (BeginSourceRecord), its chain in the cache
-    bool sourceRecorded = false;
-    auto recordSource = [&](GLenum format, uint64_t chainHash, size_t chainSize) {
-        if (sourceRecorder != nullptr && chainHash != 0) {
-            idImageSourceLevel level;
-            memset(&level, 0, sizeof(level));
-            level.hash = chainHash;
-            level.size = static_cast<uint32_t>(chainSize);
-            level.format = static_cast<uint32_t>(format);
-            level.gpuMipLevel = gpuMipLevel;
-            level.x = x;
-            level.y = y;
-            level.z = z;
-            level.width = width;
-            level.height = height;
-            sourceRecorder->levels.push_back(level);
-            sourceRecorded = true;
-        }
-    };
-#endif
-
-    const bool isDXT = (opts.format == FMT_DXT1 || opts.format == FMT_DXT5);
-#if ANDROID
-    const bool isForcedEtc2 = IsForcedEtc2Format(opts.format, usage, opts.isRenderTarget,
-                                                 cubeFiles);
-#else
-    const bool isForcedEtc2 = false;
-#endif
-
-    if (isDXT) {
-        assert(!(x & 3) && !(y & 3));
-
-        int quadW = (width + 3) & ~3;
-        int quadH = (height + 3) & ~3;
-        compressedSize = quadW * quadH * BitsForFormat(opts.format) / 8;
-
-#ifdef _DEBUG
-        int padW = (opts.width + 3) & ~3;
-        int padH = (opts.height + 3) & ~3;
-#endif
-
-        assert(x + width <= padW && y + height <= padH);
-
-        if (x + width > opts.width) {
-            width = opts.width - x;
-        }
-        if (y + height > opts.height) {
-            height = opts.height - y;
-        }
-    }
-#if ANDROID
-    else if (isForcedEtc2) {
-
-
-        assert(!(x & 3) && !(y & 3));
-
-        if (x + width > opts.width) {
-            width = opts.width - x;
-        }
-        if (y + height > opts.height) {
-            height = opts.height - y;
-        }
+    if (R_LevelNeedsWork(level)) {
+        // all of it on this thread, in the shared buffers (imageMutex)
+        R_TranscodeLevel(level, s_decodeBuffer, s_etc2Buffer);
     }
 #endif
-    else {
-        assert(x + width <= opts.width && y + height <= opts.height);
-    }
-
-    int target;
-    int uploadTarget;
-
-    if (opts.textureType == TT_2D) {
-        target = uploadTarget = GL_TEXTURE_2D;
-    } else if (opts.textureType == TT_CUBIC) {
-        target = GL_TEXTURE_CUBE_MAP;
-        uploadTarget = GL_TEXTURE_CUBE_MAP_POSITIVE_X + z;
-    } else {
-        assert(!"invalid opts.textureType");
-        target = uploadTarget = GL_TEXTURE_2D;
-    }
-
-    R_DirectBindTexture(target, texnum);
-
-    if (pixelPitch != 0) {
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, pixelPitch);
-    }
-
-    if (opts.format == FMT_RGB565) {
-#if !defined(USE_GLES3) && !ANDROID
-        glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_TRUE);
-#endif
-    }
-
-    if (isDXT) {
-#ifdef ANDROID
-        if (!glConfig.textureCompressionAvailable) {
-            const size_t dxtWidth = ((static_cast<size_t>(width) + 3) / 4) * 4;
-            const size_t dxtHeight = ((static_cast<size_t>(height) + 3) / 4) * 4;
-            bool cacheHit = false;
-            uint64_t hash = 0;
-            // what AllocImage gave the texture, see R_Etc2FormatForDxt
-            const GLenum etc2Format = static_cast<GLenum>(internalFormat);
-
-            if (R_TextureCacheEnabled()) {
-                hash = ComputeTextureHash(static_cast<const uint8_t *>(pic), compressedSize, width,
-                                          height, etc2Format);
-                if ((width & 3) || (height & 3)) {
-                    hash ^= DXT_PADDED_LEVEL_KEY;
-                }
-                std::byte *cachedEtc2 = nullptr;
-                size_t cachedSize = 0;
-
-                cacheHit = idTextureCache::Instance().TryGetFromRamCache(hash, s_etc2CacheBuffer,
-                                                                         &cachedSize);
-
-                if (!cacheHit) {
-                    cacheHit = idTextureCache::Instance().TryGetCachedETC2(
-                            hash,
-                            width, height,
-                            etc2Format,
-                            gpuMipLevel,
-                            s_etc2CacheBuffer, &cachedSize
-                    );
-
-                    if (cacheHit) {
-                        cachedEtc2 = reinterpret_cast<std::byte *>(s_etc2CacheBuffer.data());
-                        idTextureCache::Instance().SaveToRamCache(hash, cachedEtc2, cachedSize,
-                                                                  width, height,
-                                                                  etc2Format);
-                    }
-                }
-
-                if (cacheHit) {
-                    if (cachedEtc2 == nullptr) {
-                        cachedEtc2 = reinterpret_cast<std::byte *>(s_etc2CacheBuffer.data());
-                    }
-
-                    glCompressedTexSubImage2D(uploadTarget, gpuMipLevel, x, y,
-                                              width, height,
-                                              etc2Format,
-                                              static_cast<GLsizei>(cachedSize),
-                                              cachedEtc2);
-                    recordSource(etc2Format, hash, cachedSize);
-                }
-                cachedEtc2 = nullptr;
-            }
-
-            if (!cacheHit) {
-                const size_t decodeSize = dxtWidth * dxtHeight * 4;
-                if (s_decodeBuffer.size() < decodeSize) {
-                    s_decodeBuffer.resize(decodeSize);
-                }
-                uint8_t *dpic = s_decodeBuffer.data();
-
-                // The level's blocks decoded into rows of whole blocks (dxtWidth): the decoder writes each 4x4
-                // block at the stride it is given, etcpak reads them at the stride it is given. With the level's
-                // own width (no multiple of 4: the mips below 4 pixels, the sizes that are not) the blocks wrapped
-                // into the wrong rows and the 1x1 and 2x2 mips were read as garbage.
-                const int paddedWidth = static_cast<int>(dxtWidth);
-                const int paddedHeight = static_cast<int>(dxtHeight);
-                idDxtDecoder decoder;
-                if (opts.format == FMT_DXT1) {
-                    decoder.DecompressImageDXT1((const byte *) pic, dpic, paddedWidth, paddedHeight);
-                } else {
-                    if (opts.colorFormat == CFM_YCOCG_DXT5) {
-                        decoder.DecompressYCoCgDXT5((const byte *) pic, dpic, paddedWidth, paddedHeight);
-                    } else if (opts.colorFormat == CFM_NORMAL_DXT5) {
-                        decoder.DecompressNormalMapDXT5Renormalize((const byte *) pic, dpic, paddedWidth,
-                                                                   paddedHeight);
-                    } else {
-                        decoder.DecompressImageDXT5((const byte *) pic, dpic, paddedWidth, paddedHeight);
-                    }
-                }
-
-                const size_t pixelCount = dxtWidth * dxtHeight;
-                SwapRB_NEON(dpic, pixelCount);
-
-                const size_t blocks = (dxtWidth / 4) * (dxtHeight / 4);
-                const size_t etc2CompressedSize = blocks * R_Etc2BlockBytes(etc2Format);
-                if (s_etc2Buffer.size() < etc2CompressedSize) {
-                    s_etc2Buffer.resize(etc2CompressedSize);
-                }
-                uint8_t *etc2Data = s_etc2Buffer.data();
-
-                // (etcpak's width is the rows' stride, the padded one: it reads the blocks 4 rows at a time)
-                if (etc2Format == GL_COMPRESSED_RGB8_ETC2) {
-                    CompressEtc2Rgb(
-                            reinterpret_cast<const uint32_t *>(dpic),
-                            reinterpret_cast<uint64_t *>(etc2Data),
-                            blocks,
-                            dxtWidth,
-                            true
-                    );
-                } else {
-                    CompressEtc2Rgba(
-                            reinterpret_cast<const uint32_t *>(dpic),
-                            reinterpret_cast<uint64_t *>(etc2Data),
-                            blocks,
-                            dxtWidth,
-                            true
-                    );
-                }
-
-                if (R_TextureCacheEnabled() && hash != 0) {
-                    idTextureCache::Instance().SaveToRamCache(hash, etc2Data, etc2CompressedSize,
-                                                              width, height,
-                                                              etc2Format);
-                    idTextureCache::Instance().SaveToCacheAsync(
-                            hash,
-                            width, height,
-                            etc2Format,
-                            gpuMipLevel,
-                            etc2Data, etc2CompressedSize
-                    );
-                }
-
-                glCompressedTexSubImage2D(uploadTarget, gpuMipLevel, x, y,
-                                          width, height,
-                                          etc2Format,
-                                          static_cast<GLsizei>(etc2CompressedSize),
-                                          etc2Data);
-                recordSource(etc2Format, hash, etc2CompressedSize);
-            }
-        } else {
-            glCompressedTexSubImage2D(uploadTarget, gpuMipLevel, x, y,
-                                      width, height, internalFormat, compressedSize, pic);
-        }
-#else
-        glCompressedTexSubImage2D(uploadTarget, mipLevel, x, y,
-            width, height, internalFormat, compressedSize, pic);
-#endif
-    }
-#if ANDROID
-    else if (isForcedEtc2) {
-        const size_t etc2Width = ((static_cast<size_t>(width) + 3) / 4) * 4;
-        const size_t etc2Height = ((static_cast<size_t>(height) + 3) / 4) * 4;
-        const size_t blocks = (etc2Width / 4) * (etc2Height / 4);
-        const size_t etc2CompressedSize = blocks * 16;
-        const size_t decodeSize = etc2Width * etc2Height * 4;
-
-        bool cacheHit = false;
-        uint64_t hash = 0;
-        uint8_t *etc2Data = nullptr;
-        size_t cachedSize = 0;
-
-
-        size_t rawSourceSize = 0;
-        switch (opts.format) {
-            case FMT_RGBA8:
-            case FMT_XRGB8:
-                rawSourceSize = static_cast<size_t>(width) * height * 4;
-                break;
-            case FMT_RGB565:
-                rawSourceSize = static_cast<size_t>(width) * height * 2;
-                break;
-            default:
-                rawSourceSize = static_cast<size_t>(width) * height * 4;
-                break;
-        }
-
-        if (R_TextureCacheEnabled()) {
-            hash = ComputeTextureHash(static_cast<const uint8_t *>(pic), rawSourceSize, width,
-                                      height, internalFormat);
-            std::byte *cachedEtc2 = nullptr;
-
-            cacheHit = idTextureCache::Instance().TryGetFromRamCache(hash, s_etc2CacheBuffer,
-                                                                     &cachedSize);
-
-            if (!cacheHit) {
-                cacheHit = idTextureCache::Instance().TryGetCachedETC2(
-                        hash,
-                        width, height,
-                        internalFormat,
-                        gpuMipLevel,
-                        s_etc2CacheBuffer, &cachedSize
-                );
-
-                if (cacheHit) {
-                    cachedEtc2 = reinterpret_cast<std::byte *>(s_etc2CacheBuffer.data());
-                    idTextureCache::Instance().SaveToRamCache(hash, cachedEtc2, cachedSize,
-                                                              width, height, internalFormat);
-                }
-            }
-
-            if (cacheHit) {
-                if (cachedEtc2 == nullptr) {
-                    cachedEtc2 = reinterpret_cast<std::byte *>(s_etc2CacheBuffer.data());
-                }
-                etc2Data = reinterpret_cast<uint8_t *>(cachedEtc2);
-            }
-        }
-
-        if (!cacheHit) {
-            if (s_decodeBuffer.size() < decodeSize) {
-                s_decodeBuffer.resize(decodeSize);
-            }
-            uint8_t *dpic = s_decodeBuffer.data();
-
-            ConvertRawToRgba(pic, dpic, dataFormat, dataType, width, height, pixelPitch);
-
-            const size_t pixelCount = etc2Width * etc2Height;
-            if (usage == TD_SPECULAR) {
-                ZeroAlphaChannel(dpic, static_cast<size_t>(width) * height);
-            }
-
-            // every byte of the decode buffer is written here, no memset first
-            R_PadRgbaToBlocks(dpic, width, height, static_cast<int>(etc2Width),
-                              static_cast<int>(etc2Height));
-
-            SwapRB_NEON(dpic, pixelCount);
-
-            if (s_etc2Buffer.size() < etc2CompressedSize) {
-                s_etc2Buffer.resize(etc2CompressedSize);
-            }
-            etc2Data = s_etc2Buffer.data();
-
-            CompressEtc2Rgba(
-                    reinterpret_cast<const uint32_t *>(dpic),
-                    reinterpret_cast<uint64_t *>(etc2Data),
-                    blocks,
-                    etc2Width,
-                    true
-            );
-
-            if (R_TextureCacheEnabled() && hash != 0) {
-                idTextureCache::Instance().SaveToRamCache(hash, etc2Data, etc2CompressedSize,
-                                                          width, height, internalFormat);
-                idTextureCache::Instance().SaveToCacheAsync(
-                        hash,
-                        width, height,
-                        internalFormat,
-                        gpuMipLevel,
-                        etc2Data, etc2CompressedSize
-                );
-            }
-        }
-
-
-        // the level has its logical size now (glTexStorage), the data still whole blocks: GLES 3
-        // takes a size that is no multiple of 4 when the update reaches the edge of the level
-        glCompressedTexSubImage2D(uploadTarget, gpuMipLevel, x, y,
-                                  width, height,
-                                  internalFormat,
-                                  static_cast<GLsizei>(etc2CompressedSize),
-                                  etc2Data);
-        recordSource(internalFormat, hash, etc2CompressedSize);
-    }
-#endif
-    else {
-        int unpackAlignment = width * BitsForFormat((textureFormat_t) opts.format) / 8;
-        if ((unpackAlignment & 3) == 0) {
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        } else {
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        }
-
-        glTexSubImage2D(uploadTarget, gpuMipLevel, x, y, width, height, dataFormat, dataType, pic);
-    }
-
-    if (opts.format == FMT_RGB565) {
-#ifndef ANDROID
-        glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_FALSE);
-#endif
-    }
-    if (pixelPitch != 0) {
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    }
-#if ANDROID
-    if (sourceRecorder != nullptr && !sourceRecorded) {
-        sourceRecorder->complete = false;    // (an upload not from the ETC2 cache: the file's data is needed again)
-    }
-#endif
+    CommitLevelUpload(level);
 }
 
 #if ANDROID
@@ -1115,12 +1402,15 @@ void idImage::SubImageUpload(int mipLevel, int mipLevelToSkip, int x, int y, int
 idImage::UploadBySource
 
 ETC2 by source (see above): the record of an earlier load of the generated file ActuallyLoadImage would read
-(and the one it tries without the extension), its chains from the texture cache, the image allocated and uploaded
-as that load did. False: nothing changed but sourceKey, under which the load records its uploads.
+(and the one it tries without the extension), its chains from the texture cache on the loader's threads, the image
+allocated and uploaded as that load did (FinishBySource). False: nothing changed but sourceKey, under which the load
+records its uploads.
 ========================
 */
 bool idImage::UploadBySource(const char *generatedName) {
     sourceKey = 0;
+    const bool skipSource = skipSourceOnce;
+    skipSourceOnce = false;
 
     if (!R_TextureCacheEnabled() || cvarSystem->GetCVarBool("fs_buildresources") ||
         !idStr::Icmp(GetName(), "_doomClassic") || lazyRenderTarget || opts.isRenderTarget) {
@@ -1175,6 +1465,9 @@ bool idImage::UploadBySource(const char *generatedName) {
         key = 1;
     }
     sourceKey = key;    // (no record: the load records its uploads under it)
+    if (skipSource) {
+        return false;    // (the record's chains were gone: the load from the file records it again)
+    }
 
     std::vector<uint8_t> data;
     if (!idTextureCache::Instance().TryGetSourceRecord(key, data) || data.size() < sizeof(idImageSourceHeader)) {
@@ -1191,25 +1484,47 @@ bool idImage::UploadBySource(const char *generatedName) {
     std::vector<idImageSourceLevel> levels(header.count);
     memcpy(levels.data(), data.data() + sizeof(header), header.count * sizeof(idImageSourceLevel));
 
-    // the chains first: nothing changes when one is gone
-    std::vector<std::vector<uint8_t>> chains(header.count);
+    // the chains on the loader's threads, the image allocated and uploaded after them (FinishBySource): nothing
+    // changes when one is gone
+    idImagePendingLoad *load = new idImagePendingLoad;
+    load->image = this;
+    load->bySource = true;
+    load->header = header;
+    load->startUs = startUs;
+    load->levels.resize(header.count);
     for (uint32_t i = 0; i < header.count; i++) {
-        const idImageSourceLevel &level = levels[i];
-        size_t size = 0;
-        bool found = idTextureCache::Instance().TryGetFromRamCache(level.hash, chains[i], &size) && size == level.size;
-        if (!found) {
-            found = idTextureCache::Instance().TryGetCachedETC2(level.hash, level.width, level.height, level.format,
-                                                               level.gpuMipLevel, chains[i], &size) &&
-                    size == level.size;
-            if (found) {
-                idTextureCache::Instance().SaveToRamCache(level.hash, chains[i].data(), size, level.width,
-                                                          level.height, level.format);
-            }
+        const idImageSourceLevel &source = levels[i];
+        idImageLevelUpload &level = load->levels[i];
+        level.work = LEVEL_SOURCE_CHAIN;
+        if (header.textureType == TT_CUBIC) {
+            level.target = GL_TEXTURE_CUBE_MAP;
+            level.uploadTarget = GL_TEXTURE_CUBE_MAP_POSITIVE_X + source.z;
         }
-        if (!found) {
-            return false;    // (made again by the load, recorded again)
-        }
+        level.gpuMipLevel = source.gpuMipLevel;
+        level.x = source.x;
+        level.y = source.y;
+        level.z = source.z;
+        level.width = source.width;
+        level.height = source.height;
+        level.chainFormat = static_cast<GLenum>(source.format);
+        level.sourceHash = source.hash;
+        level.sourceSize = source.size;
+        load->bytes += source.size;
     }
+    RunLoad(load);
+    return true;
+}
+
+/*
+========================
+idImage::FinishBySource
+
+The chains of the record read (the loader's threads): the image allocated and uploaded as the recorded load did.
+False: opts as they were, the load from the file follows.
+========================
+*/
+bool idImage::FinishBySource(idImagePendingLoad &load) {
+    const idImageSourceHeader &header = load.header;
 
     // as the binary file's header puts them into opts (ActuallyLoadImage)
     const idImageOpts savedOpts = opts;
@@ -1232,14 +1547,8 @@ bool idImage::UploadBySource(const char *generatedName) {
 
     {
         std::lock_guard<std::mutex> lock(imageMutex);
-        const GLenum target = (opts.textureType == TT_CUBIC) ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
-        R_DirectBindTexture(target, texnum);
-        for (uint32_t i = 0; i < header.count; i++) {
-            const idImageSourceLevel &level = levels[i];
-            const GLenum uploadTarget = (opts.textureType == TT_CUBIC) ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + level.z
-                                                                      : GL_TEXTURE_2D;
-            glCompressedTexSubImage2D(uploadTarget, level.gpuMipLevel, level.x, level.y, level.width, level.height,
-                                      level.format, static_cast<GLsizei>(level.size), chains[i].data());
+        for (const idImageLevelUpload &level : load.levels) {
+            CommitLevelUpload(level);
         }
     }
 
@@ -1247,7 +1556,7 @@ bool idImage::UploadBySource(const char *generatedName) {
     binaryFileTime = static_cast<ID_TIME_T>(header.binaryFileTime);
     sourceKey = 0;
     s_sourceTaken++;
-    s_sourceTakenUs += Sys_Microseconds() - startUs;
+    s_sourceTakenUs += Sys_Microseconds() - load.startUs;
     return true;
 }
 
@@ -2239,6 +2548,10 @@ idImage::PurgeImage
 ========================
 */
 void idImage::PurgeImage() {
+#if ANDROID
+    // a load in flight: its work waited for and dropped, nothing is uploaded into a texture deleted under it
+    CancelPendingLoad();
+#endif
     if (texnum != TEXTURE_NOT_LOADED) {
         if (opts.isRenderTarget) {
             renderTargetCounters.deallocations++;
@@ -2283,10 +2596,9 @@ void idImage::Resize(int width, int height, bool recalculateLevels) {
 
 // resize(0) kept the capacity: a 2048 texture left 16 MB of decode buffer behind for the whole session
 static size_t R_FreeTexturesBuffers() {
-    const size_t freed = s_decodeBuffer.capacity() + s_etc2Buffer.capacity() + s_etc2CacheBuffer.capacity();
+    const size_t freed = s_decodeBuffer.capacity() + s_etc2Buffer.capacity();
     std::vector<uint8_t>().swap(s_decodeBuffer);
     std::vector<uint8_t>().swap(s_etc2Buffer);
-    std::vector<uint8_t>().swap(s_etc2CacheBuffer);
     return freed;
 }
 

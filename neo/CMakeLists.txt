@@ -401,7 +401,13 @@ if (ANDROID)
 	set (GLAD_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/glad/src/glad.c")
 	set (ETCPACK_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/etcpak/ProcessRGB.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/libs/etcpak/Dither.cpp"
-			"${CMAKE_CURRENT_SOURCE_DIR}/libs/etcpak/Tables.cpp")
+			"${CMAKE_CURRENT_SOURCE_DIR}/libs/etcpak/Tables.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/libs/etcpak-exact/Etc2ExactIndices.cpp")
+	# etcpak's ETC2 encoders with each pixel's index chosen again against the decoder's clamped values (pure black
+	# and white kept exact): ProcessRGB.cpp's own ones are compiled under other names, Etc2ExactIndices.cpp takes
+	# theirs (the texture cache keys on its revision: ETC2_ENCODER_REVISION, renderer/TextureCache.h)
+	set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/libs/etcpak/ProcessRGB.cpp" PROPERTIES COMPILE_DEFINITIONS
+			"CompressEtc2Rgb=etcpak_CompressEtc2Rgb;CompressEtc2Rgba=etcpak_CompressEtc2Rgba")
 endif()
 
 

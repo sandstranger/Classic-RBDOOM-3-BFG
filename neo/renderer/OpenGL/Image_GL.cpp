@@ -97,8 +97,9 @@ Recorded only when every upload of the load came from the ETC2 cache path.
 
 // Bump when what a load makes of a file changes in a way the key does not tell (the transcoders, this record).
 // 2: the DXT levels whose size is no multiple of 4 transcode right and have keys of their own (DXT_PADDED_LEVEL_KEY):
-// the records of version 1 name their wrong chains.
-static const uint32_t ETC2_SOURCE_VERSION = 2;
+// the records of version 1 name their wrong chains. 3: the chains keyed on the encoder's revision too
+// (ETC2_ENCODER_REVISION, TextureCache.h): the records of version 2 name the chains etcpak made as it is.
+static const uint32_t ETC2_SOURCE_VERSION = 3;
 
 // Mixed into the cache key of a DXT level whose width or height is no multiple of 4 (the mips below 4 pixels, the
 // sizes that are not). Those were decoded and handed to etcpak with the level's width as the rows' stride, while the

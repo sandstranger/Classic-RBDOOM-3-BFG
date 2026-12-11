@@ -3,22 +3,45 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <deque>
 #include <unordered_map>
 #include <list>
 #include <vector>
 #include <string>
 #include <cstring>
+#include <cstdio>
 #include <ctime>
 #include <functional>
 #include "framework/Common.h"
 #include "SDL3/SDL_system.h"
 
+/*
+================================================================================================
+idShaderBinaryCache
+
+GLES 3.0 program binaries: on disk (<the app's cache>/id_tech_4_5_shaders_cache/<hash>.bin, the format then the
+binary) for the next start, in RAM for the programs made again in this run (KillAllShaders + LoadAllShaders: r_useHDR
+or r_useHalfLambertLighting changed, reloadShaders).
+
+The RAM copies almost never served a load:
+- clearBlobShaderCache emptied them at every map load (idFileSystemLocal::UnloadMapResources), while the programs are
+  all made at the start, before any map: in game the RAM cache was empty, every reload read the disk;
+- a reload asks for the programs in the order they were made, and an LRU smaller than all of them (32 MB, 4 MB on
+  32 bit) evicted, each time, the very binary asked for next: not one hit;
+- Clear() also dropped the binaries queued for the disk, those were compiled again at the next start.
+Now the RAM copies stay over map loads (low memory only empties them), a binary that does not fit is not kept instead
+of evicting older ones (a reload hits all the ones kept), and Clear() leaves the disk writes alone.
+
+The key on 32 bit was std::hash of the sources, a size_t of 32 bits there: two programs of one key took each other's
+binary, which links. It is a 64 bit FNV-1a there now (64 bit processes keep their std::hash keys and files).
+The files are read and written with stdio: the writer thread must not use idFileSystem, which is the main thread's
+(and which exit() destroys while the thread writes).
+================================================================================================
+*/
 class idShaderBinaryCache::Impl {
 public:
     Impl() : maxRAMCacheBytes(32 * 1024 * 1024), currentRAMCacheBytes(0),
-             binarySupported(false), numBinaryFormats(0), stopThread(false) {}
-
-    ~Impl() { Shutdown(); }
+             binarySupported(false), numBinaryFormats(0), workerRunning(false), stopThread(false) {}
 
     void Init() {
         // program binaries are core GLES 3.0, GL_OES_get_program_binary isn't needed
@@ -31,7 +54,6 @@ public:
         }
         supportedFormats.resize(numBinaryFormats);
         glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, (GLint*)supportedFormats.data());
-        binarySupported = true;
         idLib::Printf("idShaderBinaryCache: %d program binary formats supported.\n", numBinaryFormats);
 
         const char* const androidCachePath = SDL_GetAndroidCachePath();
@@ -43,65 +65,72 @@ public:
         }
         cacheFolder = std::string(androidCachePath) + "/id_tech_4_5_shaders_cache/";
         fileSystem->CreateOSPath(cacheFolder.c_str());
+        binarySupported = true;
 
-        stopThread = false;
-        saveThread = std::thread(&Impl::SaveWorker, this);
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (!workerRunning) {
+            stopThread = false;
+            workerRunning = true;
+            saveThread = std::thread(&Impl::SaveWorker, this);
+        }
     }
 
+    // the queued binaries written, the writer stopped
     void Shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            stopThread = true;
+        }
+        queueCond.notify_one();
         if (saveThread.joinable()) {
-            {
-                std::lock_guard<std::mutex> lock(queueMutex);
-                stopThread = true;
-                queueCond.notify_one();
-            }
             saveThread.join();
         }
-        std::lock_guard<std::mutex> lock(ramCacheMutex);
-        ramCache.clear();
-        lruList.clear();
-        currentRAMCacheBytes = 0;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            workerRunning = false;
+        }
+        Clear();
     }
 
     bool LoadBinary(GLuint program, const std::string& shaderSource,
                     const std::string& name, const std::string& additional) {
         if (!binarySupported) return false;
 
-        std::string hash = ComputeHash(shaderSource, additional);
+        const std::string hash = ComputeHash(shaderSource, additional);
         std::vector<unsigned char> binaryData;
-        GLenum format;
+        GLenum format = 0;
 
+        bool fromRAM = false;
         {
             std::lock_guard<std::mutex> lock(ramCacheMutex);
-            if (GetFromRAMCacheLocked(hash, binaryData, format)) {
-                idLib::Printf("Loading shader binary from RAM cache: %s\n", name.c_str());
-            }
+            fromRAM = GetFromRAMCacheLocked(hash, binaryData, format);
         }
-        if (!binaryData.empty()) {
+        if (fromRAM) {
+            idLib::Printf("Loading shader binary from RAM cache: %s\n", name.c_str());
             glProgramBinary(program, format, binaryData.data(), (GLsizei)binaryData.size());
-            GLint linkStatus;
+            GLint linkStatus = GL_FALSE;
             glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
-            if (linkStatus == GL_TRUE) return true;
-            else {
-                std::lock_guard<std::mutex> lock(ramCacheMutex);
-                RemoveFromRAMCacheLocked(hash);
-                return false;
+            if (linkStatus == GL_TRUE) {
+                return true;
             }
+            std::lock_guard<std::mutex> lock(ramCacheMutex);
+            RemoveFromRAMCacheLocked(hash);
+            return false;
         }
 
         if (ReadBinaryFromFile(hash, binaryData, format)) {
             idLib::Printf("Loading shader binary from disk: %s\n", name.c_str());
             glProgramBinary(program, format, binaryData.data(), (GLsizei)binaryData.size());
-            GLint linkStatus;
+            GLint linkStatus = GL_FALSE;
             glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
             if (linkStatus == GL_TRUE) {
                 std::lock_guard<std::mutex> lock(ramCacheMutex);
-                AddToRAMCacheLocked(hash, binaryData.data(), binaryData.size(), format, name);
+                AddToRAMCacheLocked(hash, std::move(binaryData), format, name);
                 return true;
-            } else {
-                fileSystem->RemoveFile(GetCachePath(hash).c_str());
-                return false;
             }
+            // (another driver's binary: compiled again, SaveBinary writes the new one)
+            remove(GetCachePath(hash).c_str());
+            return false;
         }
         return false;
     }
@@ -115,43 +144,33 @@ public:
         if (binaryLength <= 0) return;
 
         GLenum format = 0;
+        GLsizei written = 0;
         std::vector<unsigned char> binaryData(binaryLength);
-        glGetProgramBinary(program, binaryLength, nullptr, &format, binaryData.data());
+        glGetProgramBinary(program, binaryLength, &written, &format, binaryData.data());
+        if (written <= 0) return;
+        binaryData.resize(written);
 
         if (!IsFormatSupported(format)) {
             idLib::Warning("Unsupported binary format for shader %s", name.c_str());
             return;
         }
 
-        std::string hash = ComputeHash(shaderSource, additional);
+        const std::string hash = ComputeHash(shaderSource, additional);
         {
             std::lock_guard<std::mutex> lock(ramCacheMutex);
-            if (ramCache.find(hash) == ramCache.end()) {
-                AddToRAMCacheLocked(hash, binaryData.data(), binaryLength, format, name);
-            }
+            AddToRAMCacheLocked(hash, binaryData, format, name);
         }
 
-        SaveTask task{hash, name, std::move(binaryData), format};
         {
             std::lock_guard<std::mutex> lock(queueMutex);
-            saveQueue.push_back(std::move(task));
-            queueCond.notify_one();
+            if (!workerRunning || stopThread) return;
+            saveQueue.push_back(SaveTask{hash, name, std::move(binaryData), format});
         }
+        queueCond.notify_one();
     }
 
+    // any thread (the java side's on low memory): the RAM copies only
     void Clear() {
-        if (saveThread.joinable()) {
-            {
-                std::lock_guard<std::mutex> lock(queueMutex);
-                stopThread = true;
-                saveQueue.clear();
-                queueCond.notify_one();
-            }
-            saveThread.join();
-            stopThread = false;
-            saveThread = std::thread(&Impl::SaveWorker, this);
-        }
-
         std::lock_guard<std::mutex> lock(ramCacheMutex);
         ramCache.clear();
         lruList.clear();
@@ -161,17 +180,17 @@ public:
     void SetMaxRAMCacheSize(size_t maxBytes) {
         std::lock_guard<std::mutex> lock(ramCacheMutex);
         maxRAMCacheBytes = maxBytes;
-        if (currentRAMCacheBytes > maxRAMCacheBytes) EvictLRULocked(0);
+        while (currentRAMCacheBytes > maxRAMCacheBytes && !lruList.empty()) {
+            RemoveFromRAMCacheLocked(lruList.front());
+        }
     }
 
 private:
     struct CachedBinary {
         std::vector<unsigned char> data;
         GLenum format;
-        size_t size;
-        std::string hash;
         std::string name;
-        time_t lastAccess;
+        std::list<std::string>::iterator lru;
     };
     struct SaveTask {
         std::string hash;
@@ -181,14 +200,15 @@ private:
     };
 
     std::unordered_map<std::string, CachedBinary> ramCache;
-    std::list<std::string> lruList;
+    std::list<std::string> lruList;     // the least recently used first
     std::mutex ramCacheMutex;
 
-    std::vector<SaveTask> saveQueue;
+    std::deque<SaveTask> saveQueue;
     std::mutex queueMutex;
     std::condition_variable queueCond;
     std::thread saveThread;
-    std::atomic<bool> stopThread;
+    bool workerRunning;                 // (queueMutex)
+    bool stopThread;                    // (queueMutex)
 
     size_t maxRAMCacheBytes;
     size_t currentRAMCacheBytes;
@@ -201,119 +221,124 @@ private:
         auto it = ramCache.find(hash);
         if (it == ramCache.end()) return false;
         CachedBinary& bin = it->second;
-        bin.lastAccess = time(nullptr);
-        lruList.remove(hash);
-        lruList.push_back(hash);
+        lruList.splice(lruList.end(), lruList, bin.lru);
         outData = bin.data;
         outFormat = bin.format;
         return true;
     }
 
-    void AddToRAMCacheLocked(const std::string& hash, const unsigned char* data, size_t size, GLenum format, const std::string& name) {
-        if (!binarySupported) return;
-        if (currentRAMCacheBytes + size > maxRAMCacheBytes) EvictLRULocked(size);
+    void AddToRAMCacheLocked(const std::string& hash, std::vector<unsigned char> data, GLenum format,
+                             const std::string& name) {
+        if (!binarySupported || data.empty()) return;
         RemoveFromRAMCacheLocked(hash);
-        CachedBinary bin;
-        bin.data.assign(data, data + size);
-        bin.format = format;
-        bin.size = size;
-        bin.hash = hash;
-        bin.name = name;
-        bin.lastAccess = time(nullptr);
-        ramCache.emplace(hash, std::move(bin));
+        // Not kept when it does not fit: evicting the least recently used made a reload (the programs in the order
+        // they were made) evict the binary it asked for next, every time
+        if (currentRAMCacheBytes + data.size() > maxRAMCacheBytes) return;
+        currentRAMCacheBytes += data.size();
         lruList.push_back(hash);
-        currentRAMCacheBytes += size;
+        CachedBinary& bin = ramCache[hash];
+        bin.data = std::move(data);
+        bin.format = format;
+        bin.name = name;
+        bin.lru = std::prev(lruList.end());
     }
 
     void RemoveFromRAMCacheLocked(const std::string& hash) {
         auto it = ramCache.find(hash);
         if (it != ramCache.end()) {
-            currentRAMCacheBytes -= it->second.size;
+            currentRAMCacheBytes -= it->second.data.size();
+            lruList.erase(it->second.lru);
             ramCache.erase(it);
-            lruList.remove(hash);
         }
     }
 
-    void EvictLRULocked(size_t neededSpace) {
-        while (currentRAMCacheBytes + neededSpace > maxRAMCacheBytes && !lruList.empty()) {
-            const std::string oldestKey = lruList.front();
-            lruList.pop_front();
-            auto it = ramCache.find(oldestKey);
-            if (it != ramCache.end()) {
-                currentRAMCacheBytes -= it->second.size;
-                idLib::Printf("Evicted shader binary from RAM cache: %s (%zu bytes)\n",
-                              it->second.name.c_str(), it->second.size);
-                ramCache.erase(it);
-            }
-        }
-    }
-
-    std::string ComputeHash(const std::string& shaderSource, const std::string& additional) {
-        std::string combined = shaderSource + additional;
-        size_t h = std::hash<std::string>{}(combined);
+    static std::string ComputeHash(const std::string& shaderSource, const std::string& additional) {
         char buf[32];
-        snprintf(buf, sizeof(buf), "%zx", h);
+        if (sizeof(size_t) >= 8) {
+            // (the keys of the files written so far)
+            const size_t h = std::hash<std::string>{}(shaderSource + additional);
+            snprintf(buf, sizeof(buf), "%zx", h);
+        } else {
+            uint64_t h = 14695981039346656037ULL;
+            for (unsigned char c : shaderSource) {
+                h = (h ^ c) * 1099511628211ULL;
+            }
+            for (unsigned char c : additional) {
+                h = (h ^ c) * 1099511628211ULL;
+            }
+            h ^= static_cast<uint64_t>(shaderSource.size() + additional.size()) * 0x9e3779b97f4a7c15ULL;
+            snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+        }
         return std::string(buf);
     }
-    std::string GetCachePath(const std::string& hash) { return cacheFolder + hash + ".bin"; }
+    std::string GetCachePath(const std::string& hash) const { return cacheFolder + hash + ".bin"; }
 
     bool ReadBinaryFromFile(const std::string& hash, std::vector<unsigned char>& outData, GLenum& outFormat) {
-        std::string path = GetCachePath(hash);
-        void* fileBuffer = nullptr;
-        int length = fileSystem->ReadFile(path.c_str(), &fileBuffer);
-        if (length <= 4) {
-            if (fileBuffer) Mem_Free(fileBuffer);
+        const std::string path = GetCachePath(hash);
+        FILE* f = fopen(path.c_str(), "rb");
+        if (f == nullptr) {
             return false;
         }
-        outFormat = *(GLenum*)fileBuffer;
-        if (!IsFormatSupported(outFormat)) {
-            Mem_Free(fileBuffer);
-            fileSystem->RemoveFile(path.c_str());
+        bool ok = false;
+        uint32_t format = 0;
+        if (fseek(f, 0, SEEK_END) == 0) {
+            const long length = ftell(f);
+            if (length > 4 && fseek(f, 0, SEEK_SET) == 0 && fread(&format, 4, 1, f) == 1) {
+                outData.resize(static_cast<size_t>(length - 4));
+                ok = fread(outData.data(), 1, outData.size(), f) == outData.size();
+            }
+        }
+        fclose(f);
+        if (!ok || !IsFormatSupported(static_cast<GLenum>(format))) {
+            remove(path.c_str());
             return false;
         }
-        size_t dataSize = length - 4;
-        outData.resize(dataSize);
-        memcpy(outData.data(), (unsigned char*)fileBuffer + 4, dataSize);
-        Mem_Free(fileBuffer);
+        outFormat = static_cast<GLenum>(format);
         return true;
     }
 
+    // the writer thread: stdio only, written aside and renamed (a cut write left a file that failed to link)
     bool WriteBinaryToFile(const std::string& hash, const unsigned char* data, size_t size, GLenum format) {
-        std::string path = GetCachePath(hash);
-        std::vector<unsigned char> buffer(size + 4);
-        *(GLenum*)buffer.data() = format;
-        memcpy(buffer.data() + 4, data, size);
-        return fileSystem->WriteFile(path.c_str(), buffer.data(), buffer.size(), "fs_savepath");
+        const std::string path = GetCachePath(hash);
+        const std::string tempPath = path + ".tmp";
+        FILE* f = fopen(tempPath.c_str(), "wb");
+        if (f == nullptr) {
+            return false;
+        }
+        const uint32_t format32 = static_cast<uint32_t>(format);
+        bool ok = fwrite(&format32, 4, 1, f) == 1 && fwrite(data, 1, size, f) == size;
+        ok = (fclose(f) == 0) && ok;
+        if (!ok || rename(tempPath.c_str(), path.c_str()) != 0) {
+            remove(tempPath.c_str());
+            return false;
+        }
+        return true;
     }
 
-    bool IsFormatSupported(GLenum format) {
+    bool IsFormatSupported(GLenum format) const {
         for (GLenum f : supportedFormats) if (f == format) return true;
         return false;
     }
 
+    // (no printing here: the engine's console is the main thread's)
     void SaveWorker() {
         while (true) {
             SaveTask task;
             {
                 std::unique_lock<std::mutex> lock(queueMutex);
                 queueCond.wait(lock, [this]() { return !saveQueue.empty() || stopThread; });
-                if (stopThread && saveQueue.empty()) break;
+                if (saveQueue.empty()) break;
                 task = std::move(saveQueue.front());
-                saveQueue.erase(saveQueue.begin());
+                saveQueue.pop_front();
             }
-            if (!WriteBinaryToFile(task.hash, task.data.data(), task.data.size(), task.format)) {
-                idLib::Warning("Failed to write shader binary to disk: %s", task.name.c_str());
-            } else {
-                idLib::Printf("Saved shader binary to disk: %s (%zu bytes)\n", task.name.c_str(), task.data.size());
-            }
+            WriteBinaryToFile(task.hash, task.data.data(), task.data.size(), task.format);
         }
     }
 };
 
-idShaderBinaryCache::idShaderBinaryCache() : pImpl(std::make_unique<Impl>()) {}
-idShaderBinaryCache::~idShaderBinaryCache() = default;
-void idShaderBinaryCache::Init() { pImpl->Init();
-}
+idShaderBinaryCache::idShaderBinaryCache() : pImpl(new Impl()) {}
+idShaderBinaryCache::~idShaderBinaryCache() {}    // (pImpl is never deleted, see ShaderBinaryCache.h)
+void idShaderBinaryCache::Init() { pImpl->Init(); }
 void idShaderBinaryCache::Shutdown() { pImpl->Shutdown(); }
 bool idShaderBinaryCache::LoadBinary(GLuint program, const std::string& shaderSource,
                                      const std::string& name, const std::string& additional) {

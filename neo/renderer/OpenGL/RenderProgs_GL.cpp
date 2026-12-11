@@ -421,10 +421,11 @@ void idRenderProgManager::LoadGLSLProgram( const int programIndex, const int ver
     {
         binaryCache.Init();
 #if defined( ID_LOW_MEMORY )
-		// the binaries on disk make the next start fast, the RAM copies only a shader reload
-		binaryCache.SetMaxRAMCacheSize(4 * 1024 * 1024);
+		// The binaries on disk make the next start fast, the RAM copies a shader reload (r_useHDR from the menu):
+		// what does not fit is read from the disk then. 4 MB held a few dozen programs of the hundreds.
+		binaryCache.SetMaxRAMCacheSize(16 * 1024 * 1024);
 #else
-		binaryCache.SetMaxRAMCacheSize(32 * 1024 * 1024);
+		binaryCache.SetMaxRAMCacheSize(64 * 1024 * 1024);
 #endif
         shaderCacheWasInit = true;
     }

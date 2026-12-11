@@ -766,7 +766,8 @@ void idFileSystemLocal::UnloadMapResources( const char* name )
 {
 #if ANDROID
 	ClearRamCache();
-	clearBlobShaderCache();
+	// (not the shader binaries: the programs are made at the start, before any map, emptying their RAM copies
+	// here left a reload of them nothing but the disk)
 	ClearTexturesBuffers();
 #endif
 

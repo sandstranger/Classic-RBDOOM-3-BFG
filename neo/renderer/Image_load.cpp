@@ -129,7 +129,11 @@ int BitsForFormat( textureFormat_t format )
 		case FMT_RGBA16F:
 			return 32;
 		case FMT_R32F:
+#if defined( ANDROID )
+			return 32;	// GL_R32F where the context renders into it, see AllocImage
+#else
 			return 8;
+#endif
 		// RB end
 		case FMT_DEPTH:
 			return 16;

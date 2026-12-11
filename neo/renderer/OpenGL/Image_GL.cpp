@@ -1806,6 +1806,55 @@ Image, but doesn't put anything in them.
 This should not be done during normal game-play, if you can avoid it.
 ========================
 */
+#if ANDROID
+/*
+====================
+R_SingleChannelFloatTarget
+
+The single channel float format the context renders into, asked once: GL_R32F with OpenGL ES 3.2 or
+EXT_color_buffer_float, GL_R16F with EXT_color_buffer_half_float alone, 0 with neither. The extensions are looked
+up in the context's list too: under ANGLE glad's flags have been seen missing for extensions the context lists.
+====================
+*/
+static bool R_ContextListsExtension( const char* name )
+{
+    GLint count = 0;
+    glGetIntegerv( GL_NUM_EXTENSIONS, &count );
+    for( GLint i = 0; i < count; i++ )
+    {
+        const char* extension = reinterpret_cast<const char*>( glGetStringi( GL_EXTENSIONS, i ) );
+        if( extension != NULL && strcmp( extension, name ) == 0 )
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static GLenum R_SingleChannelFloatTarget()
+{
+    static GLenum format = GL_NONE;
+    static bool known = false;
+    if( !known )
+    {
+        known = true;
+        GLint major = 0, minor = 0;
+        glGetIntegerv( GL_MAJOR_VERSION, &major );
+        glGetIntegerv( GL_MINOR_VERSION, &minor );
+        if( major > 3 || ( major == 3 && minor >= 2 ) || GLAD_GL_EXT_color_buffer_float || R_ContextListsExtension( "GL_EXT_color_buffer_float" ) )
+        {
+            format = GL_R32F;
+        }
+        else if( GLAD_GL_EXT_color_buffer_half_float || R_ContextListsExtension( "GL_EXT_color_buffer_half_float" ) )
+        {
+            format = GL_R16F;
+        }
+        common->Printf( "hierarchical depth buffer: %s\n", format == GL_R32F ? "R32F" : format == GL_R16F ? "R16F" : "R8, the context renders into no float target" );
+    }
+    return format;
+}
+#endif
+
 void idImage::AllocImage() {
     PurgeImage();
     std::lock_guard<std::mutex> lock(imageMutex);
@@ -1868,8 +1917,30 @@ void idImage::AllocImage() {
             dataFormat = GL_RG;
             dataType = GL_UNSIGNED_BYTE;
             break;
-        case FMT_LUM8:
         case FMT_R32F:
+#if ANDROID
+            // _cszBuffer, the hierarchical depth of SSAO / SSGI, keeps the depth buffer's values (AmbientOcclusion_minify):
+            // in R8 everything a few units off flattened into 1.0. R32F where the context renders into it, else R16F,
+            // else R8 as before
+            dataFormat = GL_RED;
+            switch( R_SingleChannelFloatTarget() )
+            {
+                case GL_R32F:
+                    internalFormat = GL_R32F;
+                    dataType = GL_FLOAT;
+                    break;
+                case GL_R16F:
+                    internalFormat = GL_R16F;
+                    dataType = GL_HALF_FLOAT;
+                    break;
+                default:
+                    internalFormat = GL_R8;
+                    dataType = GL_UNSIGNED_BYTE;
+                    break;
+            }
+            break;
+#endif
+        case FMT_LUM8:
         case FMT_INT8:
             internalFormat = GL_R8;
             dataFormat = GL_RED;

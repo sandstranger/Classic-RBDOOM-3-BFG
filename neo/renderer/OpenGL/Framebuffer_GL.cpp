@@ -148,6 +148,8 @@ const char* R_InternalFormatName( GLenum internalFormat )
 			return "RG8";
 		case GL_R16F:
 			return "R16F";
+		case GL_R32F:
+			return "R32F";
 		case GL_RGB565:
 			return "RGB565";
 		case GL_RGB8:

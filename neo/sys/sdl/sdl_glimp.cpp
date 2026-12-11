@@ -424,9 +424,8 @@ bool GLimp_Init( glimpParms_t parms )
 	// DG: disable cursor, we have two cursors in menu (because mouse isn't grabbed in menu)
 	SDL_HideCursor();
 	// DG end
-	//GK: Try to turn mouse grab off and on 
+	//GK: Keep mouse grab disabled by default
 	Sys_GrabMouseCursor(false);
-	Sys_GrabMouseCursor(true);
 	//GK: Properly apply screen parms
 	GLimp_SetScreenParms(parms);
 	return true;

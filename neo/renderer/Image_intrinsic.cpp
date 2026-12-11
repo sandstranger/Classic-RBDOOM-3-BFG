@@ -222,10 +222,11 @@ static void R_SMAAImage_ResNative( idImage* image )
 	image->GenerateImage( NULL, renderSystem->GetWidth(), renderSystem->GetHeight(), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_RGBA );
 }
 
-// the SSAO / SSGI ping pong targets, ambientOcclusionFBO[] is a quarter of the screen
-static void R_AmbientOcclusionImage_ResQuarter( idImage* image )
+// the SSAO / SSGI ping pong targets, of the screen's size: AmbientOcclusion_AO and _blur address the normals, the
+// depth and each other with texelFetch at gl_FragCoord, in screen pixels
+static void R_AmbientOcclusionImage_ResNative( idImage* image )
 {
-	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() / 4 ), Max( 1, renderSystem->GetHeight() / 4 ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_RGBA );
+	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() ), Max( 1, renderSystem->GetHeight() ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_RGBA );
 }
 
 static void R_HierarchicalZBufferImage_ResNative( idImage* image )
@@ -938,9 +939,9 @@ void idImageManager::CreateIntrinsicImages()
 	currentNormalsImage = ( this->*RenderTargetFromFunction )( "_currentNormals", R_GeometryBufferImage_ResNative );
 
 #if defined( ANDROID ) && !defined( USE_VULKAN )
-	// allocated at the quarter resolution of ambientOcclusionFBO[] from the start
-	ambientOcclusionImage[0] = ( this->*RenderTargetFromFunction )( "_ao0", R_AmbientOcclusionImage_ResQuarter );
-	ambientOcclusionImage[1] = ( this->*RenderTargetFromFunction )( "_ao1", R_AmbientOcclusionImage_ResQuarter );
+	// of the screen's size, as ambientOcclusionFBO[]: the SSAO shaders work in screen pixels
+	ambientOcclusionImage[0] = ( this->*RenderTargetFromFunction )( "_ao0", R_AmbientOcclusionImage_ResNative );
+	ambientOcclusionImage[1] = ( this->*RenderTargetFromFunction )( "_ao1", R_AmbientOcclusionImage_ResNative );
 #else
 	ambientOcclusionImage[0] = ImageFromFunction( "_ao0", R_SMAAImage_ResNative );
 	ambientOcclusionImage[1] = ImageFromFunction( "_ao1", R_SMAAImage_ResNative );
@@ -951,12 +952,10 @@ void idImageManager::CreateIntrinsicImages()
 
 #if defined( ANDROID ) && !defined( USE_VULKAN )
 	// transient targets whose passes never overlap share their storage, see renderTargetAlias_t
-	bloomRenderImage[0]->SetRenderTargetAliasKey( RT_ALIAS_QUARTER_A );
-	ambientOcclusionImage[0]->SetRenderTargetAliasKey( RT_ALIAS_QUARTER_A );
-	bloomRenderImage[1]->SetRenderTargetAliasKey( RT_ALIAS_QUARTER_B );
-	ambientOcclusionImage[1]->SetRenderTargetAliasKey( RT_ALIAS_QUARTER_B );
 	currentNormalsImage->SetRenderTargetAliasKey( RT_ALIAS_FULL_A );
 	smaaEdgesImage->SetRenderTargetAliasKey( RT_ALIAS_FULL_A );
+	ambientOcclusionImage[0]->SetRenderTargetAliasKey( RT_ALIAS_FULL_B );
+	smaaBlendImage->SetRenderTargetAliasKey( RT_ALIAS_FULL_B );
 #endif
 
 	// scratchImage is used for screen wipes/doublevision etc..

@@ -512,8 +512,13 @@ void R_SetNewMode( const bool fullInit )
 		}
 		//GK: Bad Hack Time: Sadly I still haven't figure out to resolve the graphical issues with SSAO on very high resolutions. So for now just disable it and hide the option
 		idLib::Printf("Changing to Height: %d\n", parms.height);
+#ifndef ANDROID
 		game->SetCVarBool("com_hideSSAO", parms.height > 1080);
 		r_useSSAO.SetBool(parms.height > 1080 ? false : r_useSSAO.GetBool());
+#else
+		// the SSAO of Android works at any height: its targets follow the screen (EnsureAmbientOcclusionTargets)
+		game->SetCVarBool("com_hideSSAO", false);
+#endif
 		switch (r_antiAliasing.GetInteger())
 		{
 		case ANTI_ALIASING_MSAA_2X:

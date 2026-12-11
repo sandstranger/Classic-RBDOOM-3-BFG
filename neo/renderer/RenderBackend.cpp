@@ -9380,6 +9380,20 @@ void idRenderBackend::Bloom( const viewDef_t* _viewDef )
 	
 	// BLOOM PING PONG rendering
 	renderProgManager.BindShader_HDRGlareChromatic();
+
+	// hdr_glare_chromatic steps its taps by rpWindowCoord.xy, a screen pixel: the post process passes set it so, but a
+	// view without post process surfaces left the classic screen shaders' 1 / 320 there and the glare smeared over
+	// half the screen
+	{
+		const int viewWidth = Max( 1, _viewDef->viewport.x2 - _viewDef->viewport.x1 + 1 );
+		const int viewHeight = Max( 1, _viewDef->viewport.y2 - _viewDef->viewport.y1 + 1 );
+		float windowCoordParm[4];
+		windowCoordParm[0] = 1.0f / viewWidth;
+		windowCoordParm[1] = 1.0f / viewHeight;
+		windowCoordParm[2] = 0.0f;
+		windowCoordParm[3] = 1.0f;
+		SetFragmentParm( RENDERPARM_WINDOWCOORD, windowCoordParm ); // rpWindowCoord
+	}
 	
 	// The old loop rendered one extra blur pass whose destination was immediately
 	// invalidated and never sampled by the composite. Skip that wasted full-screen

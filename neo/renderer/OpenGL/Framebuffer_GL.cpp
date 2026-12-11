@@ -81,7 +81,7 @@ scene off. The copies and blits of the scene color read the texture through hdrR
 */
 
 static idCVar r_postProcessScale("r_postProcessScale", "0.25", CVAR_FLOAT | CVAR_ARCHIVE,
-                                 "Resolution scale for post-process effects (bloom, SSAO). Range: 0.25 to 1.0");
+                                 "Resolution scale of the bloom targets, 0.25 a quarter of the screen as the original. Range: 0.25 to 1.0; SSAO always works at the screen's size");
 static idCVar r_useTileBasedOptimizations("r_useTileBasedOptimizations", "1",
         CVAR_RENDERER | CVAR_BOOL | CVAR_ARCHIVE,
         "Use framebuffer invalidation for tile-based mobile GPUs");
@@ -882,7 +882,7 @@ bool Framebuffer::EnsureBloomTargets()
 {
 	int w, h;
 	R_ScreenSize( w, h );
-	const float scale = idMath::ClampFloat( 0.1f, 1.0f, r_postProcessScale.GetFloat() );
+	const float scale = idMath::ClampFloat( 0.25f, 1.0f, r_postProcessScale.GetFloat() );
 	const int bloomWidth = Max( 1, idMath::Ftoi( w * scale ) );
 	const int bloomHeight = Max( 1, idMath::Ftoi( h * scale ) );
 
@@ -904,8 +904,11 @@ bool Framebuffer::EnsureAmbientOcclusionTargets()
 {
 	int w, h;
 	R_ScreenSize( w, h );
-	const int aoWidth = Max( 1, w / 4 );
-	const int aoHeight = Max( 1, h / 4 );
+	// of the screen's size: AmbientOcclusion_AO and _blur address the normals, the depth and each other with
+	// texelFetch at gl_FragCoord, in screen pixels. At a quarter of it the occlusion took the screen's corner and the
+	// blur read past its source
+	const int aoWidth = Max( 1, w );
+	const int aoHeight = Max( 1, h );
 
 	for( int i = 0; i < MAX_SSAO_BUFFERS; i++ )
 	{
@@ -1165,7 +1168,7 @@ void Framebuffer::Init()
 	// always made: SSAO bound them when r_ssaoFiltering was turned on after start up, while they didn't exist
 	for( int i = 0; i < MAX_SSAO_BUFFERS; i++ )
 	{
-		globalFramebuffers.ambientOcclusionFBO[i] = new Framebuffer( va( "_aoRender%i", i ), screenWidth / 4, screenHeight / 4 );
+		globalFramebuffers.ambientOcclusionFBO[i] = new Framebuffer( va( "_aoRender%i", i ), screenWidth, screenHeight );
 	}
 
 	for( int i = 0; i < MAX_HIERARCHICAL_ZBUFFERS; i++ )

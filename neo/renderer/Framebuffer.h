@@ -77,9 +77,8 @@ another image or deleted while the GPU still has commands for it in flight: no f
 enum renderTargetAlias_t
 {
 	RT_ALIAS_NONE = 0,
-	RT_ALIAS_QUARTER_A,		// _bloomRender0 (Bloom -> BloomComposite) and _ao0 (SSAO / SSGI of a view)
-	RT_ALIAS_QUARTER_B,		// _bloomRender1 and _ao1
 	RT_ALIAS_FULL_A,		// _currentNormals (ambient pass -> SSAO / SSGI of a view) and _smaaEdges (PostProcess)
+	RT_ALIAS_FULL_B,		// _ao0 (SSAO / SSGI of a view) and _smaaBlend (PostProcess); _ao1 is read with _ao0
 };
 
 struct RenderTargetDesc

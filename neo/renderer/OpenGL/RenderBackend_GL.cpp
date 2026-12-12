@@ -2900,9 +2900,8 @@ void idRenderBackend::CheckCVars()
 			break;
 	}
 #else
+	// SSAO and the motion blur are the player's: their depth comes from _currentDepth, see Framebuffer::CopyBackBufferDepth
 	r_fullscreen.SetInteger( 1 );
-	r_useSSAO.SetInteger(0);
-	r_motionBlur.SetInteger(0);
 	com_engineHz.SetInteger(r_displayRefresh.GetInteger());
     static const float targetFovValue = 86.0f;
     const auto currentFovValue = g_fov.GetFloat();

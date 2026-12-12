@@ -407,6 +407,7 @@ private:
 	int					numShadowAtlasLights;
 	int					shadowAtlasSize;
 	bool				hdrTargetClearedThisFrame;	// the first HDR view of a frame clears the HDR color
+	bool				viewDepthReady;				// _currentDepth holds the depth of the view: SSAO, SSGI, the motion blur
 	bool				skipBackBufferClear;		// a HDR view's tonemap replaces the whole back buffer this frame
 	int					drawCategory;				// drawCategory_t of the draws now, for the counters
 #endif

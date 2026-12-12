@@ -254,6 +254,11 @@ public:
     static bool BeginSceneRead();					// hdrFBO is bound and multisampled: hdrResolveFBO becomes the read framebuffer
     static void EndSceneRead();						// hdrFBO is the read framebuffer again
 
+#if defined(ANDROID)
+    // the depth of a view drawn into the back buffer (no HDR) into _currentDepth, for SSAO, SSGI and the motion blur
+    static bool CopyBackBufferDepth( int x, int y, int width, int height );
+#endif
+
     // listFramebuffers
     static void PrintRenderTargets( bool verbose );
 
@@ -363,6 +368,7 @@ struct globalFramebuffers_t
     Framebuffer* ambientOcclusionFBO[MAX_SSAO_BUFFERS];
     Framebuffer* csDepthFBO[MAX_HIERARCHICAL_ZBUFFERS];
     Framebuffer* geometryBufferFBO;
+    Framebuffer* depthCopyFBO;		// _currentDepth alone, the destination of CopyBackBufferDepth (Android)
     Framebuffer* smaaEdgesFBO;
     Framebuffer* smaaBlendFBO;
 };

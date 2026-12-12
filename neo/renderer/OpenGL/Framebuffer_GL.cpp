@@ -56,6 +56,7 @@ the resolution never leaves storage behind and never allocates during normal fra
 	SSAO / SSGI filtering		_ao0/1 -> ambientOcclusionFBO, quarter size		SSAO of a view
 	SSAO / SSGI					_cszBuffer mips -> csDepthFBO					SSAO of a view
 	SSAO / SSGI					_currentNormals -> geometryBufferFBO			ambient pass -> SSAO of a view
+	SSAO / SSGI / motion blur	_currentDepth -> depthCopyFBO, without HDR		the back buffer's depth of a view
 	SMAA						_smaaEdges, _smaaBlend -> smaa*FBO				PostProcess
 	shadow mapping				_shadowAtlas -> shadowAtlasFBO					ShadowAtlasPass -> the views of a frame
 	shadow mapping				_shadowCache -> shadowCacheFBO					static casters, kept between frames
@@ -73,8 +74,9 @@ passes after it add to as they would to the samples. The depth stencil is not a 
 EXT_multisampled_render_to_texture2 discards a multisampled depth stencil texture at every resolve,
 while a renderbuffer keeps its samples: the EQUAL depth test of the interactions and the stencil shadows
 after a break still see every sample. It is only written out when a pass breaks, the end of a view
-invalidates it. _currentDepth gets no storage then, so SSAO and SSGI, which read it, turn MSAA of the
-scene off. The copies and blits of the scene color read the texture through hdrResolveFBO
+invalidates it. _currentDepth gets no storage then, so SSAO, SSGI and the motion blur, which read it,
+turn MSAA of the scene off. Without HDR a view is drawn into the back buffer, whose depth CopyBackBufferDepth
+blits into _currentDepth for them. The copies and blits of the scene color read the texture through hdrResolveFBO
 (Framebuffer::BeginSceneRead), so they never read a multisampled framebuffer.
 
 ================================================================================================
@@ -98,9 +100,10 @@ globalFramebuffers_t globalFramebuffers;
 #if defined(ANDROID)
 extern idCVar r_shadowAtlasSize;
 extern idCVar r_shadowCacheSize;
+extern idCVar r_motionBlur;
 
 static idCVar r_hdrMultisample( "r_hdrMultisample", "1", CVAR_RENDERER | CVAR_BOOL | CVAR_ARCHIVE,
-		"with r_useHDR, render the scene with the MSAA samples of r_antiAliasing, the color resolved on the tile (EXT_multisampled_render_to_texture2; not with r_useSSAO / r_useSSGI)" );
+		"with r_useHDR, render the scene with the MSAA samples of r_antiAliasing, the color resolved on the tile (EXT_multisampled_render_to_texture2; not with r_useSSAO / r_useSSGI / r_motionBlur)" );
 #endif
 
 // frames since start up, for the ages of the pool entries and of the optional targets
@@ -682,6 +685,7 @@ static void R_ReleaseTargetGroup( optionalTargetGroup_t group )
 			R_DetachFramebuffer( globalFramebuffers.hdrFBO );
 			R_DetachFramebuffer( globalFramebuffers.hdrResolveFBO );
 			R_DetachFramebuffer( globalFramebuffers.geometryBufferFBO );
+			R_DetachFramebuffer( globalFramebuffers.depthCopyFBO );
 			R_ReleaseImage( globalImages->currentRenderHDRImage );
 			R_ReleaseImage( globalImages->currentDepthImage );
 			break;
@@ -766,6 +770,13 @@ static int R_SceneMultisamples( const char** whyNot )
 	if( r_useSSAO.GetBool() || r_useSSGI.GetBool() )
 	{
 		*whyNot = "r_useSSAO / r_useSSGI read the scene depth from a texture";
+		return 0;
+	}
+
+	// the motion blur too, after the view (idRenderBackend::MotionBlur)
+	if( r_motionBlur.GetInteger() > 0 )
+	{
+		*whyNot = "r_motionBlur reads the scene depth from a texture";
 		return 0;
 	}
 
@@ -974,6 +985,102 @@ bool Framebuffer::EnsureGeometryBufferTargets()
 	return true;
 }
 
+/*
+==================
+Framebuffer::CopyBackBufferDepth
+
+A 3D view without HDR is drawn into the back buffer, while SSAO, SSGI (the normals pass tests its depth against
+it) and the motion blur read the depth of the view from _currentDepth. idImage::CopyDepthbuffer can't fill it
+here: glCopyTexImage2D takes no depth format in GLES. A blit of the depth can, between the same depth stencil
+formats: the back buffer's has to be 24 bits of depth and 8 of stencil, as _currentDepth (GL_DEPTH24_STENCIL8).
+A multisampled back buffer is resolved by the blit, the rectangles are the same. The blit ends the render pass
+of the back buffer and the draws after it load it again, so it is done only for a view that needs it.
+==================
+*/
+bool Framebuffer::CopyBackBufferDepth( int x, int y, int width, int height )
+{
+	Framebuffer* fbo = globalFramebuffers.depthCopyFBO;
+	if( !IsDefaultFramebufferActive() || fbo == nullptr || width <= 0 || height <= 0 )
+	{
+		return false;
+	}
+
+	// the depth stencil format of the back buffer, once: the window keeps its EGL config
+	static int backBufferDepthMatches = -1;
+	if( backBufferDepthMatches < 0 )
+	{
+		GLint depthBits = 0;
+		GLint stencilBits = 0;
+		GLint depthType = GL_NONE;
+		glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depthBits );
+		glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_STENCIL, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencilBits );
+		if( depthBits > 0 )
+		{
+			glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH, GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &depthType );
+		}
+		backBufferDepthMatches = ( depthBits == 24 && stencilBits == 8 && depthType == GL_UNSIGNED_NORMALIZED ) ? 1 : 0;
+		if( backBufferDepthMatches )
+		{
+			common->Printf( "SSAO / motion blur without HDR: the depth of the back buffer is copied into _currentDepth\n" );
+		}
+		else
+		{
+			common->Warning( "SSAO / motion blur without HDR: the back buffer's depth (%d bits, stencil %d, type 0x%x) is no GL_DEPTH24_STENCIL8, "
+							 "it can't be copied into _currentDepth: they are skipped, with r_useHDR they work", depthBits, stencilBits, depthType );
+		}
+	}
+	if( backBufferDepthMatches == 0 )
+	{
+		return false;
+	}
+
+	int w, h;
+	R_ScreenSize( w, h );
+	idImage* depth = globalImages->currentDepthImage;
+	depth->Resize( w, h );
+	if( !depth->EnsureAllocated() )
+	{
+		return false;
+	}
+	if( fbo->GetDepthAttachment() != depth->texnum || fbo->GetWidth() != w || fbo->GetHeight() != h )
+	{
+		idScopedFramebufferBind bind( fbo );
+		fbo->AttachImageDepth( GL_TEXTURE_2D, depth );
+		fbo->Resize( w, h );
+		fbo->Check();
+	}
+	R_MarkTargetGroup( RTG_SCENE );
+
+	// a blit writes inside the scissor rectangle only, the depth write mask is restored as it was
+	const GLboolean scissorTest = glIsEnabled( GL_SCISSOR_TEST );
+	GLboolean depthWrites = GL_TRUE;
+	glGetBooleanv( GL_DEPTH_WRITEMASK, &depthWrites );
+	if( scissorTest )
+	{
+		glDisable( GL_SCISSOR_TEST );
+	}
+	if( !depthWrites )
+	{
+		glDepthMask( GL_TRUE );
+	}
+
+	// the back buffer stays the read framebuffer, Bind keeps track of both being it
+	glBindFramebuffer( GL_DRAW_FRAMEBUFFER, fbo->GetFramebuffer() );
+	glBlitFramebuffer( x, y, x + width, y + height, x, y, x + width, y + height, GL_DEPTH_BUFFER_BIT, GL_NEAREST );
+	glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
+
+	if( !depthWrites )
+	{
+		glDepthMask( GL_FALSE );
+	}
+	if( scissorTest )
+	{
+		glEnable( GL_SCISSOR_TEST );
+	}
+	tr.backend.pc.c_copyFrameBuffer++;
+	return true;
+}
+
 bool Framebuffer::EnsureSMAATargets()
 {
 	int w, h;
@@ -1056,6 +1163,7 @@ void Framebuffer::UpdateOptionalTargets()
 {
 	const bool ssao = r_useSSAO.GetBool();
 	const bool ssgi = r_useSSGI.GetBool();
+	const bool motionBlur = r_motionBlur.GetInteger() > 0;
 	const int idleFrames = r_renderTargetIdleFrames.GetInteger();
 
 	// a new depth format for the shadow maps: the next use allocates them with it
@@ -1070,7 +1178,7 @@ void Framebuffer::UpdateOptionalTargets()
 		}
 	}
 
-	if( !r_useHDR.GetBool() && !ssao && !ssgi )
+	if( !r_useHDR.GetBool() && !ssao && !ssgi && !motionBlur )
 	{
 		R_ReleaseTargetGroup( RTG_SCENE );
 	}
@@ -1179,6 +1287,12 @@ void Framebuffer::Init()
 	globalFramebuffers.geometryBufferFBO = new Framebuffer( "_gbuffer", screenWidth, screenHeight );
 	globalFramebuffers.smaaEdgesFBO = new Framebuffer( "_smaaEdges", screenWidth, screenHeight );
 	globalFramebuffers.smaaBlendFBO = new Framebuffer( "_smaaBlend", screenWidth, screenHeight );
+
+	// depth only: the copies of the back buffer's depth, see CopyBackBufferDepth
+	globalFramebuffers.depthCopyFBO = new Framebuffer( "_depthCopy", screenWidth, screenHeight );
+	globalFramebuffers.depthCopyFBO->Bind();
+	glDrawBuffers( 1, noDrawBuffers );
+	glReadBuffer( GL_NONE );
 
 	Unbind();
 }

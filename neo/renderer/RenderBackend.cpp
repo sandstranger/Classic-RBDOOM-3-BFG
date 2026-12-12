@@ -10339,6 +10339,11 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 		Framebuffer::Unbind();
 	}
 
+	// SSAO, SSGI and the motion blur read the depth of the view from _currentDepth: a single sampled HDR scene
+	// renders into it, the back buffer's depth is copied into it when one of them needs it (CopyBackBufferDepth)
+	viewDepthReady = useSceneFBO && globalFramebuffers.hdrFBO->GetSamples() == 0
+					 && globalFramebuffers.hdrFBO->GetDepthAttachment() == globalImages->currentDepthImage->texnum;
+
 	// SetBuffer only clears the back buffer, the first HDR view of the frame clears the HDR color.
 	// Later views keep it, a mirror's subview leaves its image there.
 	const bool clearColor = useSceneFBO && !hdrTargetClearedThisFrame;
@@ -10417,7 +10422,21 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	//
 	// fill the geometric buffer with normals and roughness
 	//-------------------------------------------------
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// its depth test is against _currentDepth, which SSAO reads too: the depth of a view in the back buffer
+	// goes there first (the main view, SSAO skips subviews)
+	if( ( r_useSSAO.GetBool() || r_useSSGI.GetBool() ) && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview )
+	{
+		const idScreenRect& viewport = viewDef->viewport;
+		viewDepthReady = Framebuffer::CopyBackBufferDepth( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+	}
+	if( viewDepthReady )
+	{
+		AmbientPass( drawSurfs, numDrawSurfs, true );
+	}
+#else
 	AmbientPass( drawSurfs, numDrawSurfs, true );
+#endif
 
 	//-------------------------------------------------
 	// fill the depth buffer and the color buffer with precomputed Q3A style lighting
@@ -10432,16 +10451,33 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	//-------------------------------------------------
 	// capture the depth for the motion blur before rendering any post process surfaces that may contribute to the depth
 	//-------------------------------------------------
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// glCopyTexImage2D takes no depth in GLES: the back buffer's depth is blitted, unless SSAO had it copied
+	// already (nothing after the depth pass wrote depth since)
+	if( r_motionBlur.GetInteger() > 0 && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview && _viewDef->viewEntitys != NULL )
+	{
+		const idScreenRect& viewport = viewDef->viewport;
+		viewDepthReady = Framebuffer::CopyBackBufferDepth( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+	}
+#else
 	if( ( r_motionBlur.GetInteger() > 0 ||  r_useSSAO.GetBool() || r_useSSGI.GetBool() ) && !r_useHDR.GetBool() )
 	{
 		const idScreenRect& viewport = viewDef->viewport;
 		globalImages->currentDepthImage->CopyDepthbuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
 	}
+#endif
 	
 	//-------------------------------------------------
 	// darken the scene using the screen space ambient occlusion
 	//-------------------------------------------------
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	if( viewDepthReady )
+	{
+		DrawScreenSpaceAmbientOcclusion( _viewDef );
+	}
+#else
 	DrawScreenSpaceAmbientOcclusion( _viewDef );
+#endif
 	//RB_SSGI( _viewDef );
 	
 	//-------------------------------------------------
@@ -10538,11 +10574,14 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	// RB: convert back from HDR to LDR range
 	if( useHDR && Framebuffer::EnsureExposureTargets() )
 	{
-		// Nothing reads the depth and stencil of the view once it is drawn,
-		// don't let the end of the render pass write them out to memory.
+		// Nothing reads the depth and stencil of the view once it is drawn, but the motion blur after it
+		// (_currentDepth): don't let the end of the render pass write them out to memory.
 		globalFramebuffers.hdrFBO->Bind();
-		const GLenum hdrDepthStencilAttachment[] = { GL_DEPTH_STENCIL_ATTACHMENT };
-		globalFramebuffers.hdrFBO->InvalidateAttachments( hdrDepthStencilAttachment, 1 );
+		if( r_motionBlur.GetInteger() <= 0 || _viewDef->isSubview )
+		{
+			const GLenum hdrDepthStencilAttachment[] = { GL_DEPTH_STENCIL_ATTACHMENT };
+			globalFramebuffers.hdrFBO->InvalidateAttachments( hdrDepthStencilAttachment, 1 );
+		}
 
 		/*
 		int x = backEnd.viewDef->viewport.x1;
@@ -10653,6 +10692,13 @@ void idRenderBackend::MotionBlur()
 	{
 		return;
 	}
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// _currentDepth must hold the depth of this view, see DrawViewInternal
+	if( !viewDepthReady )
+	{
+		return;
+	}
+#endif
 	
 	//GL_CheckErrors();
 	

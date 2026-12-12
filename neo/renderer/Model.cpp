@@ -54,10 +54,12 @@ idCVar idRenderModelStatic::r_slopNormal( "r_slopNormal", "0.02", CVAR_RENDERER,
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
 static idCVar r_staticBatching( "r_staticBatching", "1", CVAR_BOOL | CVAR_RENDERER, "Merge the surfaces of a static model that share a material" );
-// The world batches are entities of their own: drawn whenever any area they span is visible, and with
-// shadow volumes of their own on top of the prelight ones. r_mergeWorldSurfaces merges the visible world
-// surfaces every frame instead.
-static idCVar r_staticBatchingWorld( "r_staticBatchingWorld", "0", CVAR_BOOL | CVAR_RENDERER, "at map load, merge the world surfaces of a material across BSP areas into separate batch entities" );
+// The world batches are static world models (InitEmpty, by name), so a light with a prelight volume takes
+// their shadows from it as from the areas' (cda0c683 had turned them off: as entities of the game's kind they
+// built shadow volumes on top of the prelight ones). Their surfaces leave the areas' models, and their entity
+// is referenced in the areas their triangles face into (idRenderWorldLocal::AddWorldModelEntities); being
+// static world with the identity transform, r_mergeWorldSurfaces merges them every frame as the areas'.
+static idCVar r_staticBatchingWorld( "r_staticBatchingWorld", "1", CVAR_BOOL | CVAR_RENDERER, "at map load, merge the world surfaces of a material and a 2048 unit cell across BSP areas into static world models of their own" );
 static idCVar r_staticBatchingDebug( "r_staticBatchingDebug", "1", CVAR_BOOL | CVAR_RENDERER, "Log static batching cache statistics" );
 
 static const uint32_t STATIC_BATCH_CACHE_MAGIC = 0x53424348; // SBCH
@@ -1296,8 +1298,10 @@ void idRenderModelStatic::InitEmpty( const char* fileName )
 	// model names of the form _area* are static parts of the
 	// world, and have already been considered for optimized shadows
 	// other model names are inline entity models, and need to be
-	// shadowed normally
-	if( !idStr::Cmpn( fileName, "_area", 5 ) )
+	// shadowed normally. The world's static batches (_staticbatch_*,
+	// R_BuildWorldStaticBatches) are made of areas' surfaces: static
+	// parts of the world too
+	if( !idStr::Cmpn( fileName, "_area", 5 ) || !idStr::Cmpn( fileName, "_staticbatch_", 13 ) )
 	{
 		isStaticWorldModel = true;
 	}
@@ -1672,6 +1676,7 @@ void R_BuildWorldStaticBatches( idList<idRenderModel*, TAG_MODEL>& localModels, 
 		idRenderModelStatic* model;
 		int surfaceIndex;
 		int groupIndex;
+		bool batched;
 	};
 
 	idList<worldBatchGroup_t, TAG_MODEL> groups;
@@ -1699,9 +1704,17 @@ void R_BuildWorldStaticBatches( idList<idRenderModel*, TAG_MODEL>& localModels, 
 			staticBatchGroupKey_t key;
 			memset( &key, 0, sizeof( key ) );
 
+			bool skyStage = false;
+			for( int stage = 0; surface.shader != NULL && stage < surface.shader->GetNumStages(); stage++ )
+			{
+				const texgen_t texgen = surface.shader->GetStage( stage )->texture.texgen;
+				skyStage |= texgen == TG_SKYBOX_CUBE || texgen == TG_WOBBLESKY_CUBE;
+			}
+			// never the sky (an area's needsPortalSky reads its surfaces), mirrors and remote views
 			if( !R_StaticBatchGetCell( surface, key ) ||
 				surface.shader->ShouldCreateBackSides() ||
 				surface.shader->IsLOD() ||
+				surface.shader->IsPortalSky() || surface.shader->HasSubview() || skyStage ||
 				idStr::Icmp( surface.shader->GetName(), "textures/smf/portal_sky" ) == 0 ||
 				surface.geometry->numVerts > STATIC_BATCH_MAX_VERTS ||
 				surface.geometry->numIndexes > 1200000 )
@@ -1745,6 +1758,7 @@ void R_BuildWorldStaticBatches( idList<idRenderModel*, TAG_MODEL>& localModels, 
 			source.model = areaModel;
 			source.surfaceIndex = surfaceIndex;
 			source.groupIndex = groupIndex;
+			source.batched = false;
 			sources.Append( source );
 		}
 	}
@@ -1869,16 +1883,12 @@ void R_BuildWorldStaticBatches( idList<idRenderModel*, TAG_MODEL>& localModels, 
 		localModels.Append( batchModel );
 		outBatches.Append( batchModel );
 
-		// Keep BSP references and area bounds intact, but disable source draw calls.
+		// the sources leave their areas' models below, once every group has read them
 		for( int i = 0; i < sources.Num(); ++i )
 		{
 			if( sources[i].groupIndex == groupIndex )
 			{
-				modelSurface_t& original = sources[i].model->surfaces[sources[i].surfaceIndex];
-				if( original.geometry != NULL )
-				{
-					original.geometry->numIndexes = 0;
-				}
+				sources[i].batched = true;
 			}
 		}
 		batchedSourceSurfaces += group.sourceCount;
@@ -1899,6 +1909,53 @@ void R_BuildWorldStaticBatches( idList<idRenderModel*, TAG_MODEL>& localModels, 
 		}
 	}
 
+	// The batched surfaces out of their areas' models: their geometry freed, not kept with no indexes (the
+	// batches hold it), the ids the indexes again; the models' bounds stay the areas'. The sources come area by
+	// area, surface by surface.
+	for( int i = 0; i < sources.Num(); )
+	{
+		idRenderModelStatic* areaModel = sources[i].model;
+		idList<bool> taken;
+		taken.SetNum( areaModel->surfaces.Num() );
+		for( int s = 0; s < taken.Num(); s++ )
+		{
+			taken[s] = false;
+		}
+		bool any = false;
+		for( ; i < sources.Num() && sources[i].model == areaModel; i++ )
+		{
+			if( sources[i].batched )
+			{
+				taken[sources[i].surfaceIndex] = true;
+				any = true;
+			}
+		}
+		if( !any )
+		{
+			continue;
+		}
+		idList<modelSurface_t, TAG_MODEL> kept;
+		for( int s = 0; s < areaModel->surfaces.Num(); s++ )
+		{
+			if( taken[s] )
+			{
+				R_FreeStaticTriSurf( areaModel->surfaces[s].geometry );
+			}
+			else
+			{
+				modelSurface_t surface = areaModel->surfaces[s];
+				surface.id = kept.Num();
+				kept.Append( surface );
+			}
+		}
+		areaModel->surfaces = kept;
+	}
+
+	if( createdBatches > 0 )
+	{
+		common->Printf( "Static batching: %d world surfaces of %s in %d batches\n", batchedSourceSurfaces,
+			mapName != NULL ? mapName : "<unknown>", createdBatches );
+	}
 	if( r_staticBatchingDebug.GetBool() )
 	{
 		common->Printf( "Static batching world summary: %s, eligible=%d, batched=%d, batches=%d, cacheHits=%d, cacheMisses=%d\n",

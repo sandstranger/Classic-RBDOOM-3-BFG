@@ -1067,24 +1067,11 @@ idRenderWorldLocal::AddWorldModelEntities
 */
 void idRenderWorldLocal::AddWorldModelEntities()
 {
-	// Create map-wide, cached batches from matching opaque surfaces across BSP areas.
+	// Map-wide, cached batches of matching opaque surfaces across BSP areas (Model.cpp): made from the
+	// areas' models the first time, kept with the world's models after that (a map retained). Their entities
+	// come after the areas', so an area's entity keeps the index of its area.
 	idList<idRenderModel*, TAG_MODEL> staticBatches;
 	R_BuildWorldStaticBatches( localModels, mapName.c_str(), staticBatches );
-	for( int batchIndex = 0; batchIndex < staticBatches.Num(); ++batchIndex )
-	{
-		renderEntity_t parms;
-		memset( &parms, 0, sizeof( parms ) );
-		parms.hModel = staticBatches[batchIndex];
-		parms.bounds = staticBatches[batchIndex]->Bounds();
-		parms.axis[0][0] = 1.0f;
-		parms.axis[1][1] = 1.0f;
-		parms.axis[2][2] = 1.0f;
-		parms.shaderParms[0] = 1.0f;
-		parms.shaderParms[1] = 1.0f;
-		parms.shaderParms[2] = 1.0f;
-		parms.shaderParms[3] = 1.0f;
-		AddEntityDef( &parms );
-	}
 
 	// add the world model for each portal area
 	// we can't just call AddEntityDef, because that would place the references
@@ -1146,6 +1133,88 @@ void idRenderWorldLocal::AddWorldModelEntities()
 		R_DeriveEntityData( def );
 		
 		AddEntityRefToArea( def, &portalAreas[i] );
+	}
+
+	// Every static batch drawn as an area's model is, referenced in the areas its triangles face into: a world
+	// surface lies on its area's boundary, so its centre a unit along its normal, one way or the other, is in
+	// it. Not by its bounds (AddEntityDef): a flat batch on a BSP plane went to one side of it only, and a
+	// box over several areas reached areas none of its triangles is in. Nothing found (a batch in solid): the
+	// areas its bounds touch.
+	idList<bool> batchAreas;
+	batchAreas.SetNum( numPortalAreas );
+	for( int batchIndex = 0; batchIndex < staticBatches.Num() && numPortalAreas > 0; ++batchIndex )
+	{
+		idRenderModel* batch = staticBatches[batchIndex];
+		for( int a = 0; a < numPortalAreas; a++ )
+		{
+			batchAreas[a] = false;
+		}
+		bool found = false;
+		for( int s = 0; s < batch->NumSurfaces(); s++ )
+		{
+			const srfTriangles_t* tri = batch->Surface( s )->geometry;
+			if( tri == NULL || tri->verts == NULL || tri->indexes == NULL )
+			{
+				continue;
+			}
+			for( int k = 0; k + 2 < tri->numIndexes; k += 3 )
+			{
+				const idVec3& a = tri->verts[tri->indexes[k]].xyz;
+				const idVec3& b = tri->verts[tri->indexes[k + 1]].xyz;
+				const idVec3& c = tri->verts[tri->indexes[k + 2]].xyz;
+				const idVec3 center = ( a + b + c ) * ( 1.0f / 3.0f );
+				idVec3 normal = ( b - a ).Cross( c - a );
+				normal.Normalize();
+				for( int side = 0; side < 2; side++ )
+				{
+					const int area = PointInArea( side == 0 ? center + normal : center - normal );
+					if( area >= 0 && area < numPortalAreas )
+					{
+						batchAreas[area] = true;
+						found = true;
+					}
+				}
+			}
+		}
+		if( !found )
+		{
+			for( int a = 0; a < numPortalAreas; a++ )
+			{
+				const idRenderModel* areaModel = renderModelManager->CheckModel( va( "_area%i", a ) );
+				batchAreas[a] = areaModel != NULL && areaModel->Bounds().IntersectsBounds( batch->Bounds() );
+			}
+		}
+
+		idRenderEntityLocal* def = new( TAG_RENDER_ENTITY ) idRenderEntityLocal;
+		int index = entityDefs.FindNull();
+		if( index == -1 )
+		{
+			index = entityDefs.Append( def );
+		}
+		else
+		{
+			entityDefs[index] = def;
+		}
+		def->index = index;
+		def->world = this;
+		def->parms.hModel = batch;
+		def->localReferenceBounds = batch->Bounds();
+		def->globalReferenceBounds = batch->Bounds();
+		def->parms.axis[0][0] = 1.0f;
+		def->parms.axis[1][1] = 1.0f;
+		def->parms.axis[2][2] = 1.0f;
+		def->parms.shaderParms[0] = 1.0f;
+		def->parms.shaderParms[1] = 1.0f;
+		def->parms.shaderParms[2] = 1.0f;
+		def->parms.shaderParms[3] = 1.0f;
+		R_DeriveEntityData( def );
+		for( int a = 0; a < numPortalAreas; a++ )
+		{
+			if( batchAreas[a] )
+			{
+				AddEntityRefToArea( def, &portalAreas[a] );
+			}
+		}
 	}
 }
 

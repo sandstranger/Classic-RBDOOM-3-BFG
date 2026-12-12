@@ -10423,12 +10423,21 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	// fill the geometric buffer with normals and roughness
 	//-------------------------------------------------
 #if defined(ANDROID) && !defined(USE_VULKAN)
-	// its depth test is against _currentDepth, which SSAO reads too: the depth of a view in the back buffer
-	// goes there first (the main view, SSAO skips subviews)
-	if( ( r_useSSAO.GetBool() || r_useSSGI.GetBool() ) && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview )
+	// Its depth test is EQUAL against _currentDepth, which SSAO reads too. A view in the back buffer has no such
+	// texture: the depth pass runs again into the geometry buffer, single sampled, with the alpha tested holes of
+	// its perforated surfaces (the normals pass has no alpha test of its own, EQUAL keeps it out of the holes).
+	// A copy of the back buffer's depth does not do: under MSAA it is a sample's depth, off the pixel centre the
+	// normals are rasterized at, and EQUAL failed on every surface the view sees at a slant.
+	if( ( r_useSSAO.GetBool() || r_useSSGI.GetBool() ) && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview
+			&& Framebuffer::EnsureGeometryBufferTargets() )
 	{
-		const idScreenRect& viewport = viewDef->viewport;
-		viewDepthReady = Framebuffer::CopyBackBufferDepth( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+		globalFramebuffers.geometryBufferFBO->Bind();
+		GL_State( GLS_DEFAULT, true );		// depth writes on for the clear
+		GL_Clear( false, true, true, STENCIL_SHADOW_TEST_VALUE, 0.0f, 0.0f, 0.0f, 0.0f, false );
+		FillDepthBufferFast( drawSurfs, numDrawSurfs );
+		Framebuffer::Unbind();
+		currentSpace = NULL;
+		viewDepthReady = true;
 	}
 	if( viewDepthReady )
 	{

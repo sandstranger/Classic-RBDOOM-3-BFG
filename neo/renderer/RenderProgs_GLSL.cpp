@@ -942,6 +942,28 @@ bool R_GLSLClipIsAlphaTest( const char* hlslFileName, rpStage_t stage )
     return name.Icmpn( "texture_color", 13 ) == 0;
 }
 
+/*
+========================
+R_GLSLReadsDepth
+
+The fragment header makes every sampler2D mediump, and a texture read returns the precision of its sampler: fp16
+on the tile GPUs. The window depth near 1.0 in 11 bits of mantissa is a step of about 0.0005, which SSAO turned
+into camera space Z of rings (-3 / ( 1 - d ): AmbientOcclusion_minify writes the raw depth into _cszBuffer,
+mediump on its way out too, AmbientOcclusion_AO makes Z of it). These programs read _currentDepth / _cszBuffer:
+their samplers and their color output are highp. Fullscreen passes of their own, the cost is nothing.
+========================
+*/
+bool R_GLSLReadsDepth( const char* hlslFileName, rpStage_t stage )
+{
+    if( glConfig.driverType != GLDRV_OPENGL_MESA || stage != SHADER_STAGE_FRAGMENT )
+    {
+        return false;
+    }
+    idStr name( hlslFileName );
+    name.StripPath();
+    return name.Icmpn( "AmbientOcclusion", 16 ) == 0 || name.Icmpn( "DeepGBufferRadiosity", 20 ) == 0 || name.Icmpn( "motionBlur", 10 ) == 0;
+}
+
 bool R_GLSLUsesTextureLodBias( const char* hlslFileName, rpStage_t stage )
 {
     if( glConfig.driverType != GLDRV_OPENGL_MESA || stage != SHADER_STAGE_FRAGMENT )
@@ -1450,6 +1472,7 @@ idStr idRenderProgManager::ConvertCG2GLSL( const idStr& in, const char* name, rp
     bool inMain = false;
     bool justEnteredMain = false;
     const bool textureLodBias = R_GLSLUsesTextureLodBias( name, stage );
+    const bool readsDepth = R_GLSLReadsDepth( name, stage );
     const char* uniformArrayName = ( stage == SHADER_STAGE_VERTEX ) ? VERTEX_UNIFORM_ARRAY_NAME : FRAGMENT_UNIFORM_ARRAY_NAME;
     char newline[128] = { "\n" };
 
@@ -1642,6 +1665,10 @@ idStr idRenderProgManager::ConvertCG2GLSL( const idStr& in, const char* name, rp
                     if( varsOut[i].declareInOut )
                     {
                         const char* prec = GetPrecisionForInOutVariable( varsOut[i] );
+                        if( readsDepth && varsOut[i].nameGLSL == "fo_FragColor" )
+                        {
+                            prec = "highp";		// the raw depth _cszBuffer keeps, see R_GLSLReadsDepth
+                        }
                         idStr precStr = prec[0] ? idStr(prec) + " " : idStr("");
 
                         if( vkGLSL )
@@ -1990,6 +2017,11 @@ idStr idRenderProgManager::ConvertCG2GLSL( const idStr& in, const char* name, rp
                 if( textureLodBias )
                 {
                     p.Replace( GLSL_ES_TEX2D, GLSL_ES_TEX2D_LOD_BIAS );
+                }
+                if( readsDepth )
+                {
+                    // before the tex2D() helpers: their sampler parameters take the default precision too
+                    p.Replace( "precision mediump sampler2D;\n", "precision highp sampler2D;\n" );
                 }
                 if( R_GLSLClipIsAlphaTest( name, stage ) && !( shaderFeatures & IDBIT( USE_ALPHA_TEST ) ) )
                 {

@@ -220,6 +220,8 @@ enum rpBinding_t
 // GLES has no GL_TEXTURE_LOD_BIAS: r_lodBias reaches the lit surface programs through this uniform instead
 #define TEXTURE_LOD_BIAS_UNIFORM_NAME			"uTextureLodBias"
 bool R_GLSLUsesTextureLodBias( const char* hlslFileName, rpStage_t stage );
+// the GLES fragment programs that read the depth (SSAO, SSGI, the motion blur): highp samplers and output
+bool R_GLSLReadsDepth( const char* hlslFileName, rpStage_t stage );
 
 static const int AT_VS_IN			= IDBIT( 1 );
 static const int AT_VS_OUT			= IDBIT( 2 );

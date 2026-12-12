@@ -56,7 +56,7 @@ the resolution never leaves storage behind and never allocates during normal fra
 	SSAO / SSGI filtering		_ao0/1 -> ambientOcclusionFBO, quarter size		SSAO of a view
 	SSAO / SSGI					_cszBuffer mips -> csDepthFBO					SSAO of a view
 	SSAO / SSGI					_currentNormals -> geometryBufferFBO			ambient pass -> SSAO of a view
-	SSAO / SSGI / motion blur	_currentDepth -> depthCopyFBO, without HDR		the back buffer's depth of a view
+	motion blur					_currentDepth -> depthCopyFBO, without HDR		the back buffer's depth of a view
 	SMAA						_smaaEdges, _smaaBlend -> smaa*FBO				PostProcess
 	shadow mapping				_shadowAtlas -> shadowAtlasFBO					ShadowAtlasPass -> the views of a frame
 	shadow mapping				_shadowCache -> shadowCacheFBO					static casters, kept between frames
@@ -75,8 +75,9 @@ EXT_multisampled_render_to_texture2 discards a multisampled depth stencil textur
 while a renderbuffer keeps its samples: the EQUAL depth test of the interactions and the stencil shadows
 after a break still see every sample. It is only written out when a pass breaks, the end of a view
 invalidates it. _currentDepth gets no storage then, so SSAO, SSGI and the motion blur, which read it,
-turn MSAA of the scene off. Without HDR a view is drawn into the back buffer, whose depth CopyBackBufferDepth
-blits into _currentDepth for them. The copies and blits of the scene color read the texture through hdrResolveFBO
+turn MSAA of the scene off. Without HDR a view is drawn into the back buffer: for SSAO / SSGI the depth pass
+runs again into geometryBufferFBO (_currentDepth, see DrawViewInternal), for the motion blur alone
+CopyBackBufferDepth blits the back buffer's depth into _currentDepth. The copies and blits of the scene color read the texture through hdrResolveFBO
 (Framebuffer::BeginSceneRead), so they never read a multisampled framebuffer.
 
 ================================================================================================
@@ -989,9 +990,10 @@ bool Framebuffer::EnsureGeometryBufferTargets()
 ==================
 Framebuffer::CopyBackBufferDepth
 
-A 3D view without HDR is drawn into the back buffer, while SSAO, SSGI (the normals pass tests its depth against
-it) and the motion blur read the depth of the view from _currentDepth. idImage::CopyDepthbuffer can't fill it
-here: glCopyTexImage2D takes no depth format in GLES. A blit of the depth can, between the same depth stencil
+A 3D view without HDR is drawn into the back buffer, while the motion blur reads the depth of the view from
+_currentDepth (SSAO and SSGI get theirs from a depth pass into geometryBufferFBO: their normals pass tests EQUAL
+against it, which a resolved multisampled depth fails). idImage::CopyDepthbuffer can't fill it here:
+glCopyTexImage2D takes no depth format in GLES. A blit of the depth can, between the same depth stencil
 formats: the back buffer's has to be 24 bits of depth and 8 of stencil, as _currentDepth (GL_DEPTH24_STENCIL8).
 A multisampled back buffer is resolved by the blit, the rectangles are the same. The blit ends the render pass
 of the back buffer and the draws after it load it again, so it is done only for a view that needs it.

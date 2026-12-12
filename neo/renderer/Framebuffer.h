@@ -255,7 +255,7 @@ public:
     static void EndSceneRead();						// hdrFBO is the read framebuffer again
 
 #if defined(ANDROID)
-    // the depth of a view drawn into the back buffer (no HDR) into _currentDepth, for SSAO, SSGI and the motion blur
+    // the depth of a view drawn into the back buffer (no HDR) into _currentDepth, for the motion blur
     static bool CopyBackBufferDepth( int x, int y, int width, int height );
 #endif
 

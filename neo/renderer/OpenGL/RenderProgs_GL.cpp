@@ -214,8 +214,23 @@ void idRenderProgManager::LoadShader( shader_t& shader )
 		}
 	}
 
+	// glsl cached with mediump samplers in the programs that read the depth: SSAO's rings, see R_GLSLReadsDepth
+	bool missingHighpDepth = false;
+	if( glslFileLength > 0 && R_GLSLReadsDepth( inFile.c_str(), shader.stage ) )
+	{
+		void* cachedGLSL = NULL;
+		if( fileSystem->ReadFile( outFileGLSL.c_str(), &cachedGLSL ) > 0 && cachedGLSL != NULL )
+		{
+			missingHighpDepth = strstr( ( const char* )cachedGLSL, "precision highp sampler2D" ) == NULL;
+		}
+		if( cachedGLSL != NULL )
+		{
+			Mem_Free( cachedGLSL );
+		}
+	}
+
 	// if the glsl file doesn't exist or we have a newer HLSL file we need to recreate the glsl file.
-	if( ( glslFileLength <= 0 ) || ( hlslTimeStamp != FILE_NOT_FOUND_TIMESTAMP && hlslTimeStamp > glslTimeStamp ) || r_alwaysExportGLSL.GetBool() || glConfig.forceGLSLGeneration || missingTextureLodBias || missingTbrMobileShaderPath )
+	if( ( glslFileLength <= 0 ) || ( hlslTimeStamp != FILE_NOT_FOUND_TIMESTAMP && hlslTimeStamp > glslTimeStamp ) || r_alwaysExportGLSL.GetBool() || glConfig.forceGLSLGeneration || missingTextureLodBias || missingTbrMobileShaderPath || missingHighpDepth )
 	{
 		const char* hlslFileBuffer = NULL;
 		int len = 0;

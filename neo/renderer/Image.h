@@ -665,6 +665,7 @@ public:
 	idImage*			jitterImage16;
 	idImage*			grainImage1;
 	idImage*			randomImage256;
+	idImage*			blueNoiseImage256;			// RBDOOM-3-BFG 1.4.0: the rotation of the SSAO taps (512x512)
 	idImage*			currentRenderHDRImage;
 #if defined(USE_HDR_MSAA)
 	idImage*			currentRenderHDRImageNoMSAA;

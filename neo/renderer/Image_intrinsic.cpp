@@ -34,6 +34,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "RenderCommon.h"
 #include "SMAA/AreaTex.h"
 #include "SMAA/SearchTex.h"
+#include "Image_blueNoiseVC_2.h"	// RBDOOM-3-BFG 1.4.0, 512^2 RGB8 blue noise for SSAO
 
 #define	DEFAULT_SIZE	16
 
@@ -677,6 +678,32 @@ static void R_CreateRandom256Image( idImage* image )
 	image->GenerateImage( ( byte* )data, 256, 256, TF_NEAREST, TR_REPEAT, TD_LOOKUP_TABLE_RGBA );
 }
 
+/*
+================
+R_CreateBlueNoise256Image
+
+RBDOOM-3-BFG 1.4.0: the blue noise SSAO turns its taps with (AmbientOcclusion_AO, BlueNoise), from the 512 x 512
+RGB of Image_blueNoiseVC_2.h, repeated over the screen.
+================
+*/
+static void R_CreateBlueNoise256Image( idImage* image )
+{
+	static byte	data[BLUENOISE_TEX_HEIGHT][BLUENOISE_TEX_WIDTH][4];
+
+	for( int x = 0; x < BLUENOISE_TEX_WIDTH; x++ )
+	{
+		for( int y = 0; y < BLUENOISE_TEX_HEIGHT; y++ )
+		{
+			data[x][y][0] = blueNoiseTexBytes[ y * BLUENOISE_TEX_PITCH + x * 3 + 0 ];
+			data[x][y][1] = blueNoiseTexBytes[ y * BLUENOISE_TEX_PITCH + x * 3 + 1 ];
+			data[x][y][2] = blueNoiseTexBytes[ y * BLUENOISE_TEX_PITCH + x * 3 + 2 ];
+			data[x][y][3] = 1;
+		}
+	}
+
+	image->GenerateImage( ( byte* )data, BLUENOISE_TEX_WIDTH, BLUENOISE_TEX_HEIGHT, TF_NEAREST, TR_REPEAT, TD_LOOKUP_TABLE_RGBA );
+}
+
 
 
 static void R_CreateHeatmap5ColorsImage( idImage* image )
@@ -910,6 +937,7 @@ void idImageManager::CreateIntrinsicImages()
 	jitterImage16 = globalImages->ImageFromFunction( "_jitter16", R_CreateJitterImage16 );
 	
 	randomImage256 = globalImages->ImageFromFunction( "_random256", R_CreateRandom256Image );
+	blueNoiseImage256 = globalImages->ImageFromFunction( "_blueNoise256", R_CreateBlueNoise256Image );
 	
 	// the scene color of HDR, see Framebuffer::EnsureSceneTargets
 	currentRenderHDRImage = ( this->*RenderTargetFromFunction )( "_currentRenderHDR", R_HDR_RGBA16FImage_ResNative );

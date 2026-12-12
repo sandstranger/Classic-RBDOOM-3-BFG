@@ -9680,12 +9680,26 @@ void idRenderBackend::DrawScreenSpaceAmbientOcclusion( const viewDef_t* _viewDef
 		renderProgManager.BindShader_AmbientOcclusionAndOutput();
 	}
 	
+	// RBDOOM-3-BFG 1.4.0's parameters of AmbientOcclusion_AO / _blur: the AO target's size in rpWindowCoord (the
+	// programs place their pixels and reconstruct the camera space positions with it), the screen to AO target
+	// ratio in rpScreenCorrectionFactor
+	const int aoScreenWidth = r_ssaoFiltering.GetBool() ? globalFramebuffers.ambientOcclusionFBO[0]->GetWidth() : screenWidth;
+	const int aoScreenHeight = r_ssaoFiltering.GetBool() ? globalFramebuffers.ambientOcclusionFBO[0]->GetHeight() : screenHeight;
+
 	float screenCorrectionParm[4];
-	screenCorrectionParm[0] = 1.0f / screenWidth;
-	screenCorrectionParm[1] = 1.0f / screenHeight;
-	screenCorrectionParm[2] = screenWidth;
-	screenCorrectionParm[3] = screenHeight;
+	screenCorrectionParm[0] = float( screenWidth ) / aoScreenWidth;
+	screenCorrectionParm[1] = float( screenHeight ) / aoScreenHeight;
+	screenCorrectionParm[2] = 0.0f;
+	screenCorrectionParm[3] = 1.0f;
 	SetFragmentParm( RENDERPARM_SCREENCORRECTIONFACTOR, screenCorrectionParm ); // rpScreenCorrectionFactor
+
+	// window coord to 0.0 to 1.0 conversion
+	float windowCoordParm[4];
+	windowCoordParm[0] = 1.0f / aoScreenWidth;
+	windowCoordParm[1] = 1.0f / aoScreenHeight;
+	windowCoordParm[2] = aoScreenWidth;
+	windowCoordParm[3] = aoScreenHeight;
+	SetFragmentParm( RENDERPARM_WINDOWCOORD, windowCoordParm ); // rpWindowCoord
 	
 #if 0
 	// RB: set unprojection matrices so we can convert zbuffer values back to camera and world spaces
@@ -9703,19 +9717,29 @@ void idRenderBackend::DrawScreenSpaceAmbientOcclusion( const viewDef_t* _viewDef
 	SetVertexParms( RENDERPARM_MODELMATRIX_X, viewDef->unprojectionToCameraRenderMatrix[0], 4 );
 	
 	
+	const float jitterSampleScale = 1.0f;
+
+	float jitterTexScale[4];
+	jitterTexScale[0] = r_shadowMapJitterScale.GetFloat() * jitterSampleScale;
+	jitterTexScale[1] = r_shadowMapJitterScale.GetFloat() * jitterSampleScale;
+	jitterTexScale[2] = -r_shadowMapBiasScale.GetFloat();
+	jitterTexScale[3] = 0.0f;
+	SetFragmentParm( RENDERPARM_JITTERTEXSCALE, jitterTexScale ); // rpJitterTexScale
+
+	// the blue noise the taps are turned with (AmbientOcclusion_AO, BlueNoise): one texel a pixel
 	float jitterTexOffset[4];
+	jitterTexOffset[0] = 1.0f / globalImages->blueNoiseImage256->GetUploadWidth();
+	jitterTexOffset[1] = 1.0f / globalImages->blueNoiseImage256->GetUploadHeight();
 	if( r_shadowMapRandomizeJitter.GetBool() )
 	{
-		jitterTexOffset[0] = ( rand() & 255 ) / 255.0;
-		jitterTexOffset[1] = ( rand() & 255 ) / 255.0;
+		jitterTexOffset[2] = Sys_Milliseconds() / 1000.0f;
+		jitterTexOffset[3] = tr.frameCount % 256;
 	}
 	else
 	{
-		jitterTexOffset[0] = 0;
-		jitterTexOffset[1] = 0;
+		jitterTexOffset[2] = 0.0f;
+		jitterTexOffset[3] = 0.0f;
 	}
-	jitterTexOffset[2] = viewDef->renderView.time[0] * 0.001f;
-	jitterTexOffset[3] = 0.0f;
 	SetFragmentParm( RENDERPARM_JITTERTEXOFFSET, jitterTexOffset ); // rpJitterTexOffset
 	
 	GL_SelectTexture( 0 );
@@ -9730,6 +9754,9 @@ void idRenderBackend::DrawScreenSpaceAmbientOcclusion( const viewDef_t* _viewDef
 	{
 		globalImages->currentDepthImage->Bind();
 	}
+
+	GL_SelectTexture( 2 );
+	globalImages->blueNoiseImage256->Bind();
 	
 	DrawElementsWithCounters( &unitSquareSurface );
 	

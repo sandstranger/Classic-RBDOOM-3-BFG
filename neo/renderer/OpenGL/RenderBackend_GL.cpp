@@ -105,6 +105,13 @@ extern idCVar r_motionBlur;
 extern idCVar g_fov;
 void GLimp_SwapBuffers();
 void RB_SetMVP( const idRenderMatrix& mvp );
+#if defined(ANDROID) && !defined(USE_VULKAN)
+// GL_EXT_multi_draw_indirect (below SetVertexAttribs)
+static void R_MDI_TestDriver();
+static void R_MDI_Discard();
+static void R_MDI_EndFrame();
+static bool R_MDI_Queue( GLsizei numIndexes, GLintptr indexOffset, GLint baseVertex );
+#endif
 
 glContext_t glcontext;
 static int		swapIndex;		// 0 or 1 into renderSync
@@ -744,6 +751,8 @@ void idRenderBackend::Init()
 	}
 	glConfig.version_string = "320 es";
 	glConfig.shading_language_string = "320";
+	// before R_CheckPortableExtensions makes the global vertex array object: the test leaves 0 bound
+	R_MDI_TestDriver();
 #endif
 
 	//float glVersion = atof( idStr(glConfig.version_string).SubStr(0, 3) );
@@ -844,6 +853,8 @@ void idRenderBackend::Shutdown()
 {
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	Mem_SetOutOfMemoryHandler( NULL );
+	// no queued draw for the wrappers to draw on a context going away
+	R_MDI_Discard();
 #endif
 	cmdBufferPool.Shutdown();
 #if defined(ANDROID) && !defined(USE_VULKAN)
@@ -881,6 +892,397 @@ void idRenderBackend::Shutdown()
 #endif
 	GLimp_Shutdown();
 }
+
+#if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+==============================================================================================
+
+GL_EXT_multi_draw_indirect
+
+Draws in a row that differ in nothing but their indexes and base vertex are queued and drawn by one
+glMultiDrawElementsIndirectEXT (DrawElementsWithCounters, DrawStencilShadowPass). A queued draw has to
+be drawn with the state it was queued with: every GL call made while draws are queued draws them first
+(R_MDI_InstallFlushWrappers, MultiDrawFlush_GL.inc: a wrapper in front of each glad pointer), and the
+swap, no GL call, does too. Draws of the same state make no GL call (the backend caches its state:
+buffers, vertex layout, uniforms, textures, GL_State), so they stay queued; a state change, a bind, a
+clear or a read draws them first. 7feef317 had flushed at a list of places instead (programs, uniforms,
+textures, framebuffers, the stencil shadow modes) and missed GL_State, scissors, stencil functions and
+clears: a batch drew with the state of a later draw, and it was turned off (215762da).
+
+It is used where the driver lists the extension, gives its entry point, the context is ES 3.1 or more,
+and a test draw of three commands comes out right (R_MDI_TestDriver): a native driver, or ANGLE (whose
+Vulkan backend lists it at ES 3.1 and up on every device and loops the commands itself where Vulkan has
+no multiDrawIndirect), may list it and still draw it wrong; glad's flag and pointer prove nothing.
+
+==============================================================================================
+*/
+static idCVar r_useMultiDrawIndirect( "r_useMultiDrawIndirect", "1", CVAR_RENDERER | CVAR_BOOL,
+	"draw indexed draws in a row of the same state with one glMultiDrawElementsIndirectEXT where the driver has "
+	"GL_EXT_multi_draw_indirect and draws its test right" );
+static idCVar r_showMultiDrawIndirectStats( "r_showMultiDrawIndirectStats", "0", CVAR_RENDERER | CVAR_BOOL,
+	"print every frame the draws the multi draws indirect took" );
+
+struct mdiCommand_t
+{
+	GLuint	count;
+	GLuint	instanceCount;
+	GLuint	firstIndex;
+	GLint	baseVertex;
+	GLuint	reservedMustBeZero;		// the base instance: EXT_base_instance's
+};
+
+static const int		MDI_MAX_COMMANDS = 256;
+static const GLsizeiptr	MDI_STREAM_BYTES = 256 * 1024;
+static mdiCommand_t		s_mdiCommands[MDI_MAX_COMMANDS];
+static int				s_mdiNumCommands = 0;		// the wrappers read it: draws are queued
+static bool				s_mdiAvailable = false;		// this context's driver passed R_MDI_TestDriver
+static pthread_t		s_mdiThread;				// the thread with the context, which alone queues
+static GLuint			s_mdiBuffer = 0;			// the commands' stream: appended, orphaned when full
+static GLsizeiptr		s_mdiUsed = 0;
+static int				s_mdiCalls = 0;				// the frame's multi draws
+static int				s_mdiDraws = 0;				// and the draws they drew
+
+/*
+=============
+R_MDI_Flush
+
+The queued draws: one draw as it is, more in one glMultiDrawElementsIndirectEXT, their commands appended
+to the stream (unsynchronized: no earlier draw reads where they go) or the stream orphaned when full.
+The queue is emptied first: the GL calls below go through the wrappers.
+=============
+*/
+static void R_MDI_Flush()
+{
+	const int numCommands = s_mdiNumCommands;
+	if( numCommands == 0 )
+	{
+		return;
+	}
+	s_mdiNumCommands = 0;
+	if( numCommands == 1 )
+	{
+		const mdiCommand_t& c = s_mdiCommands[0];
+		glDrawElementsBaseVertex( GL_TRIANGLES, ( GLsizei )c.count, GL_INDEX_TYPE,
+			( const void* )( ( uintptr_t )c.firstIndex * sizeof( triIndex_t ) ), c.baseVertex );
+		return;
+	}
+	const GLsizeiptr bytes = ( GLsizeiptr )( numCommands * sizeof( mdiCommand_t ) );
+	if( s_mdiBuffer == 0 )
+	{
+		glGenBuffers( 1, &s_mdiBuffer );
+		glBindBuffer( GL_DRAW_INDIRECT_BUFFER, s_mdiBuffer );
+		glBufferData( GL_DRAW_INDIRECT_BUFFER, MDI_STREAM_BYTES, NULL, GL_STREAM_DRAW );
+		s_mdiUsed = 0;
+	}
+	else
+	{
+		glBindBuffer( GL_DRAW_INDIRECT_BUFFER, s_mdiBuffer );
+	}
+	GLsizeiptr offset = ( s_mdiUsed + 15 ) & ~( GLsizeiptr )15;
+	if( offset + bytes > MDI_STREAM_BYTES )
+	{
+		// fresh storage: the draws of the old one keep it until they are done
+		glBufferData( GL_DRAW_INDIRECT_BUFFER, MDI_STREAM_BYTES, NULL, GL_STREAM_DRAW );
+		offset = 0;
+	}
+	void* mapped = glMapBufferRange( GL_DRAW_INDIRECT_BUFFER, offset, bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT );
+	if( mapped != NULL )
+	{
+		memcpy( mapped, s_mdiCommands, ( size_t )bytes );
+		glUnmapBuffer( GL_DRAW_INDIRECT_BUFFER );
+	}
+	else
+	{
+		glBufferSubData( GL_DRAW_INDIRECT_BUFFER, offset, bytes, s_mdiCommands );
+	}
+	s_mdiUsed = offset + bytes;
+	glMultiDrawElementsIndirectEXT( GL_TRIANGLES, GL_INDEX_TYPE, ( const void* )( uintptr_t )offset, numCommands, sizeof( mdiCommand_t ) );
+	s_mdiCalls++;
+	s_mdiDraws += numCommands;
+}
+
+// a GL call with draws queued (the wrappers): they are drawn first, on the context's thread
+static void R_MDI_FlushBeforeCall()
+{
+	if( pthread_equal( pthread_self(), s_mdiThread ) )
+	{
+		R_MDI_Flush();
+	}
+}
+
+#include "MultiDrawFlush_GL.inc"
+
+/*
+=============
+R_MDI_Queue
+
+A draw of the bound index and vertex buffers queued for the next multi draw; false when it has to be drawn
+now (no multi draw indirect, r_useMultiDrawIndirect 0, another thread).
+=============
+*/
+static bool R_MDI_Queue( GLsizei numIndexes, GLintptr indexOffset, GLint baseVertex )
+{
+	if( !s_mdiAvailable || !r_useMultiDrawIndirect.GetBool() || !pthread_equal( pthread_self(), s_mdiThread ) )
+	{
+		return false;
+	}
+	mdiCommand_t& c = s_mdiCommands[s_mdiNumCommands];
+	c.count = ( GLuint )numIndexes;
+	c.instanceCount = 1;
+	c.firstIndex = ( GLuint )( ( uintptr_t )indexOffset / sizeof( triIndex_t ) );
+	c.baseVertex = baseVertex;
+	c.reservedMustBeZero = 0;
+	if( ++s_mdiNumCommands == MDI_MAX_COMMANDS )
+	{
+		R_MDI_Flush();
+	}
+	return true;
+}
+
+// the extension in the context's own list (glGetStringi), word for word
+static bool R_MDI_ContextListsExtension( const char* name )
+{
+	GLint count = 0;
+	glGetIntegerv( GL_NUM_EXTENSIONS, &count );
+	for( GLint i = 0; i < count; i++ )
+	{
+		const char* extension = ( const char* )glGetStringi( GL_EXTENSIONS, ( GLuint )i );
+		if( extension != NULL && idStr::Cmp( extension, name ) == 0 )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static GLuint R_MDI_TestShader( GLenum type, const char* source )
+{
+	GLuint shader = glCreateShader( type );
+	glShaderSource( shader, 1, &source, NULL );
+	glCompileShader( shader );
+	GLint compiled = GL_FALSE;
+	glGetShaderiv( shader, GL_COMPILE_STATUS, &compiled );
+	if( compiled != GL_TRUE )
+	{
+		glDeleteShader( shader );
+		return 0;
+	}
+	return shader;
+}
+
+/*
+=============
+R_MDI_RunTest
+
+Three commands of one glMultiDrawElementsIndirectEXT into a 6 x 1 target: quads over columns 0, 2 and 4,
+the first from the start of the indexes, the second from its own (firstIndex 6), the third from the first's
+indexes at base vertex 8, all in the index type the renderer draws with. Columns 0, 2, 4 white and 1, 3, 5
+black, no GL error: NULL; else what went wrong. Its objects are its own, made and deleted here.
+=============
+*/
+static const char* R_MDI_RunTest()
+{
+	static char failure[128];
+	static const int WIDTH = 6;
+	static const char* const vsSource = "#version 320 es\nlayout(location = 0) in vec4 a_position;\n"
+		"void main() { gl_Position = a_position; }\n";
+	static const char* const fsSource = "#version 320 es\nprecision mediump float;\nlayout(location = 0) out vec4 fragColor;\n"
+		"void main() { fragColor = vec4( 1.0 ); }\n";
+
+	const GLuint vs = R_MDI_TestShader( GL_VERTEX_SHADER, vsSource );
+	const GLuint fs = R_MDI_TestShader( GL_FRAGMENT_SHADER, fsSource );
+	GLuint program = 0;
+	if( vs != 0 && fs != 0 )
+	{
+		program = glCreateProgram();
+		glAttachShader( program, vs );
+		glAttachShader( program, fs );
+		glLinkProgram( program );
+		GLint linked = GL_FALSE;
+		glGetProgramiv( program, GL_LINK_STATUS, &linked );
+		if( linked != GL_TRUE )
+		{
+			glDeleteProgram( program );
+			program = 0;
+		}
+	}
+	if( vs != 0 )
+	{
+		glDeleteShader( vs );
+	}
+	if( fs != 0 )
+	{
+		glDeleteShader( fs );
+	}
+	if( program == 0 )
+	{
+		return "its test program did not build";
+	}
+
+	float verts[12][4];
+	static const int columns[3] = { 0, 2, 4 };
+	for( int q = 0; q < 3; q++ )
+	{
+		const float x0 = -1.0f + columns[q] * ( 2.0f / WIDTH );
+		const float x1 = x0 + 2.0f / WIDTH;
+		const float corners[4][2] = { { x0, -1.0f }, { x1, -1.0f }, { x1, 1.0f }, { x0, 1.0f } };
+		for( int c = 0; c < 4; c++ )
+		{
+			verts[q * 4 + c][0] = corners[c][0];
+			verts[q * 4 + c][1] = corners[c][1];
+			verts[q * 4 + c][2] = 0.0f;
+			verts[q * 4 + c][3] = 1.0f;
+		}
+	}
+	static const triIndex_t indexes[18] = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 0, 1, 2, 0, 2, 3 };
+	static const mdiCommand_t commands[3] = { { 6, 1, 0, 0, 0 }, { 6, 1, 6, 0, 0 }, { 6, 1, 12, 8, 0 } };
+
+	GLuint vao = 0;
+	GLuint buffers[3] = { 0, 0, 0 };
+	GLuint renderbuffer = 0;
+	GLuint framebuffer = 0;
+	glGenVertexArrays( 1, &vao );
+	glBindVertexArray( vao );
+	glGenBuffers( 3, buffers );
+	glBindBuffer( GL_ARRAY_BUFFER, buffers[0] );
+	glBufferData( GL_ARRAY_BUFFER, sizeof( verts ), verts, GL_STATIC_DRAW );
+	glVertexAttribPointer( 0, 4, GL_FLOAT, GL_FALSE, 0, NULL );
+	glEnableVertexAttribArray( 0 );
+	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, buffers[1] );
+	glBufferData( GL_ELEMENT_ARRAY_BUFFER, sizeof( indexes ), indexes, GL_STATIC_DRAW );
+	glBindBuffer( GL_DRAW_INDIRECT_BUFFER, buffers[2] );
+	glBufferData( GL_DRAW_INDIRECT_BUFFER, sizeof( commands ), commands, GL_STATIC_DRAW );
+	glGenRenderbuffers( 1, &renderbuffer );
+	glBindRenderbuffer( GL_RENDERBUFFER, renderbuffer );
+	glRenderbufferStorage( GL_RENDERBUFFER, GL_RGBA8, WIDTH, 1 );
+	glGenFramebuffers( 1, &framebuffer );
+	glBindFramebuffer( GL_FRAMEBUFFER, framebuffer );
+	glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer );
+
+	const char* result = NULL;
+	if( glCheckFramebufferStatus( GL_FRAMEBUFFER ) != GL_FRAMEBUFFER_COMPLETE )
+	{
+		result = "its test target was incomplete";
+	}
+	else
+	{
+		glViewport( 0, 0, WIDTH, 1 );
+		glDisable( GL_SCISSOR_TEST );
+		glDisable( GL_DEPTH_TEST );
+		glDisable( GL_STENCIL_TEST );
+		glDisable( GL_BLEND );
+		glDisable( GL_CULL_FACE );
+		glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
+		glClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+		glClear( GL_COLOR_BUFFER_BIT );
+		glUseProgram( program );
+		for( int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++ )
+		{
+		}
+		glMultiDrawElementsIndirectEXT( GL_TRIANGLES, GL_INDEX_TYPE, NULL, 3, sizeof( mdiCommand_t ) );
+		const GLenum error = glGetError();
+		byte pixels[WIDTH * 4];
+		memset( pixels, 0x7f, sizeof( pixels ) );
+		glReadPixels( 0, 0, WIDTH, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels );
+		if( error != GL_NO_ERROR )
+		{
+			idStr::snPrintf( failure, sizeof( failure ), "its test draw raised GL error 0x%04x", error );
+			result = failure;
+		}
+		else
+		{
+			for( int x = 0; x < WIDTH && result == NULL; x++ )
+			{
+				const int wanted = ( x & 1 ) == 0 ? 255 : 0;
+				for( int c = 0; c < 3; c++ )
+				{
+					if( abs( pixels[x * 4 + c] - wanted ) > 16 )
+					{
+						idStr::snPrintf( failure, sizeof( failure ), "its test drew column %d wrong (%d %d %d)", x,
+							pixels[x * 4 + 0], pixels[x * 4 + 1], pixels[x * 4 + 2] );
+						result = failure;
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	glUseProgram( 0 );
+	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	glDeleteFramebuffers( 1, &framebuffer );
+	glBindRenderbuffer( GL_RENDERBUFFER, 0 );
+	glDeleteRenderbuffers( 1, &renderbuffer );
+	glBindBuffer( GL_DRAW_INDIRECT_BUFFER, 0 );
+	glBindBuffer( GL_ARRAY_BUFFER, 0 );
+	glBindVertexArray( 0 );
+	glDeleteVertexArrays( 1, &vao );
+	glDeleteBuffers( 3, buffers );
+	glDeleteProgram( program );
+	return result;
+}
+
+/*
+=============
+R_MDI_TestDriver
+
+With every context (idRenderBackend::Init, before GL_SetDefaultState sets the caches): whether draws
+are queued for multi draws indirect, and if so the flushing wrappers in front of glad's pointers (glad
+loads them again with every context).
+=============
+*/
+static void R_MDI_TestDriver()
+{
+	s_mdiNumCommands = 0;
+	s_mdiBuffer = 0;
+	s_mdiUsed = 0;
+	s_mdiAvailable = false;
+	s_mdiThread = pthread_self();
+	const char* failure = NULL;
+	if( !GLAD_GL_ES_VERSION_3_1 )
+	{
+		failure = "the context is below OpenGL ES 3.1";
+	}
+	else if( !R_MDI_ContextListsExtension( "GL_EXT_multi_draw_indirect" ) )
+	{
+		failure = "not listed by the driver";
+	}
+	else if( !GLAD_GL_EXT_multi_draw_indirect || glMultiDrawElementsIndirectEXT == NULL )
+	{
+		failure = "listed, but glMultiDrawElementsIndirectEXT did not load";
+	}
+	else
+	{
+		failure = R_MDI_RunTest();
+	}
+	s_mdiAvailable = failure == NULL;
+	if( s_mdiAvailable )
+	{
+		R_MDI_InstallFlushWrappers();
+	}
+	common->Printf( "GL_EXT_multi_draw_indirect %s%s\n", s_mdiAvailable ? "used" : "not used: ", failure != NULL ? failure : "" );
+}
+
+// the queue dropped and the multi draws off until the next context's test (the context is going away)
+static void R_MDI_Discard()
+{
+	s_mdiNumCommands = 0;
+	s_mdiAvailable = false;
+}
+
+// the frame's queued draws drawn (the swap is no GL call), its stats printed
+static void R_MDI_EndFrame()
+{
+	R_MDI_Flush();
+	if( r_showMultiDrawIndirectStats.GetBool() )
+	{
+		common->Printf( "multi draws indirect: %d, drawing %d draws (%d draw calls saved)%s\n", s_mdiCalls, s_mdiDraws,
+			s_mdiDraws - s_mdiCalls, s_mdiAvailable ? "" : ", not used on this driver" );
+	}
+	s_mdiCalls = 0;
+	s_mdiDraws = 0;
+}
+#endif
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
 /*
@@ -1488,7 +1890,7 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 		R_InstanceAttribOff( instanceLocalViewOriginAttrib );
 		R_InstanceAttribOff( instanceLocalLightOriginAttrib );
 	}
-	else
+	else if( !R_MDI_Queue( numIndexes, indexOffset, currentBaseVertex ) )
 	{
 		glDrawElementsBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, currentBaseVertex );
 	}
@@ -2594,8 +2996,9 @@ void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const b
 		{
 			glDrawElementsInstancedBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount, currentBaseVertex );
 		}
-		else
+		else if( !R_MDI_Queue( numIndexes, indexOffset, currentBaseVertex ) )
 		{
+			// (the preload's second pass sets its stencil operations with GL calls: the first is drawn before them)
 			glDrawElementsBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, currentBaseVertex );
 		}
 
@@ -2860,6 +3263,10 @@ We want to exit this with the GPU idle, right at vsync
 */
 void idRenderBackend::GL_BlockingSwapBuffers()
 {
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the frame's queued draws before the swap, which is no GL call
+	R_MDI_EndFrame();
+#endif
 	GLimp_SwapBuffers();
 	if (gEnableGLSynchronization && glConfig.syncAvailable) {
 		int nextIndex = swapIndex ^ 1;

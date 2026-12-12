@@ -223,11 +223,10 @@ bool GLimp_Init( glimpParms_t parms )
 	}
 	// RB end
 #else
-	// the renderer only uses GLES 3.0 (and extensions it checks for), so every GLES 3 device
-	// runs it; a driver may still hand out a newer context, which is backward compatible
+	// an ES 3.2 context and nothing below it: base vertex draws, vertex attrib binding, GLSL ES 3.20
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
 	glConfig.driverType = GLDRV_OPENGL_MESA;
 #endif
 	
@@ -417,6 +416,11 @@ bool GLimp_Init( glimpParms_t parms )
         common->FatalError("Failed to initialize GLAD\n");
         return false;
     }
+	if (!GLAD_GL_ES_VERSION_3_2) {
+		// the renderer draws with ES 3.2 and nothing below it
+		common->FatalError("System doesn't support OpenGL ES 3.2\n");
+		return false;
+	}
 #endif
 	
 	idStr windowDriver = idStr(SDL_GetCurrentVideoDriver());

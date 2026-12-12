@@ -116,7 +116,7 @@ void idRenderProgManager::LoadShader( shader_t& shader )
 #if defined(ANDROID)
 	if( R_IsEngineShader( shader.name.c_str() ) )
 	{
-		// the multi light interactions and the shadow cache copy are GLSL ES 3.00 of the engine
+		// the multi light interactions and the shadow cache copy are GLSL ES 3.20 of the engine
 		inFile = shader.name + shader.nameOutSuffix;
 		outFileGLSL = inFile;
 		if( !R_EngineShaderSource( shader.name.c_str(), shader.nameOutSuffix.c_str(), shader.stage, programGLSL, programUniforms ) )
@@ -137,9 +137,9 @@ void idRenderProgManager::LoadShader( shader_t& shader )
 	{
 		case GLDRV_OPENGL_MESA:
 		{
-			// GLSL ES 3.00, a directory of its own: what the GLSL ES 3.20 renderer wrote is never read
-			outFileGLSL.Format( "renderprogs/glsles-3_00/%s%s", shader.name.c_str(), shader.nameOutSuffix.c_str() );
-			outFileUniforms.Format( "renderprogs/glsles-3_00/%s%s", shader.name.c_str(), shader.nameOutSuffix.c_str() );
+			// GLSL ES 3.20, a directory of its own: what the GLSL ES 3.00 renderer wrote is never read
+			outFileGLSL.Format( "renderprogs/glsles-3_20/%s%s", shader.name.c_str(), shader.nameOutSuffix.c_str() );
+			outFileUniforms.Format( "renderprogs/glsles-3_20/%s%s", shader.name.c_str(), shader.nameOutSuffix.c_str() );
 			break;
 		}
 
@@ -561,7 +561,7 @@ void idRenderProgManager::LoadGLSLProgram( const int programIndex, const int ver
     }
 
 #if defined(ANDROID)
-    // GLES 3.0 program binaries, see idShaderBinaryCache: some drivers only keep one with the hint
+    // core program binaries, see idShaderBinaryCache: some drivers only keep one with the hint
     glProgramParameteri( program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE );
 #endif
 

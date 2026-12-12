@@ -2194,12 +2194,8 @@ void Framebuffer::AttachImage2D(int target, const idImage* image, int index, int
 
 void Framebuffer::AttachImage3D(const idImage* image)
 {
-#if defined(ANDROID)
-    // GLES 3.0 has no layered attachments (glFramebufferTexture is GLES 3.2), the first layer
-    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, image->texnum, 0, 0);
-#else
+    // (layered: core in GLES 3.2)
     glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, image->texnum, 0);
-#endif
     TrackColorAttachment(0, image->texnum);
 }
 

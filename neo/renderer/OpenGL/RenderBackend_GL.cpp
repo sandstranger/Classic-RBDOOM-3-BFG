@@ -110,8 +110,13 @@ glContext_t glcontext;
 static int		swapIndex;		// 0 or 1 into renderSync
 static GLsync	renderSync[2];
 #if defined(ANDROID) && !defined(USE_VULKAN)
-// the byte offset of the first vertex the attribute pointers start at, see SetVertexAttribs
+// the vertex buffer binding of the vertices (GLES 3.1 vertex attrib binding), see SetVertexAttribs: its offset (the
+// vertices' phase, their offset modulo the stride), its stride, and the base vertex every draw starts at
+static const GLuint VERTEX_BINDING = 0;
+static const GLuint INSTANCE_BINDING = 1;		// the instances' data, divisor 1, see R_SetupInstanceAttributes
 static uintptr_t currentVertOffset = ~( uintptr_t )0;
+static GLsizei currentVertStride = 0;
+static GLint currentBaseVertex = 0;
 #endif
 // (both set by the launcher through JNA, on the java side's thread: atomic)
 static std::atomic<bool> gEnableGLSynchronization(false);
@@ -125,8 +130,8 @@ void setHardwareDXTSupport(const int enableDXTSupport) {  // (an int: JNA passes
 	g_enableDXTSupport = (enableDXTSupport != 0);
 }
 
-// kept for the launcher, which still passes the version of the device: the renderer is GLES 3.0
-// on every device now, the context and the shaders don't depend on it any more
+// kept for the launcher, which still passes the version of the device: the renderer is GLES 3.2
+// on every device, the context and the shaders don't depend on it
 __attribute__((used)) __attribute__((visibility("default")))
 void setGLESVersion(const int targetGLESVersion) {
 	(void)targetGLESVersion;
@@ -434,17 +439,17 @@ static void R_CheckPortableExtensions()
 	R_PrintExtensionStatus(glConfig.textureLODBiasAvailable, "GL_EXT_texture_lod_bias");
 
 #ifdef ANDROID //karin: force setup glConfig's extension support
-	// all of these are core GLES 3.0
+	// all of these are core GLES 3.2
     glConfig.vertexBufferObjectAvailable = true;
     glConfig.mapBufferRangeAvailable = true;
     glConfig.vertexArrayObjectAvailable = true;
-    // GLES 3.0 has no base vertex draws, the first vertex of a draw goes into the attribute offsets
-    glConfig.drawElementsBaseVertexAvailable = false;
+    // base vertex draws (GLES 3.2), see SetVertexAttribs
+    glConfig.drawElementsBaseVertexAvailable = true;
     glConfig.uniformBufferAvailable = true;
     glConfig.gpuSkinningAvailable = true;
     glConfig.fragmentProgramAvailable = true;
 
-	// optional extensions on top of GLES 3.0, every one of them has a core GLES 3.0 fallback
+	// optional extensions on top of GLES 3.2, every one of them has a core fallback
 	R_PrintExtensionStatus( glConfig.hasMSAAEXT, "GL_EXT_multisampled_render_to_texture" );
 	R_PrintExtensionStatus( glConfig.hasMSAAEXT && GLAD_GL_EXT_multisampled_render_to_texture2 != 0, "GL_EXT_multisampled_render_to_texture2" );
 	R_PrintExtensionStatus( GLAD_GL_EXT_buffer_storage != 0, "GL_EXT_buffer_storage" );
@@ -730,16 +735,15 @@ void idRenderBackend::Init()
 	//GL_CheckErrors();
 
 #ifdef ANDROID
-	// the renderer and its shaders are GLES 3.0 / GLSL ES 3.00 on every device, whatever newer
-	// version the driver gives the context
+	// the renderer and its shaders are GLES 3.2 / GLSL ES 3.20 on every device (GLimp_Init refuses less)
 	idLib::Printf( "GLES driver      : %s, GLSL %s\n", glConfig.version_string != NULL ? glConfig.version_string : "?",
 				   glConfig.shading_language_string != NULL ? glConfig.shading_language_string : "?" );
-	if( glConfig.version_string == NULL || strstr( glConfig.version_string, "OpenGL ES 2." ) != NULL )
+	if( !GLAD_GL_ES_VERSION_3_2 )
 	{
-		idLib::FatalError( "System doesn't support OpenGL ES 3.0" );
+		idLib::FatalError( "System doesn't support OpenGL ES 3.2" );
 	}
-	glConfig.version_string = "300 es";
-	glConfig.shading_language_string = "300";
+	glConfig.version_string = "320 es";
+	glConfig.shading_language_string = "320";
 #endif
 
 	//float glVersion = atof( idStr(glConfig.version_string).SubStr(0, 3) );
@@ -883,23 +887,43 @@ void idRenderBackend::Shutdown()
 =============
 idRenderBackend::SetVertexAttribs
 
-GLES 3.0 has no base vertex draws (glDrawElementsBaseVertex is GLES 3.2): the attribute pointers
-start at the first vertex of the surface instead, its indexes count from there. The layout, the
-buffer and the offset are cached, consecutive draws of the same vertex range set nothing again,
-and only a new layout touches the enabled arrays.
+GLES 3.2: the attributes' formats are set when the layout changes (GLES 3.1 vertex attrib binding),
+the vertex buffer is one glBindVertexBuffer kept at its phase (the vertices' offset modulo the
+stride: the vertex cache's surfaces share a handful), and every draw starts at the surface's first
+vertex as its base vertex (glDrawElementsBaseVertex, glDrawElementsInstancedBaseVertex). Going from
+surface to surface of a buffer costs no GL call at all; on GLES 3.0 it was six glVertexAttribPointer
+a surface.
 =============
 */
+static void R_VertexAttrib( GLuint attrib, GLint size, GLenum type, GLboolean normalized, size_t offset )
+{
+	glVertexAttribFormat( attrib, size, type, normalized, ( GLuint )offset );
+	glVertexAttribBinding( attrib, VERTEX_BINDING );
+}
+
 void idRenderBackend::SetVertexAttribs( vertexLayoutType_t layout, unsigned int vertexBuffer, uintptr_t vertOffset )
 {
-	if( vertexLayout == layout && currentVertexBuffer == vertexBuffer && currentVertOffset == vertOffset && r_useStateCaching.GetBool() )
+	GLsizei stride;
+	switch( layout )
 	{
-		return;
+		case LAYOUT_DRAW_VERT:
+			stride = sizeof( idDrawVert );
+			break;
+		case LAYOUT_DRAW_SHADOW_VERT:
+			stride = sizeof( idShadowVert );
+			break;
+		case LAYOUT_DRAW_SHADOW_VERT_SKINNED:
+			stride = sizeof( idShadowVertSkinned );
+			break;
+		default:
+			assert( !"SetVertexAttribs: bad layout" );
+			return;
 	}
+	const uintptr_t phase = vertOffset % ( uintptr_t )stride;
+	currentBaseVertex = ( GLint )( vertOffset / ( uintptr_t )stride );
 
-	glBindBuffer( GL_ARRAY_BUFFER, vertexBuffer );
-	currentVertexBuffer = vertexBuffer;
-
-	if( vertexLayout != layout || !r_useStateCaching.GetBool() )
+	const bool caching = r_useStateCaching.GetBool();
+	if( vertexLayout != layout || !caching )
 	{
 		const bool drawVert = ( layout == LAYOUT_DRAW_VERT );
 		const bool skinned = ( layout == LAYOUT_DRAW_SHADOW_VERT_SKINNED );
@@ -927,37 +951,49 @@ void idRenderBackend::SetVertexAttribs( vertexLayoutType_t layout, unsigned int 
 			glDisableVertexAttribArray( PC_ATTRIB_INDEX_COLOR );
 			glDisableVertexAttribArray( PC_ATTRIB_INDEX_COLOR2 );
 		}
+
+		switch( layout )
+		{
+			case LAYOUT_DRAW_VERT:
+				R_VertexAttrib( PC_ATTRIB_INDEX_VERTEX, 3, GL_FLOAT, GL_FALSE, DRAWVERT_XYZ_OFFSET );
+				R_VertexAttrib( PC_ATTRIB_INDEX_NORMAL, 4, GL_UNSIGNED_BYTE, GL_TRUE, DRAWVERT_NORMAL_OFFSET );
+				R_VertexAttrib( PC_ATTRIB_INDEX_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, DRAWVERT_COLOR_OFFSET );
+				R_VertexAttrib( PC_ATTRIB_INDEX_COLOR2, 4, GL_UNSIGNED_BYTE, GL_TRUE, DRAWVERT_COLOR2_OFFSET );
+				R_VertexAttrib( PC_ATTRIB_INDEX_ST, 2, GL_HALF_FLOAT, GL_TRUE, DRAWVERT_ST_OFFSET );
+				R_VertexAttrib( PC_ATTRIB_INDEX_TANGENT, 4, GL_UNSIGNED_BYTE, GL_TRUE, DRAWVERT_TANGENT_OFFSET );
+				break;
+			case LAYOUT_DRAW_SHADOW_VERT:
+				R_VertexAttrib( PC_ATTRIB_INDEX_VERTEX, 4, GL_FLOAT, GL_FALSE, SHADOWVERT_XYZW_OFFSET );
+				break;
+			case LAYOUT_DRAW_SHADOW_VERT_SKINNED:
+				R_VertexAttrib( PC_ATTRIB_INDEX_VERTEX, 4, GL_FLOAT, GL_FALSE, SHADOWVERTSKINNED_XYZW_OFFSET );
+				R_VertexAttrib( PC_ATTRIB_INDEX_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, SHADOWVERTSKINNED_COLOR_OFFSET );
+				R_VertexAttrib( PC_ATTRIB_INDEX_COLOR2, 4, GL_UNSIGNED_BYTE, GL_TRUE, SHADOWVERTSKINNED_COLOR2_OFFSET );
+				break;
+			default:
+				break;
+		}
+		vertexLayout = layout;
 	}
 
-	switch( layout )
+	if( currentVertexBuffer != vertexBuffer || currentVertOffset != phase || currentVertStride != stride || !caching )
 	{
-		case LAYOUT_DRAW_VERT:
-			glVertexAttribPointer( PC_ATTRIB_INDEX_VERTEX, 3, GL_FLOAT, GL_FALSE, sizeof( idDrawVert ), ( void* )( vertOffset + DRAWVERT_XYZ_OFFSET ) );
-			glVertexAttribPointer( PC_ATTRIB_INDEX_NORMAL, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof( idDrawVert ), ( void* )( vertOffset + DRAWVERT_NORMAL_OFFSET ) );
-			glVertexAttribPointer( PC_ATTRIB_INDEX_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof( idDrawVert ), ( void* )( vertOffset + DRAWVERT_COLOR_OFFSET ) );
-			glVertexAttribPointer( PC_ATTRIB_INDEX_COLOR2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof( idDrawVert ), ( void* )( vertOffset + DRAWVERT_COLOR2_OFFSET ) );
-			glVertexAttribPointer( PC_ATTRIB_INDEX_ST, 2, GL_HALF_FLOAT, GL_TRUE, sizeof( idDrawVert ), ( void* )( vertOffset + DRAWVERT_ST_OFFSET ) );
-			glVertexAttribPointer( PC_ATTRIB_INDEX_TANGENT, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof( idDrawVert ), ( void* )( vertOffset + DRAWVERT_TANGENT_OFFSET ) );
-			break;
-
-		case LAYOUT_DRAW_SHADOW_VERT:
-			glVertexAttribPointer( PC_ATTRIB_INDEX_VERTEX, 4, GL_FLOAT, GL_FALSE, sizeof( idShadowVert ), ( void* )( vertOffset + SHADOWVERT_XYZW_OFFSET ) );
-			break;
-
-		case LAYOUT_DRAW_SHADOW_VERT_SKINNED:
-			glVertexAttribPointer( PC_ATTRIB_INDEX_VERTEX, 4, GL_FLOAT, GL_FALSE, sizeof( idShadowVertSkinned ), ( void* )( vertOffset + SHADOWVERTSKINNED_XYZW_OFFSET ) );
-			glVertexAttribPointer( PC_ATTRIB_INDEX_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof( idShadowVertSkinned ), ( void* )( vertOffset + SHADOWVERTSKINNED_COLOR_OFFSET ) );
-			glVertexAttribPointer( PC_ATTRIB_INDEX_COLOR2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof( idShadowVertSkinned ), ( void* )( vertOffset + SHADOWVERTSKINNED_COLOR2_OFFSET ) );
-			break;
-
-		default:
-			assert( !"SetVertexAttribs: bad layout" );
-			break;
+		glBindVertexBuffer( VERTEX_BINDING, vertexBuffer, ( GLintptr )phase, stride );
+		currentVertexBuffer = vertexBuffer;
+		currentVertOffset = phase;
+		currentVertStride = stride;
 	}
-
-	vertexLayout = layout;
-	currentVertOffset = vertOffset;
 }
+
+/*
+=============
+R_SetupInstanceAttributes
+
+The per instance attributes of the USE_GPU_INSTANCING programs (gpuInstanceData_t): their formats, their binding and
+its divisor are the vertex array object's for good; an instanced draw binds its instances' buffer and enables them
+=============
+*/
+static void R_SetupInstanceAttributes();
 
 /*
 =============
@@ -1010,7 +1046,7 @@ void idRenderBackend::DrawStaticIndexRange( unsigned int indexBuffer, int firstI
 	// the indexes count from the first vertex of the static buffer
 	SetVertexAttribs( LAYOUT_DRAW_VERT, ( unsigned int )vertexBuffer->GetAPIObject(), 0 );
 
-	glDrawElements( GL_TRIANGLES, numIndexes, GL_UNSIGNED_INT, ( const void* )( ( uintptr_t )firstIndex * sizeof( uint32 ) ) );
+	glDrawElementsBaseVertex( GL_TRIANGLES, numIndexes, GL_UNSIGNED_INT, ( const void* )( ( uintptr_t )firstIndex * sizeof( uint32 ) ), currentBaseVertex );
 
 	pc.c_drawElements++;
 	pc.c_drawIndexes += numIndexes;
@@ -1341,16 +1377,37 @@ static void R_UploadInstances( const gpuInstanceData_t* instances, int instanceC
 	glBindBuffer( GL_ARRAY_BUFFER, instanceBuffer );
 }
 
-static void R_InstanceAttrib( GLuint attrib, GLintptr instanceOffset, int firstFloat )
+static void R_InstanceFormat( GLuint attrib, int firstFloat )
+{
+	glVertexAttribFormat( attrib, 4, GL_FLOAT, GL_FALSE, ( GLuint )( firstFloat * sizeof( float ) ) );
+	glVertexAttribBinding( attrib, INSTANCE_BINDING );
+}
+
+static void R_SetupInstanceAttributes()
+{
+	for( int row = 0; row < 4; ++row )
+	{
+		R_InstanceFormat( instanceMVPAttribs[row], row * 4 );
+		R_InstanceFormat( instanceModelViewAttribs[row], 16 + row * 4 );
+	}
+	R_InstanceFormat( instanceLocalViewOriginAttrib, 32 );
+	R_InstanceFormat( instanceLocalLightOriginAttrib, 36 );
+	glVertexBindingDivisor( INSTANCE_BINDING, 1 );
+}
+
+// the instances' data of an instanced draw: one binding for all of its attributes
+static void R_BindInstances( GLuint instanceBuffer, GLintptr instanceOffset )
+{
+	glBindVertexBuffer( INSTANCE_BINDING, instanceBuffer, instanceOffset, sizeof( gpuInstanceData_t ) );
+}
+
+static void R_InstanceAttrib( GLuint attrib )
 {
 	glEnableVertexAttribArray( attrib );
-	glVertexAttribPointer( attrib, 4, GL_FLOAT, GL_FALSE, sizeof( gpuInstanceData_t ), ( const void* )( instanceOffset + firstFloat * sizeof( float ) ) );
-	glVertexAttribDivisor( attrib, 1 );
 }
 
 static void R_InstanceAttribOff( GLuint attrib )
 {
-	glVertexAttribDivisor( attrib, 0 );
 	glDisableVertexAttribArray( attrib );
 }
 
@@ -1411,16 +1468,18 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 		GLuint instanceBuffer = 0;
 		GLintptr instanceOffset = 0;
 		R_UploadInstances( instances, instanceCount, gpuInstanceBuffer, instanceBuffer, instanceOffset );
+		R_BindInstances( instanceBuffer, instanceOffset );
 		for( int row = 0; row < 4; ++row )
 		{
-			R_InstanceAttrib( instanceMVPAttribs[row], instanceOffset, row * 4 );
-			R_InstanceAttrib( instanceModelViewAttribs[row], instanceOffset, 16 + row * 4 );
+			R_InstanceAttrib( instanceMVPAttribs[row] );
+			R_InstanceAttrib( instanceModelViewAttribs[row] );
 		}
-		R_InstanceAttrib( instanceLocalViewOriginAttrib, instanceOffset, 32 );
-		R_InstanceAttrib( instanceLocalLightOriginAttrib, instanceOffset, 36 );
+		R_InstanceAttrib( instanceLocalViewOriginAttrib );
+		R_InstanceAttrib( instanceLocalLightOriginAttrib );
 
-		glDrawElementsInstanced( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount );
+		glDrawElementsInstancedBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount, currentBaseVertex );
 
+		// off again: the next program reads nothing at these locations, so no draw reads instances of a ring since reused
 		for( int row = 0; row < 4; ++row )
 		{
 			R_InstanceAttribOff( instanceMVPAttribs[row] );
@@ -1428,12 +1487,10 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 		}
 		R_InstanceAttribOff( instanceLocalViewOriginAttrib );
 		R_InstanceAttribOff( instanceLocalLightOriginAttrib );
-		// the vertex attributes keep pointing into the vertex buffer, only the binding changed
-		glBindBuffer( GL_ARRAY_BUFFER, ( GLuint )vertexBuffer->GetAPIObject() );
 	}
 	else
 	{
-		glDrawElements( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset );
+		glDrawElementsBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, currentBaseVertex );
 	}
 
 	const int numDrawn = surf->numIndexes * ( useInstancing ? instanceCount : 1 );
@@ -1660,6 +1717,9 @@ void idRenderBackend::GL_SetDefaultState()
 	vertexLayout = LAYOUT_UNKNOWN;
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	currentVertOffset = ~( uintptr_t )0;
+	currentVertStride = 0;
+	currentBaseVertex = 0;
+	R_SetupInstanceAttributes();
 #endif
 	polyOfsScale = 0.0f;
 	polyOfsBias = 0.0f;
@@ -2508,11 +2568,12 @@ void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const b
 		GLuint instanceBuffer = 0;
 		GLintptr instanceOffset = 0;
 		R_UploadInstances( instances, instanceCount, gpuInstanceBuffer, instanceBuffer, instanceOffset );
+		R_BindInstances( instanceBuffer, instanceOffset );
 		for( int row = 0; row < 4; ++row )
 		{
-			R_InstanceAttrib( instanceMVPAttribs[row], instanceOffset, row * 4 );
+			R_InstanceAttrib( instanceMVPAttribs[row] );
 		}
-		R_InstanceAttrib( instanceLocalLightOriginAttrib, instanceOffset, 36 );
+		R_InstanceAttrib( instanceLocalLightOriginAttrib );
 	}
 
 	renderProgManager.CommitUniforms( glStateBits );
@@ -2531,11 +2592,11 @@ void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const b
 
 		if( useInstancing )
 		{
-			glDrawElementsInstanced( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount );
+			glDrawElementsInstancedBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount, currentBaseVertex );
 		}
 		else
 		{
-			glDrawElements( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset );
+			glDrawElementsBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, currentBaseVertex );
 		}
 
 		// RB: added stats
@@ -2551,7 +2612,6 @@ void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const b
 			R_InstanceAttribOff( instanceMVPAttribs[row] );
 		}
 		R_InstanceAttribOff( instanceLocalLightOriginAttrib );
-		glBindBuffer( GL_ARRAY_BUFFER, ( GLuint )vertexBuffer->GetAPIObject() );
 	}
 }
 #else

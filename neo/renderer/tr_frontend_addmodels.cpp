@@ -1067,11 +1067,10 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 						lightDrawSurf->shaderRegisters = shaderRegisters;
 
 						// the triangles facing away from the light are lit too: a dynamic interaction draws the whole
-						// surface, a static one culled them unless R_CreateInteractionLightTris kept them.
+						// surface, a static one culled them unless R_CreateInteractionLightTris kept them, as it
+						// decided when the interaction was made: the cvars may have changed since.
 						// The multi light draws of the back end test the facing per pixel with this.
-						lightDrawSurf->lightBackFaces = ( surfInter == NULL ) || r_lightAllBackFaces.GetBool() || lightDef->lightShader->LightEffectsBackSides()
-														|| shader->ReceivesLightingOnBackSides() || entityDef->parms.noSelfShadow || entityDef->parms.noShadow
-														|| ( r_useHalfLambertLighting.GetInteger() && r_useShadowMapping.GetBool() );
+						lightDrawSurf->lightBackFaces = ( surfInter == NULL ) || surfInter->lightTrisBackFaces;
 						
 						R_SetupDrawSurfJoints( lightDrawSurf, tri, shader );
 						

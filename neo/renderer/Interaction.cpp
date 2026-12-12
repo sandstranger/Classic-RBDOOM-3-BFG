@@ -174,6 +174,26 @@ The resulting surface will be a subset of the original triangles,
 it will never clip triangles, but it may cull on a per-triangle basis.
 ====================
 */
+/*
+====================
+R_InteractionLightsBackFaces
+
+Whether the light tris of an interaction keep the triangles facing away from the light. It is
+decided when the interaction is made and kept with it (surfaceInteraction_t::lightTrisBackFaces):
+after r_useShadowMapping or r_useHalfLambertLighting changed in a level, the light tris are still
+the ones made before, and the multi light draws of the back end, which light whole surfaces and
+leave the back faces dark per pixel, have to light the back faces exactly as they do.
+====================
+*/
+static bool R_InteractionLightsBackFaces( const idRenderEntityLocal* ent, const idRenderLightLocal* light, const idMaterial* shader )
+{
+	// it is debatable if non-shadowing lights should light back faces. we aren't at the moment
+	// RB: now we do with r_useHalfLambert, so don't cull back faces if we have smooth shadowing enabled
+	return r_lightAllBackFaces.GetBool() || light->lightShader->LightEffectsBackSides()
+		   || shader->ReceivesLightingOnBackSides() || ent->parms.noSelfShadow || ent->parms.noShadow
+		   || ( r_useHalfLambertLighting.GetInteger() && r_useShadowMapping.GetBool() );
+}
+
 static srfTriangles_t* R_CreateInteractionLightTris( const idRenderEntityLocal* ent,
 		const srfTriangles_t* tri, const idRenderLightLocal* light,
 		const idMaterial* shader )
@@ -197,17 +217,7 @@ static srfTriangles_t* R_CreateInteractionLightTris( const idRenderEntityLocal* 
 	numIndexes = 0;
 	indexes = NULL;
 	
-	// it is debatable if non-shadowing lights should light back faces. we aren't at the moment
-	// RB: now we do with r_useHalfLambert, so don't cull back faces if we have smooth shadowing enabled
-	if( r_lightAllBackFaces.GetBool() || light->lightShader->LightEffectsBackSides()
-			|| shader->ReceivesLightingOnBackSides() || ent->parms.noSelfShadow || ent->parms.noShadow || ( r_useHalfLambertLighting.GetInteger() && r_useShadowMapping.GetBool() ) )
-	{
-		includeBackFaces = true;
-	}
-	else
-	{
-		includeBackFaces = false;
-	}
+	includeBackFaces = R_InteractionLightsBackFaces( ent, light, shader );
 	
 	// allocate a new surface for the lit triangles
 	newTri = R_AllocStaticTriSurf();
@@ -906,6 +916,7 @@ void idInteraction::CreateStaticInteraction()
 			{
 				// make a static index cache
 				sint->numLightTrisIndexes = lightTris->numIndexes;
+				sint->lightTrisBackFaces = R_InteractionLightsBackFaces( entityDef, lightDef, shader );
 				sint->lightTrisIndexCache = vertexCache.AllocStaticIndex( lightTris->indexes, ALIGN( lightTris->numIndexes * sizeof( lightTris->indexes[0] ), INDEX_CACHE_ALIGN ) );
 
 				// world area surfaces keep the indexes on the CPU, so the back end

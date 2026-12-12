@@ -78,6 +78,10 @@ struct surfaceInteraction_t
 	const triIndex_t*		lightTrisIndexes;
 	bool					ownsLightTrisIndexes;	// false when it points at the surface's own indexes
 
+	// the light tris kept the triangles facing away from the light (R_InteractionLightsBackFaces when they were made):
+	// the multi light draws of the back end leave a back face dark exactly when the light tris left it out
+	bool					lightTrisBackFaces;
+
 	// shadow volume triangle surface
 	int						numShadowIndexes;
 	int						numShadowIndexesNoCaps;	// if the view is outside the shadow, this can be used

@@ -407,7 +407,8 @@ private:
 	int					numShadowAtlasLights;
 	int					shadowAtlasSize;
 	bool				hdrTargetClearedThisFrame;	// the first HDR view of a frame clears the HDR color
-	bool				viewDepthReady;				// _currentDepth holds the depth of the view: SSAO, SSGI, the motion blur
+	bool				viewDepthReady;				// _currentDepth holds the depth of the view: SSGI, the motion blur
+	bool				tileSSAOReady;				// TileSSAOPrepass made this view's occlusion, TileSSAOApply takes it
 	bool				skipBackBufferClear;		// a HDR view's tonemap replaces the whole back buffer this frame
 	int					drawCategory;				// drawCategory_t of the draws now, for the counters
 #endif
@@ -526,6 +527,11 @@ private:
 	idImage*			bloomResultImage;		// Bloom's blurred glare, added by BloomComposite
 	
 	void				DrawScreenSpaceAmbientOcclusion( const viewDef_t* _viewDef );
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the SSAO for tile based GPUs: its passes before the view's render pass, the scene multiplied by it in it
+	void				TileSSAOPrepass( const viewDef_t* _viewDef, drawSurf_t** drawSurfs, int numDrawSurfs );
+	void				TileSSAOApply( const viewDef_t* _viewDef );
+#endif
 	void				DrawScreenSpaceGlobalIllumination( const viewDef_t* _viewDef );
 	
 	// Experimental feature

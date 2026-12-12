@@ -747,6 +747,23 @@ public:
 	{
 		return EngineProgramReady( BUILTIN_SHADOW_CACHE_COPY );
 	}
+	// the tile SSAO, see idRenderBackend::TileSSAOPrepass
+	void	BindShader_TileSSAO()
+	{
+		BindShader_Builtin( BUILTIN_TILE_SSAO );
+	}
+	void	BindShader_TileSSAOBlur()
+	{
+		BindShader_Builtin( BUILTIN_TILE_SSAO_BLUR );
+	}
+	void	BindShader_TileSSAOApply()
+	{
+		BindShader_Builtin( BUILTIN_TILE_SSAO_APPLY );
+	}
+	bool	TileSSAOShadersReady() const
+	{
+		return EngineProgramReady( BUILTIN_TILE_SSAO ) && EngineProgramReady( BUILTIN_TILE_SSAO_BLUR ) && EngineProgramReady( BUILTIN_TILE_SSAO_APPLY );
+	}
 	bool	EngineProgramReady( int builtin ) const;
 #endif
 	// the joints buffer should only be bound for vertex programs that use joints
@@ -933,6 +950,9 @@ private:
 		BUILTIN_FORWARD_LIGHTS_SHADOWS,
 		BUILTIN_FORWARD_LIGHTS_SHADOWS_SKINNED,
 		BUILTIN_SHADOW_CACHE_COPY,
+		BUILTIN_TILE_SSAO,
+		BUILTIN_TILE_SSAO_BLUR,
+		BUILTIN_TILE_SSAO_APPLY,
 #endif
 
 		MAX_BUILTINS

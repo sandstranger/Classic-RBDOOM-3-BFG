@@ -257,6 +257,8 @@ public:
 #if defined(ANDROID)
     // the depth of a view drawn into the back buffer (no HDR) into _currentDepth, for the motion blur
     static bool CopyBackBufferDepth( int x, int y, int width, int height );
+    // the tile SSAO: ssaoDepthFBO and ssaoFBO[] at half the screen's size (idRenderBackend::TileSSAOPrepass)
+    static bool EnsureTileSSAOTargets();
 #endif
 
     // listFramebuffers
@@ -369,6 +371,8 @@ struct globalFramebuffers_t
     Framebuffer* csDepthFBO[MAX_HIERARCHICAL_ZBUFFERS];
     Framebuffer* geometryBufferFBO;
     Framebuffer* depthCopyFBO;		// _currentDepth alone, the destination of CopyBackBufferDepth (Android)
+    Framebuffer* ssaoDepthFBO;		// _ssaoDepth alone: the tile SSAO's depth pass (Android)
+    Framebuffer* ssaoFBO[2];			// _ssao0 / _ssao1: its occlusion and blur (Android)
     Framebuffer* smaaEdgesFBO;
     Framebuffer* smaaBlendFBO;
 };

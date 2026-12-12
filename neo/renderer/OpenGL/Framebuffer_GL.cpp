@@ -56,6 +56,7 @@ the resolution never leaves storage behind and never allocates during normal fra
 	SSAO / SSGI filtering		_ao0/1 -> ambientOcclusionFBO, quarter size		SSAO of a view
 	SSAO / SSGI					_cszBuffer mips -> csDepthFBO					SSAO of a view
 	SSAO / SSGI					_currentNormals -> geometryBufferFBO			ambient pass -> SSAO of a view
+	SSAO (tiles)				_ssaoDepth -> ssaoDepthFBO, _ssao0/1 -> ssaoFBO	before a view's pass -> its end, half size
 	motion blur					_currentDepth -> depthCopyFBO, without HDR		the back buffer's depth of a view
 	SMAA						_smaaEdges, _smaaBlend -> smaa*FBO				PostProcess
 	shadow mapping				_shadowAtlas -> shadowAtlasFBO					ShadowAtlasPass -> the views of a frame
@@ -104,7 +105,7 @@ extern idCVar r_shadowCacheSize;
 extern idCVar r_motionBlur;
 
 static idCVar r_hdrMultisample( "r_hdrMultisample", "1", CVAR_RENDERER | CVAR_BOOL | CVAR_ARCHIVE,
-		"with r_useHDR, render the scene with the MSAA samples of r_antiAliasing, the color resolved on the tile (EXT_multisampled_render_to_texture2; not with r_useSSAO / r_useSSGI / r_motionBlur)" );
+		"with r_useHDR, render the scene with the MSAA samples of r_antiAliasing, the color resolved on the tile (EXT_multisampled_render_to_texture2; not with r_useSSGI / r_motionBlur)" );
 #endif
 
 // frames since start up, for the ages of the pool entries and of the optional targets
@@ -596,6 +597,7 @@ enum optionalTargetGroup_t
 	RTG_SMAA,
 	RTG_SHADOW_ATLAS,
 	RTG_SHADOW_CACHE,
+	RTG_TILE_SSAO,
 	RTG_SHADOW_LOD0,
 	RTG_NUM = RTG_SHADOW_LOD0 + MAX_SHADOWMAP_RESOLUTIONS
 };
@@ -735,6 +737,14 @@ static void R_ReleaseTargetGroup( optionalTargetGroup_t group )
 			R_DetachFramebuffer( globalFramebuffers.shadowCacheFBO );
 			R_ReleaseImage( globalImages->shadowCacheImage );
 			break;
+		case RTG_TILE_SSAO:
+			R_DetachFramebuffer( globalFramebuffers.ssaoDepthFBO );
+			R_DetachFramebuffer( globalFramebuffers.ssaoFBO[0] );
+			R_DetachFramebuffer( globalFramebuffers.ssaoFBO[1] );
+			R_ReleaseImage( globalImages->ssaoDepthImage );
+			R_ReleaseImage( globalImages->ssaoImage[0] );
+			R_ReleaseImage( globalImages->ssaoImage[1] );
+			break;
 		default:
 		{
 			const int lod = group - RTG_SHADOW_LOD0;
@@ -764,13 +774,13 @@ static int R_SceneMultisamples( const char** whyNot )
 		return 0;
 	}
 
-	// SSAO and SSGI read the scene depth from _currentDepth and the normals pass tests against it, while
-	// the depth stencil of a multisampled scene is a renderbuffer that is never written out. A blit of its
-	// samples into the texture would read the buffer mid-scene, which EXT_multisampled_render_to_texture2
-	// warns may downsample it before the following draws.
-	if( r_useSSAO.GetBool() || r_useSSGI.GetBool() )
+	// SSGI reads the scene depth from _currentDepth and the normals pass tests against it, while the depth
+	// stencil of a multisampled scene is a renderbuffer that is never written out. A blit of its samples into
+	// the texture would read the buffer mid-scene, which EXT_multisampled_render_to_texture2 warns may
+	// downsample it before the following draws. SSAO has a depth pass of its own (the tile SSAO).
+	if( r_useSSGI.GetBool() )
 	{
-		*whyNot = "r_useSSAO / r_useSSGI read the scene depth from a texture";
+		*whyNot = "r_useSSGI reads the scene depth from a texture";
 		return 0;
 	}
 
@@ -986,6 +996,41 @@ bool Framebuffer::EnsureGeometryBufferTargets()
 	return true;
 }
 
+bool Framebuffer::EnsureTileSSAOTargets()
+{
+	int w, h;
+	R_ScreenSize( w, h );
+	const int halfWidth = Max( 1, w / 2 );
+	const int halfHeight = Max( 1, h / 2 );
+
+	idImage* depth = globalImages->ssaoDepthImage;
+	depth->Resize( halfWidth, halfHeight );
+	if( !depth->EnsureAllocated() )
+	{
+		return false;
+	}
+	Framebuffer* depthFBO = globalFramebuffers.ssaoDepthFBO;
+	if( depthFBO->GetDepthAttachment() != depth->texnum || depthFBO->GetWidth() != halfWidth || depthFBO->GetHeight() != halfHeight )
+	{
+		idScopedFramebufferBind bind( depthFBO );
+		depthFBO->AttachImageDepth( GL_TEXTURE_2D, depth );
+		depthFBO->Resize( halfWidth, halfHeight );
+		depthFBO->Check();
+	}
+	for( int i = 0; i < 2; i++ )
+	{
+		idImage* image = globalImages->ssaoImage[i];
+		image->Resize( halfWidth, halfHeight );
+		if( !image->EnsureAllocated() )
+		{
+			return false;
+		}
+		R_AttachColor( globalFramebuffers.ssaoFBO[i], image, halfWidth, halfHeight );
+	}
+	R_MarkTargetGroup( RTG_TILE_SSAO );
+	return true;
+}
+
 /*
 ==================
 Framebuffer::CopyBackBufferDepth
@@ -1163,7 +1208,9 @@ for r_renderTargetIdleFrames frames. Runs between frames, nothing of the next fr
 */
 void Framebuffer::UpdateOptionalTargets()
 {
-	const bool ssao = r_useSSAO.GetBool();
+	// SSAO is the tile SSAO (RTG_TILE_SSAO): the scene targets, the geometry buffer, the hierarchical depth and
+	// _ao0/_ao1 are SSGI's alone now
+	const bool ssao = false;
 	const bool ssgi = r_useSSGI.GetBool();
 	const bool motionBlur = r_motionBlur.GetInteger() > 0;
 	const int idleFrames = r_renderTargetIdleFrames.GetInteger();
@@ -1204,6 +1251,10 @@ void Framebuffer::UpdateOptionalTargets()
 	if( r_antiAliasing.GetInteger() != ANTI_ALIASING_SMAA_1X )
 	{
 		R_ReleaseTargetGroup( RTG_SMAA );
+	}
+	if( !r_useSSAO.GetBool() )
+	{
+		R_ReleaseTargetGroup( RTG_TILE_SSAO );
 	}
 
 	const bool shadowMapping = r_useShadowMapping.GetBool();
@@ -1295,6 +1346,16 @@ void Framebuffer::Init()
 	globalFramebuffers.depthCopyFBO->Bind();
 	glDrawBuffers( 1, noDrawBuffers );
 	glReadBuffer( GL_NONE );
+
+	// the tile SSAO at half the screen's size: its depth pass (depth only) and its occlusion / blur
+	globalFramebuffers.ssaoDepthFBO = new Framebuffer( "_ssaoDepth", Max( 1, screenWidth / 2 ), Max( 1, screenHeight / 2 ) );
+	globalFramebuffers.ssaoDepthFBO->Bind();
+	glDrawBuffers( 1, noDrawBuffers );
+	glReadBuffer( GL_NONE );
+	for( int i = 0; i < 2; i++ )
+	{
+		globalFramebuffers.ssaoFBO[i] = new Framebuffer( va( "_ssao%i", i ), Max( 1, screenWidth / 2 ), Max( 1, screenHeight / 2 ) );
+	}
 
 	Unbind();
 }
@@ -1701,7 +1762,10 @@ static int R_GatherRenderTargets( renderTargetInfo_t* targets, int maxTargets )
 	{
 		add( globalImages->ambientOcclusionImage[i], "ssao", "per view: SSAO, aliased with _bloomRender" );
 	}
-	add( globalImages->hierarchicalZbufferImage, "hzb", "per view: SSAO" );
+	add( globalImages->hierarchicalZbufferImage, "hzb", "per view: SSGI" );
+	add( globalImages->ssaoDepthImage, "ssao", "per view: the tile SSAO's depth, half size" );
+	add( globalImages->ssaoImage[0], "ssao", "per view: the tile SSAO's occlusion, half size" );
+	add( globalImages->ssaoImage[1], "ssao", "per view: the tile SSAO's blur, half size" );
 	add( globalImages->currentNormalsImage, "ssao", "per view: ambient pass -> SSAO, aliased with _smaaEdges" );
 	add( globalImages->smaaInputImage, "smaa", "per frame: PostProcess" );
 	add( globalImages->smaaEdgesImage, "smaa", "per frame: PostProcess, aliased with _currentNormals" );

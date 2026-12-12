@@ -460,6 +460,178 @@ static const char* const shadowCopyFragmentShader =
 	"}\n";
 
 /*
+================================================================================================
+
+TILE SSAO
+
+The SSAO of Android, made for tile based GPUs (idRenderBackend::TileSSAOPrepass / TileSSAOApply): before the
+render pass of the view begins, a depth pass at half the screen's size, the occlusion (SAO, McGuire et al. 2012:
+the taps on a spiral within a radius of a metre, the normal from the depth) and a separable blur that stops at
+depth edges, all at that size; in the view's render pass one full screen draw multiplies the scene by it, read
+filtered. No pass of the view is split, no target of the scene is read.
+
+================================================================================================
+*/
+
+static const renderParm_t tileSSAOFragmentParms[] =
+{
+	RENDERPARM_USER0,
+	RENDERPARM_USER1,
+	RENDERPARM_MODELMATRIX_X,
+	RENDERPARM_MODELMATRIX_Y,
+	RENDERPARM_MODELMATRIX_Z,
+	RENDERPARM_MODELMATRIX_W,
+};
+
+static const char* const tileSSAOFragmentShader =
+	"uniform highp sampler2D samp0;	// _ssaoDepth: the depth of the view at half its size\n"
+	"\n"
+	"layout( location = 0 ) out highp vec4 fo_Color;\n"
+	"\n"
+	"// rpUser0: x the pixels a unit long object a unit away covers, y the radius and z the bias (units), w the intensity\n"
+	"// rpUser1: xy the view's corner in the target, zw one over its size\n"
+	"// rpModelMatrixX..W: NDC to camera space\n"
+	"const int NUM_TAPS = 8;\n"
+	"const float NUM_SPIRAL_TURNS = 5.0;		// prime, the taps don't line up\n"
+	"const float MIN_RADIUS = 1.5;			// pixels: a smaller disk has no taps but the pixel's own\n"
+	"const float MAX_RADIUS = 48.0;			// pixels: a near surface does not sample half the screen\n"
+	"\n"
+	"ivec2 viewMin;\n"
+	"ivec2 viewMax;\n"
+	"\n"
+	"vec3 CameraPosition( ivec2 p, float depth )\n"
+	"{\n"
+	"	vec4 ndc = vec4( ( vec2( p ) + 0.5 - rpUser1.xy ) * rpUser1.zw * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0 );\n"
+	"	vec4 c = vec4( dot( ndc, rpModelMatrixX ), dot( ndc, rpModelMatrixY ), dot( ndc, rpModelMatrixZ ), dot( ndc, rpModelMatrixW ) );\n"
+	"	return c.xyz / c.w;\n"
+	"}\n"
+	"\n"
+	"vec3 CameraPositionAt( ivec2 p )\n"
+	"{\n"
+	"	p = clamp( p, viewMin, viewMax );\n"
+	"	return CameraPosition( p, texelFetch( samp0, p, 0 ).r );\n"
+	"}\n"
+	"\n"
+	"void main()\n"
+	"{\n"
+	"	viewMin = ivec2( rpUser1.xy );\n"
+	"	viewMax = ivec2( rpUser1.xy + 1.0 / rpUser1.zw + 0.5 ) - 1;\n"
+	"	ivec2 p = clamp( ivec2( gl_FragCoord.xy ), viewMin, viewMax );\n"
+	"\n"
+	"	float depth = texelFetch( samp0, p, 0 ).r;\n"
+	"	if( depth >= 0.99999 )\n"
+	"	{\n"
+	"		fo_Color = vec4( 1.0 );\n"
+	"		return;\n"
+	"	}\n"
+	"	vec3 C = CameraPosition( p, depth );\n"
+	"\n"
+	"	// the normal from the neighbours, on each axis from the side nearer in depth: none across an edge\n"
+	"	vec3 l = CameraPositionAt( p + ivec2( -1, 0 ) );\n"
+	"	vec3 r = CameraPositionAt( p + ivec2( 1, 0 ) );\n"
+	"	vec3 d = CameraPositionAt( p + ivec2( 0, -1 ) );\n"
+	"	vec3 u = CameraPositionAt( p + ivec2( 0, 1 ) );\n"
+	"	vec3 dx = ( abs( r.z - C.z ) < abs( C.z - l.z ) ) ? r - C : C - l;\n"
+	"	vec3 dy = ( abs( u.z - C.z ) < abs( C.z - d.z ) ) ? u - C : C - d;\n"
+	"	vec3 n = normalize( cross( dx, dy ) );\n"
+	"\n"
+	"	float ssDiskRadius = min( rpUser0.x * rpUser0.y / max( -C.z, 1.0 ), MAX_RADIUS );\n"
+	"	if( ssDiskRadius <= MIN_RADIUS )\n"
+	"	{\n"
+	"		fo_Color = vec4( 1.0 );\n"
+	"		return;\n"
+	"	}\n"
+	"\n"
+	"	// interleaved gradient noise turns the spiral from pixel to pixel, the blur evens it out\n"
+	"	float spin = 6.2831853 * fract( 52.9829189 * fract( dot( gl_FragCoord.xy, vec2( 0.06711056, 0.00583715 ) ) ) );\n"
+	"	float radius2 = rpUser0.y * rpUser0.y;\n"
+	"	float sum = 0.0;\n"
+	"	for( int i = 0; i < NUM_TAPS; i++ )\n"
+	"	{\n"
+	"		float alpha = ( float( i ) + 0.5 ) / float( NUM_TAPS );\n"
+	"		float angle = alpha * NUM_SPIRAL_TURNS * 6.2831853 + spin;\n"
+	"		float ssR = max( 1.0, alpha * ssDiskRadius );\n"
+	"		vec3 v = CameraPositionAt( p + ivec2( ssR * vec2( cos( angle ), sin( angle ) ) ) ) - C;\n"
+	"		float vv = dot( v, v );\n"
+	"		float vn = dot( v, n );\n"
+	"		sum += max( 1.0 - vv / radius2, 0.0 ) * max( ( vn - rpUser0.z ) * inversesqrt( 0.001 + vv ), 0.0 );\n"
+	"	}\n"
+	"	// as AmbientOcclusion_AO: surfaces seen head on get a little less\n"
+	"	sum *= mix( 1.0, max( 0.0, 1.5 * n.z ), 0.35 );\n"
+	"	float A = pow( max( 0.0, 1.0 - sqrt( sum * ( 3.0 / float( NUM_TAPS ) ) ) ), rpUser0.w );\n"
+	"	A = mix( 1.0, A, clamp( ssDiskRadius - MIN_RADIUS, 0.0, 1.0 ) );\n"
+	"	fo_Color = vec4( A, A, A, 1.0 );\n"
+	"}\n";
+
+static const renderParm_t tileSSAOBlurFragmentParms[] =
+{
+	RENDERPARM_USER0,
+	RENDERPARM_USER1,
+	RENDERPARM_MODELMATRIX_Z,
+	RENDERPARM_MODELMATRIX_W,
+};
+
+static const char* const tileSSAOBlurFragmentShader =
+	"uniform highp sampler2D samp0;	// the occlusion to blur\n"
+	"uniform highp sampler2D samp1;	// _ssaoDepth\n"
+	"\n"
+	"layout( location = 0 ) out highp vec4 fo_Color;\n"
+	"\n"
+	"// rpUser0: xy the step between the taps in texels\n"
+	"// rpUser1: the view in the target, as for the occlusion\n"
+	"// rpModelMatrixZ, rpModelMatrixW: NDC to camera space, their zw give the camera z of a depth\n"
+	"float CameraZ( float depth )\n"
+	"{\n"
+	"	vec2 zw = vec2( depth * 2.0 - 1.0, 1.0 );\n"
+	"	return dot( zw, rpModelMatrixZ.zw ) / dot( zw, rpModelMatrixW.zw );\n"
+	"}\n"
+	"\n"
+	"void main()\n"
+	"{\n"
+	"	ivec2 viewMin = ivec2( rpUser1.xy );\n"
+	"	ivec2 viewMax = ivec2( rpUser1.xy + 1.0 / rpUser1.zw + 0.5 ) - 1;\n"
+	"	ivec2 p = clamp( ivec2( gl_FragCoord.xy ), viewMin, viewMax );\n"
+	"	float z0 = CameraZ( texelFetch( samp1, p, 0 ).r );\n"
+	"	// a tap whose distance is 2.5% off the pixel's weighs 1/e: no occlusion bleeds across an edge\n"
+	"	float sharpness = 40.0 / max( abs( z0 ), 1.0 );\n"
+	"	// Gaussian, sigma 2 texels\n"
+	"	const float gauss[5] = float[5]( 1.0, 0.8825, 0.6065, 0.3247, 0.1353 );\n"
+	"	ivec2 dir = ivec2( rpUser0.xy );\n"
+	"	float sum = 0.0;\n"
+	"	float weights = 0.0;\n"
+	"	for( int i = -4; i <= 4; i++ )\n"
+	"	{\n"
+	"		ivec2 q = clamp( p + dir * i, viewMin, viewMax );\n"
+	"		float z = CameraZ( texelFetch( samp1, q, 0 ).r );\n"
+	"		float w = gauss[ abs( i ) ] * exp( -abs( z - z0 ) * sharpness );\n"
+	"		sum += texelFetch( samp0, q, 0 ).r * w;\n"
+	"		weights += w;\n"
+	"	}\n"
+	"	float ao = sum / weights;\n"
+	"	fo_Color = vec4( ao, ao, ao, 1.0 );\n"
+	"}\n";
+
+static const renderParm_t tileSSAOApplyFragmentParms[] =
+{
+	RENDERPARM_USER0,
+	RENDERPARM_USER1,
+};
+
+static const char* const tileSSAOApplyFragmentShader =
+	"uniform highp sampler2D samp0;	// _ssao0, filtered linearly\n"
+	"\n"
+	"layout( location = 0 ) out mediump vec4 fo_Color;\n"
+	"\n"
+	"// rpUser0: xy the scale and zw the offset from a pixel of the scene to the occlusion's texture coordinate\n"
+	"// rpUser1: xy and zw the corners of the view in that texture, a half texel in\n"
+	"void main()\n"
+	"{\n"
+	"	vec2 st = clamp( gl_FragCoord.xy * rpUser0.xy + rpUser0.zw, rpUser1.xy, rpUser1.zw );\n"
+	"	float ao = texture( samp0, st ).r;\n"
+	"	fo_Color = vec4( ao, ao, ao, 1.0 );\n"
+	"}\n";
+
+/*
 ==================
 R_IsEngineShader
 ==================
@@ -545,6 +717,31 @@ static bool R_EngineShaderSource( const char* name, const char* suffix, rpStage_
 			{
 				defines += "#define LB_SHADOWS\n";
 			}
+		}
+	}
+	else if( idStr::Icmp( name, "_engine_ssao" ) == 0 )
+	{
+		if( stage == SHADER_STAGE_VERTEX )
+		{
+			body = screenQuadVertexShader;
+		}
+		else if( suffix[0] == '\0' )
+		{
+			body = tileSSAOFragmentShader;
+			parms = tileSSAOFragmentParms;
+			numParms = sizeof( tileSSAOFragmentParms ) / sizeof( tileSSAOFragmentParms[0] );
+		}
+		else if( idStr::Icmp( suffix, "_blur" ) == 0 )
+		{
+			body = tileSSAOBlurFragmentShader;
+			parms = tileSSAOBlurFragmentParms;
+			numParms = sizeof( tileSSAOBlurFragmentParms ) / sizeof( tileSSAOBlurFragmentParms[0] );
+		}
+		else if( idStr::Icmp( suffix, "_apply" ) == 0 )
+		{
+			body = tileSSAOApplyFragmentShader;
+			parms = tileSSAOApplyFragmentParms;
+			numParms = sizeof( tileSSAOApplyFragmentParms ) / sizeof( tileSSAOApplyFragmentParms[0] );
 		}
 	}
 	else if( idStr::Icmp( name, "_engine_shadowcopy" ) == 0 )

@@ -683,6 +683,9 @@ public:
 	idImage*			currentNormalsImage;			// cheap G-Buffer replacement, holds normals and surface roughness
 	idImage*			ambientOcclusionImage[2];		// contain AO and bilateral filtering keys
 	idImage*			hierarchicalZbufferImage;		// zbuffer with mip maps to accelerate screen space ray tracing
+	// the tile SSAO of Android (TileSSAOPrepass): the depth of a view at half its size, its occlusion and blur
+	idImage*			ssaoDepthImage;
+	idImage*			ssaoImage[2];
 	// RB end
 	idImage* 			scratchImage;
 	idImage* 			scratchImage2;

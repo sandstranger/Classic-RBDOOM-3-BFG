@@ -251,6 +251,9 @@ void idRenderProgManager::Init()
 		{ BUILTIN_FORWARD_LIGHTS_SHADOWS, "_engine_forward", "_shadows", 0, false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
 		{ BUILTIN_FORWARD_LIGHTS_SHADOWS_SKINNED, "_engine_forward", "_shadows_skinned", 0, true, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
 		{ BUILTIN_SHADOW_CACHE_COPY, "_engine_shadowcopy", "", 0, false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
+		{ BUILTIN_TILE_SSAO, "_engine_ssao", "", 0, false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
+		{ BUILTIN_TILE_SSAO_BLUR, "_engine_ssao", "_blur", 0, false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
+		{ BUILTIN_TILE_SSAO_APPLY, "_engine_ssao", "_apply", 0, false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
 #endif
 	};
 	int numBuiltins = sizeof( builtins ) / sizeof( builtins[0] );

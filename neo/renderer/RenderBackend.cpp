@@ -10283,6 +10283,187 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 idRenderBackend::DrawViewInternal
 ==================
 */
+#if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+================================================================================================
+
+TILE SSAO
+
+DrawScreenSpaceAmbientOcclusion's SSAO cost a phone most of its frame: a second depth pass and a normals pass of
+the whole scene at full size, six passes of hierarchical depth, the occlusion and two blurs at full size, and the
+composite into the scene after the lights, which ended the scene's render pass and made the tile GPU write the
+scene out and read it back in. This one is made for tiles:
+
+- before the view's render pass begins, while nothing of the view is in a tile: a depth pass at half the screen's
+  size into a depth texture of its own (FillDepthBufferFast, the alpha tested holes of the perforated surfaces
+  included), then the occlusion (EngineShaders_GL.h: SAO with eight taps on a spiral, the normal from the depth),
+  a horizontal and a vertical blur that stops at depth edges, all at that size;
+- in the view's render pass, after the lights: one full screen draw multiplies the scene by the occlusion, read
+  filtered. It reads a texture made before the pass, it ends nothing.
+
+No normals pass, no hierarchical depth, no target of the scene read; the scene keeps its MSAA. A quarter of the
+pixels for the occlusion and the blurs.
+
+================================================================================================
+*/
+
+// the view at half its size in the tile SSAO's targets
+static void R_TileSSAORegion( const idScreenRect& viewport, int& x, int& y, int& w, int& h )
+{
+	x = viewport.x1 / 2;
+	y = viewport.y1 / 2;
+	w = Max( 1, viewport.GetWidth() / 2 );
+	h = Max( 1, viewport.GetHeight() / 2 );
+}
+
+/*
+==================
+idRenderBackend::TileSSAOPrepass
+==================
+*/
+void idRenderBackend::TileSSAOPrepass( const viewDef_t* _viewDef, drawSurf_t** drawSurfs, int numDrawSurfs )
+{
+	tileSSAOReady = false;
+	if( r_useSSAO.GetInteger() <= 0 || _viewDef->viewEntitys == NULL || _viewDef->is2Dgui || _viewDef->isSubview
+			|| numDrawSurfs == 0 || !renderProgManager.TileSSAOShadersReady() || !Framebuffer::EnsureTileSSAOTargets() )
+	{
+		return;
+	}
+
+	renderLog.OpenBlock( "TileSSAO" );
+
+	int x, y, w, h;
+	R_TileSSAORegion( _viewDef->viewport, x, y, w, h );
+	const GLenum colorAttachment[] = { GL_COLOR_ATTACHMENT0 };
+
+	// the draws of the depth pass need the vertex array DrawViewInternal binds after this
+	glBindVertexArray( glConfig.global_vao );
+
+	// the depth of the view at half its size; the clear begins the pass from nothing
+	drawCategory = DRAW_CATEGORY_SCENE;
+	globalFramebuffers.ssaoDepthFBO->Bind();
+	GL_Viewport( x, y, w, h );
+	GL_Scissor( x, y, w, h );
+	GL_State( GLS_DEFAULT, true );
+	GL_Clear( false, true, true, 0, 0.0f, 0.0f, 0.0f, 0.0f, false );
+	FillDepthBufferFast( drawSurfs, numDrawSurfs );
+
+	drawCategory = DRAW_CATEGORY_POST;
+	currentSpace = NULL;
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+
+	// the region of the view in the targets, for the programs' texel addresses and NDC
+	float region[4];
+	region[0] = ( float )x;
+	region[1] = ( float )y;
+	region[2] = 1.0f / w;
+	region[3] = 1.0f / h;
+
+	// the occlusion into _ssao0: rpUser0 the pixels a unit long object a unit away covers at this size, the radius
+	// (a metre) and the bias (a centimetre) in units, the intensity (AmbientOcclusion_AO's)
+	const float metersToDoom = 1.0f / 0.0254f;
+	float aoParms[4];
+	aoParms[0] = 0.5f * h * _viewDef->projectionMatrix[1 * 4 + 1];
+	aoParms[1] = 1.0f * metersToDoom;
+	aoParms[2] = 0.01f * metersToDoom;
+	aoParms[3] = 0.6f;
+	globalFramebuffers.ssaoFBO[0]->Bind();
+	globalFramebuffers.ssaoFBO[0]->InvalidateAttachments( colorAttachment, 1 );
+	renderProgManager.BindShader_TileSSAO();
+	SetFragmentParm( RENDERPARM_USER0, aoParms );
+	SetFragmentParm( RENDERPARM_USER1, region );
+	SetVertexParms( RENDERPARM_MODELMATRIX_X, _viewDef->unprojectionToCameraRenderMatrix[0], 4 );
+	GL_SelectTexture( 0 );
+	globalImages->ssaoDepthImage->Bind();
+	DrawElementsWithCounters( &unitSquareSurface );
+
+	// the blur, across into _ssao1, down into _ssao0
+	renderProgManager.BindShader_TileSSAOBlur();
+	SetFragmentParm( RENDERPARM_USER1, region );
+	for( int pass = 0; pass < 2; pass++ )
+	{
+		const float direction[4] = { pass == 0 ? 1.0f : 0.0f, pass == 0 ? 0.0f : 1.0f, 0.0f, 0.0f };
+		Framebuffer* target = globalFramebuffers.ssaoFBO[pass == 0 ? 1 : 0];
+		target->Bind();
+		target->InvalidateAttachments( colorAttachment, 1 );
+		SetFragmentParm( RENDERPARM_USER0, direction );
+		GL_SelectTexture( 0 );
+		globalImages->ssaoImage[pass == 0 ? 0 : 1]->Bind();
+		GL_SelectTexture( 1 );
+		globalImages->ssaoDepthImage->Bind();
+		DrawElementsWithCounters( &unitSquareSurface );
+	}
+
+	GL_SelectTexture( 0 );
+	renderProgManager.Unbind();
+	drawCategory = DRAW_CATEGORY_SCENE;
+	renderLog.CloseBlock();
+	tileSSAOReady = true;
+}
+
+/*
+==================
+idRenderBackend::TileSSAOApply
+
+In the view's render pass, after the lights: the scene multiplied by the occlusion TileSSAOPrepass made
+(r_ssaoDebug: the occlusion instead of the scene).
+==================
+*/
+void idRenderBackend::TileSSAOApply( const viewDef_t* _viewDef )
+{
+	if( !tileSSAOReady )
+	{
+		return;
+	}
+	tileSSAOReady = false;
+
+	int x, y, w, h;
+	R_TileSSAORegion( _viewDef->viewport, x, y, w, h );
+	const idImage* occlusion = globalImages->ssaoImage[0];
+	const float textureWidth = ( float )Max( 1, occlusion->GetUploadWidth() );
+	const float textureHeight = ( float )Max( 1, occlusion->GetUploadHeight() );
+	const idScreenRect& viewport = _viewDef->viewport;
+	const float scaleX = ( float )w / Max( 1, ( int )viewport.GetWidth() );
+	const float scaleY = ( float )h / Max( 1, ( int )viewport.GetHeight() );
+
+	// a pixel of the scene to the occlusion's texture coordinate, clamped half a texel inside the view's region
+	float mapping[4];
+	mapping[0] = scaleX / textureWidth;
+	mapping[1] = scaleY / textureHeight;
+	mapping[2] = ( x - viewport.x1 * scaleX ) / textureWidth;
+	mapping[3] = ( y - viewport.y1 * scaleY ) / textureHeight;
+	float bounds[4];
+	bounds[0] = ( x + 0.5f ) / textureWidth;
+	bounds[1] = ( y + 0.5f ) / textureHeight;
+	bounds[2] = ( x + w - 0.5f ) / textureWidth;
+	bounds[3] = ( y + h - 0.5f ) / textureHeight;
+
+	renderLog.OpenBlock( "TileSSAOApply" );
+	drawCategory = DRAW_CATEGORY_POST;
+	GL_Viewport( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+	GL_Scissor( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+	if( r_ssaoDebug.GetInteger() > 0 )
+	{
+		GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+	}
+	else
+	{
+		GL_State( GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+	}
+	renderProgManager.BindShader_TileSSAOApply();
+	SetFragmentParm( RENDERPARM_USER0, mapping );
+	SetFragmentParm( RENDERPARM_USER1, bounds );
+	GL_SelectTexture( 0 );
+	globalImages->ssaoImage[0]->Bind();
+	DrawElementsWithCounters( &unitSquareSurface );
+
+	renderProgManager.Unbind();
+	GL_State( GLS_DEFAULT );
+	drawCategory = DRAW_CATEGORY_SCENE;
+	renderLog.CloseBlock();
+}
+#endif
+
 void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int stereoEye )
 {
 	renderLog.OpenBlock( "RB_DrawViewInternal" );
@@ -10333,6 +10514,11 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 		}
 	}
 	
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the SSAO's passes come before the view's render pass begins, see TILE SSAO
+	TileSSAOPrepass( _viewDef, drawSurfs, numDrawSurfs );
+#endif
+
 	//-------------------------------------------------
 	// RB_BeginDrawingView
 	//
@@ -10455,7 +10641,8 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	// its perforated surfaces (the normals pass has no alpha test of its own, EQUAL keeps it out of the holes).
 	// A copy of the back buffer's depth does not do: under MSAA it is a sample's depth, off the pixel centre the
 	// normals are rasterized at, and EQUAL failed on every surface the view sees at a slant.
-	if( ( r_useSSAO.GetBool() || r_useSSGI.GetBool() ) && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview
+	// (SSGI's alone: the tile SSAO has no normals pass)
+	if( r_useSSGI.GetBool() && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview
 			&& Framebuffer::EnsureGeometryBufferTargets() )
 	{
 		globalFramebuffers.geometryBufferFBO->Bind();
@@ -10466,7 +10653,7 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 		currentSpace = NULL;
 		viewDepthReady = true;
 	}
-	if( viewDepthReady )
+	if( viewDepthReady && r_useSSGI.GetBool() )
 	{
 		AmbientPass( drawSurfs, numDrawSurfs, true );
 	}
@@ -10488,7 +10675,7 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	// capture the depth for the motion blur before rendering any post process surfaces that may contribute to the depth
 	//-------------------------------------------------
 #if defined(ANDROID) && !defined(USE_VULKAN)
-	// glCopyTexImage2D takes no depth in GLES: the back buffer's depth is blitted, unless SSAO had it copied
+	// glCopyTexImage2D takes no depth in GLES: the back buffer's depth is blitted, unless SSGI's depth pass made it
 	// already (nothing after the depth pass wrote depth since)
 	if( r_motionBlur.GetInteger() > 0 && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview && _viewDef->viewEntitys != NULL )
 	{
@@ -10507,10 +10694,8 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	// darken the scene using the screen space ambient occlusion
 	//-------------------------------------------------
 #if defined(ANDROID) && !defined(USE_VULKAN)
-	if( viewDepthReady )
-	{
-		DrawScreenSpaceAmbientOcclusion( _viewDef );
-	}
+	// the occlusion TileSSAOPrepass made before the view's render pass, multiplied in it
+	TileSSAOApply( _viewDef );
 #else
 	DrawScreenSpaceAmbientOcclusion( _viewDef );
 #endif

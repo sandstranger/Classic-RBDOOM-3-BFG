@@ -230,6 +230,16 @@ static void R_AmbientOcclusionImage_ResNative( idImage* image )
 	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() ), Max( 1, renderSystem->GetHeight() ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_RGBA );
 }
 
+// the tile SSAO of Android: the depth of a view at half the screen's size (D24, as the scene's: 16 bits made steps
+// of several units at a distance, more than the SAO bias), its occlusion and blur in R8, filtered when the scene reads it
+static void R_TileSSAODepthImage( idImage* image )
+{
+	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() / 2 ), Max( 1, renderSystem->GetHeight() / 2 ), TF_NEAREST, TR_CLAMP, TD_DEPTH_STENCIL );
+}
+static void R_TileSSAOImage( idImage* image )
+{
+	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() / 2 ), Max( 1, renderSystem->GetHeight() / 2 ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_MONO );
+}
 static void R_HierarchicalZBufferImage_ResNative( idImage* image )
 {
 	image->GenerateImage( NULL, renderSystem->GetWidth(), renderSystem->GetHeight(), TF_NEAREST_MIPMAP, TR_CLAMP, TD_R32F );
@@ -976,6 +986,14 @@ void idImageManager::CreateIntrinsicImages()
 #endif
 
 	hierarchicalZbufferImage = ( this->*RenderTargetFromFunction )( "_cszBuffer", R_HierarchicalZBufferImage_ResNative );
+#if defined( ANDROID ) && !defined( USE_VULKAN )
+	ssaoDepthImage = ( this->*RenderTargetFromFunction )( "_ssaoDepth", R_TileSSAODepthImage );
+	ssaoImage[0] = ( this->*RenderTargetFromFunction )( "_ssao0", R_TileSSAOImage );
+	ssaoImage[1] = ( this->*RenderTargetFromFunction )( "_ssao1", R_TileSSAOImage );
+#else
+	ssaoDepthImage = NULL;
+	ssaoImage[0] = ssaoImage[1] = NULL;
+#endif
 	// RB end
 
 #if defined( ANDROID ) && !defined( USE_VULKAN )

@@ -143,6 +143,7 @@ struct glconfig_t
 	bool				multitextureAvailable;
 	bool				directStateAccess;
 	bool				textureCompressionAvailable;
+	bool				astcTextureCompressionAvailable;	// ASTC LDR: core in OpenGL ES 3.2, else KHR_texture_compression_astc_ldr
 	bool				anisotropicFilterAvailable;
 	bool				textureLODBiasAvailable;
 	bool				seamlessCubeMapAvailable;

@@ -39,7 +39,7 @@ If you have questions concerning this license or the applicable additional terms
 extern int getMipmapSkipLevel(int numLevels);
 
 #if defined( ID_LOW_MEMORY )
-// a 2048 texture is 4 MB of ETC2 or 16 MB of RGBA8 before its mip levels, a 32 bit process can't keep many
+// a 2048 texture is 4 MB of ASTC 4x4 or 16 MB of RGBA8 before its mip levels, a 32 bit process can't keep many
 #define IMAGE_MAX_TEXTURE_SIZE_DEFAULT "1024"
 #else
 #define IMAGE_MAX_TEXTURE_SIZE_DEFAULT "0"
@@ -403,7 +403,7 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 	GetGeneratedName(generatedName, usage, cubeFiles);
 
 #if defined( ANDROID )
-	// ETC2 by source: the levels of an earlier load of this generated file, from the texture cache
+	// ASTC by source: the levels of an earlier load of this generated file, from the texture cache
 	if( UploadBySource( generatedName ) )
 	{
 		return;
@@ -657,7 +657,7 @@ void idImage::ActuallyLoadImage(bool fromBackEnd)
 	{
 		sourceKey = 0;
 	}
-	// the levels' ETC2 work on the image loader's threads, the uploads after it (FinishPendingLoad, which ends the
+	// the levels' ASTC work on the image loader's threads, the uploads after it (FinishPendingLoad, which ends the
 	// record): at once, or later for LoadLevelImages
 	QueueLevelUploads( binaryImage.release(), mipmapsToSkip );
 #else

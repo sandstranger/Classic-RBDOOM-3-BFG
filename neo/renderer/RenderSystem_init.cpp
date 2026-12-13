@@ -2552,7 +2552,7 @@ void idRenderSystemLocal::Shutdown()
 	globalImages->Shutdown();
 	
 #if ANDROID
-	// the etc2 texture cache writes its files through fileSystem, which common shuts down after us.
+	// the ASTC texture cache writes its files through fileSystem, which common shuts down after us.
 	// finish them and stop the writer thread here: left running, exit() destroys it as a joinable std::thread.
 	idTextureCache::Instance().Shutdown();
 #endif

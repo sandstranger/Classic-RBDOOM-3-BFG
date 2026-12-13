@@ -11,6 +11,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "AstcTextures.h"
+
 inline uint64_t FNV1a_Hash(const void* data, size_t size) {
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
     uint64_t hash = 14695981039346656037ULL;
@@ -21,30 +23,30 @@ inline uint64_t FNV1a_Hash(const void* data, size_t size) {
     return hash;
 }
 
-// Bump when the ETC2 the encoder makes of the same pixels changes: every level is found by a hash this is part of,
-// the old ones are evicted unused. 2: etcpak's indices chosen again against the decoder's clamped values, pure black
-// and white exact (libs/etcpak-exact/Etc2ExactIndices.cpp); 1 (not hashed): etcpak as it is.
-static const uint32_t ETC2_ENCODER_REVISION = 2;
+// The ASTC levels are found by a hash the encoder's revision is part of (astctex::EncoderRevision: astc-encoder's
+// version, the interface's revision, the launcher's quality and footprint): another encoder or setting makes other
+// keys, the old levels are evicted unused. The format hashed is the GL format, which names the footprint.
 
-inline uint64_t ComputeTextureHash(const void* dxtData, size_t dxtSize,
+inline uint64_t ComputeTextureHash(const void* data, size_t dataSize,
                                    int width, int height, int format) {
-    uint64_t h = FNV1a_Hash(dxtData, dxtSize);
+    uint64_t h = FNV1a_Hash(data, dataSize);
     h ^= FNV1a_Hash(&width, sizeof(width));
     h ^= FNV1a_Hash(&height, sizeof(height));
     h ^= FNV1a_Hash(&format, sizeof(format));
-    h ^= FNV1a_Hash(&ETC2_ENCODER_REVISION, sizeof(ETC2_ENCODER_REVISION)) * 31;
+    const uint32_t encoderRevision = astctex::EncoderRevision();
+    h ^= FNV1a_Hash(&encoderRevision, sizeof(encoderRevision)) * 31;
     return h;
 }
 
 struct RamCacheEntry {
     uint64_t hash;
-    uint8_t* etc2Data;          // выделяется через BufferPool
-    size_t etc2Size;            // размер данных
+    uint8_t* blobData;          // выделяется через BufferPool
+    size_t blobSize;            // размер данных
     uint32_t width;
     uint32_t height;
     uint32_t format;
     uint64_t lastAccessTime;
-    size_t size;                // дублирует etc2Size, оставлено для совместимости
+    size_t size;                // дублирует blobSize, оставлено для совместимости
 };
 
 struct CacheEntry {
@@ -57,8 +59,8 @@ struct CacheEntry {
 struct CacheWriteJob {
     std::string cachePath;
     std::string tempPath;
-    uint8_t* etc2Data;          // выделяется через BufferPool
-    size_t etc2Size;            // размер данных
+    uint8_t* blobData;          // выделяется через BufferPool
+    size_t blobSize;            // размер данных
     uint64_t hash;
     uint32_t width;
     uint32_t height;
@@ -69,7 +71,7 @@ struct CacheWriteJob {
 };
 
 /*
-The ETC2 cache of the texture loads (Image_GL.cpp), used by the thread with the GL context and by the image loader's
+The ASTC cache of the texture loads (Image_GL.cpp), used by the thread with the GL context and by the image loader's
 threads at once: every member is under its lock, the files are read and written with stdio (idFileSystem is the main
 thread's). The one instance is never destroyed: exit() runs no destructor of it, nor of the buffer pool, while the
 writer thread, a loader thread or the java side's thread (ClearRamCache) may still use them - the pool destroyed
@@ -83,7 +85,7 @@ public:
     void Init(const char* cacheDir, uint64_t maxSizeBytes = 512ULL * 1024ULL * 1024ULL);
     void Shutdown();
 
-    bool TryGetCachedETC2(const char* textureName,
+    bool TryGetCached(const char* textureName,
                           const void* dxtData, size_t dxtSize,
                           int width, int height, int format, int mipCount,
                           std::vector<uint8_t>& outBuffer, size_t* outSize);
@@ -91,13 +93,13 @@ public:
     void SaveToCacheAsync(const char* textureName,
                           const void* dxtData, size_t dxtSize,
                           int width, int height, int format, int mipCount,
-                          const void* etc2Data, size_t etc2Size);
+                          const void* blobData, size_t blobSize);
 
     // The same with the hash (ComputeTextureHash) the caller has: the data is not hashed again
-    bool TryGetCachedETC2(uint64_t hash, int width, int height, int format, int mipCount,
+    bool TryGetCached(uint64_t hash, int width, int height, int format, int mipCount,
                           std::vector<uint8_t>& outBuffer, size_t* outSize);
     void SaveToCacheAsync(uint64_t hash, int width, int height, int format, int mipCount,
-                          const void* etc2Data, size_t etc2Size);
+                          const void* blobData, size_t blobSize);
 
     // By source (idImage::UploadBySource): a small record under a key of an image's file and processing, naming
     // its levels in this cache, so that the next load neither reads the file nor hashes its data.
@@ -113,7 +115,7 @@ public:
     bool TryGetFromRamCache(uint64_t hash,
                             std::vector<uint8_t>& outBuffer, size_t* outSize);
 
-    void SaveToRamCache(uint64_t hash, const void* etc2Data, size_t etc2Size,
+    void SaveToRamCache(uint64_t hash, const void* blobData, size_t blobSize,
                         uint32_t width, uint32_t height, uint32_t format);
     void EvictRamCacheIfNeeded();
     size_t GetRamCacheSize() const { return m_ramCacheCurrentSize; }

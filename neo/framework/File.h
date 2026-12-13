@@ -69,7 +69,7 @@ public:
 	// Return a time value for reload operations.
 	virtual ID_TIME_T		Timestamp() const;
 	// Where the bytes come from - an OS file's path, size and time, a resource container's with the place in it -
-	// for the caches keyed by a file's source (the ETC2 textures). Empty: not known.
+	// for the caches keyed by a file's source (the ASTC textures). Empty: not known.
 	virtual idStr			SourceStamp() const;
 	// Returns offset in file.
 	virtual int				Tell() const;

@@ -433,13 +433,13 @@ private:
 	// the same for the storage (AllocImage) and the uploads
 	int			MipLevelsToSkip() const;
 	// One SubImageUpload (Image_GL.cpp): described on the GL thread with what its work needs of the image, that work
-	// (the ETC2 transcode) done on any thread, the upload on the GL thread again
+	// (the ASTC compression) done on any thread, the upload on the GL thread again
 	void		DescribeLevelUpload( idImageLevelUpload& level, int gpuMipLevel, int x, int y, int z, int width, int height,
 									 const void* pic, int pixelPitch ) const;
 	void		CommitLevelUpload( const idImageLevelUpload& level );
 #if defined( ANDROID )
 	friend class idImageLoadBatch;
-	// ETC2 by source (Image_GL.cpp): the GPU levels an earlier load of the same generated file made, taken from the
+	// ASTC by source (Image_GL.cpp): the GPU levels an earlier load of the same generated file made, taken from the
 	// texture cache without reading the file or hashing its data. True: the image is loaded, or its load queued
 	// (its chains read on the image loader's threads; when one is gone, the load from the file follows).
 	bool		UploadBySource( const char* generatedName );

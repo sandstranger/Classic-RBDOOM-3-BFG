@@ -31,7 +31,7 @@ If you have questions concerning this license or the applicable additional terms
 
 #if ANDROID
 
-#include "ProcessRGB.hpp"
+#include "AstcTextures.h"
 #include <atomic>
 #include <string>
 #include <cstring>
@@ -79,33 +79,26 @@ static std::mutex g_textureCacheDirMutex;
 static std::string g_pathToTextureCacheDir;
 // SubImageUpload's (the GL thread's, imageMutex): the image loader's threads have their own
 static std::vector<uint8_t> s_decodeBuffer;
-static std::vector<uint8_t> s_etc2Buffer;
+static std::vector<uint8_t> s_astcBuffer;
 static std::mutex imageMutex;
 
 /*
 ================================================================================================
-ETC2 by source
+ASTC by source
 
-The GPU levels a load of a generated file (.bimage) makes - each the ETC2 chain of a DXT level transcoded, or of
+The GPU levels a load of a generated file (.bimage) makes - each the ASTC chain of a DXT level transcoded, or of
 an RGBA level compressed, kept in the texture cache under the hash of its data - are the same for the same file
-(where it is read from: idFileSystem::GetFileSourceStamp), image name, usage, the options derived before the load
-and the GPU's compression support. A record under a key of those (idTextureCache::SaveSourceRecordAsync) holds
-the file's header and the uploads: the next load takes the chains without reading the file or hashing its data.
-Recorded only when every upload of the load came from the ETC2 cache path.
+(where it is read from: idFileSystem::GetFileSourceStamp), image name, usage, the options derived before the load,
+the GPU's compression support and the encoder's revision and settings (astctex::EncoderRevision). A record under a
+key of those (idTextureCache::SaveSourceRecordAsync) holds the file's header and the uploads: the next load takes the
+chains without reading the file or hashing its data. Recorded only when every upload of the load came from the ASTC
+cache path.
 ================================================================================================
 */
 
 // Bump when what a load makes of a file changes in a way the key does not tell (the transcoders, this record).
-// 2: the DXT levels whose size is no multiple of 4 transcode right and have keys of their own (DXT_PADDED_LEVEL_KEY):
-// the records of version 1 name their wrong chains. 3: the chains keyed on the encoder's revision too
-// (ETC2_ENCODER_REVISION, TextureCache.h): the records of version 2 name the chains etcpak made as it is.
-static const uint32_t ETC2_SOURCE_VERSION = 3;
-
-// Mixed into the cache key of a DXT level whose width or height is no multiple of 4 (the mips below 4 pixels, the
-// sizes that are not). Those were decoded and handed to etcpak with the level's width as the rows' stride, while the
-// decoder writes whole 4x4 blocks and etcpak reads them: their rows came out shifted, the smallest mips garbage. The
-// ETC2 the texture cache keeps of them is not taken again; the levels of whole blocks were right and keep theirs.
-static const uint64_t DXT_PADDED_LEVEL_KEY = 0x9e3779b97f4a7c15ULL;
+// 4: the chains are ASTC (AstcTextures, the app's astc-encoder); 1-3: the ETC2 chains of etcpak.
+static const uint32_t ASTC_SOURCE_VERSION = 4;
 
 struct idImageSourceHeader {
     uint32_t version;
@@ -143,14 +136,21 @@ static std::atomic<unsigned> s_sourceRecorded{0};
 static std::atomic<uint64_t> s_sourceTakenUs{0};
 
 // (idImageManager::EndLevelLoad)
-void R_PrintEtc2SourceStats() {
+void R_PrintAstcSourceStats() {
     const unsigned taken = s_sourceTaken.exchange(0);
     const unsigned recorded = s_sourceRecorded.exchange(0);
     const uint64_t us = s_sourceTakenUs.exchange(0);
     if (taken + recorded > 0) {
-        idLib::Printf("%5u images taken by source (ETC2 cache) in %5.1f seconds, %u recorded\n",
+        idLib::Printf("%5u images taken by source (ASTC cache) in %5.1f seconds, %u recorded\n",
                       taken, us * 0.000001, recorded);
     }
+    const astctex::Stats stats = astctex::TakeStats();
+    if (stats.images > 0) {
+        idLib::Printf("%5u images compressed to ASTC (%.1f Mtexels) in %5.1f seconds\n", stats.images,
+                      stats.texels / 1e6, stats.ms * 0.001);
+    }
+    // the level is loaded: the encoder's codec contexts (~10 MB each) go back
+    astctex::ReleaseMemory();
 }
 
 /*
@@ -190,7 +190,7 @@ void setTextureCacheData(const int enableTextureCache, const char *pathToTexture
 }
 }
 
-//! Whether the etc2 texture cache is on: started the first time
+//! Whether the ASTC texture cache is on: started the first time
 static bool R_TextureCacheEnabled() {
     if (!g_enableTextureCache.load(std::memory_order_acquire)) {
         return false;
@@ -203,12 +203,31 @@ static bool R_TextureCacheEnabled() {
             cacheDir = g_pathToTextureCacheDir;
         }
         idTextureCache::Instance().Init(cacheDir.c_str(), 15ULL * 1024 * 1024 * 1024);
+        idLib::Printf("%s\n", astctex::Describe());
     });
     return true;
 }
 
-static inline bool IsForcedEtc2Format(textureFormat_t fmt, textureUsage_t usage,
+/*
+========================
+R_AstcAvailable
+
+ASTC LDR in the context: core in OpenGL ES 3.2 (the only context sdl_glimp makes), else
+GL_KHR_texture_compression_astc_ldr (RenderBackend_GL.cpp). Without it the DXT images are decoded to RGBA8 on a GPU
+without S3TC and the RGBA ones stay uncompressed.
+========================
+*/
+static inline bool R_AstcAvailable() {
+    return glConfig.astcTextureCompressionAvailable;
+}
+
+// The RGBA images compressed to ASTC whatever the GPU takes otherwise
+static inline bool IsForcedAstcFormat(textureFormat_t fmt, textureUsage_t usage,
                                       bool isRenderTarget, cubeFiles_t cubeFiles) {
+    if (!R_AstcAvailable()) {
+        return false;
+    }
+
     // Don't compress render targets (dynamic textures, video, FBOs)
     if (isRenderTarget) {
         return false;
@@ -232,33 +251,53 @@ static inline bool IsForcedEtc2Format(textureFormat_t fmt, textureUsage_t usage,
     }
 }
 
-static inline GLenum GetEtc2InternalFormat(bool isSrgb) {
-    return isSrgb
-           ? GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC
-           : GL_COMPRESSED_RGBA8_ETC2_EAC;
-}
-
 /*
 ========================
-R_Etc2FormatForDxt
+R_AstcFootprint
 
-The ETC2 a DXT texture is transcoded to when the GPU has no S3TC. DXT1 carries no alpha the engine
-reads: the specular maps, and the coverage and font images whose alpha is the green channel (the
-CFM_GREEN_ALPHA swizzle). ETC2 RGB8 is 4 bits per pixel like DXT1, RGBA8 EAC doubled them.
+The block footprint of an image: 4x4 - ASTC's best - for what has no mip levels (the interface, looked at 1:1) and
+for the normal maps (their precision); the launcher's (MOBILERPGPACK_ASTC_BLOCK) for the world's textures with mips.
 ========================
 */
-static inline GLenum R_Etc2FormatForDxt(textureFormat_t format, textureUsage_t usage, textureColor_t colorFormat) {
-    if (format == FMT_DXT1 && (usage == TD_SPECULAR || colorFormat == CFM_GREEN_ALPHA)) {
-        return GL_COMPRESSED_RGB8_ETC2;
+static inline astctex::Footprint R_AstcFootprint(textureUsage_t usage, int numLevels) {
+    if (numLevels <= 1 || usage == TD_BUMP) {
+        return astctex::DetailFootprint();
     }
-    return GL_COMPRESSED_RGBA8_ETC2_EAC;
+    return astctex::WorldFootprint();
 }
 
-static inline size_t R_Etc2BlockBytes(GLenum format) {
-    return (format == GL_COMPRESSED_RGB8_ETC2 || format == GL_COMPRESSED_SRGB8_ETC2) ? 8 : 16;
+// The forced compression's ASTC: sRGB, as the forced images are taken (8154f4c8: their texels are sRGB encoded, the
+// sampler linearizes them like the ETC2 sRGB format did before)
+static inline GLenum R_ForcedAstcFormat(textureUsage_t usage, int numLevels) {
+    return static_cast<GLenum>(astctex::GLFormat(R_AstcFootprint(usage, numLevels), true));
 }
 
 /*
+========================
+R_AstcFormatForDxt
+
+The ASTC a DXT texture is transcoded to when the GPU has no S3TC: linear, as the DXT formats are on this path.
+========================
+*/
+static inline GLenum R_AstcFormatForDxt(textureUsage_t usage, int numLevels) {
+    return static_cast<GLenum>(astctex::GLFormat(R_AstcFootprint(usage, numLevels), false));
+}
+
+/*
+========================
+R_DxtAlphaUnused
+
+DXT1 carries no alpha the engine reads in the specular maps and the coverage and font images whose alpha is the
+green channel (the CFM_GREEN_ALPHA swizzle): the encoder takes their alpha as 255 and spends nothing on it.
+========================
+*/
+static inline bool R_DxtAlphaUnused(textureFormat_t format, textureUsage_t usage, textureColor_t colorFormat) {
+    return format == FMT_DXT1 && (usage == TD_SPECULAR || colorFormat == CFM_GREEN_ALPHA);
+}
+
+/*
+========================
+R_IsTexStorageFormat/*
 ========================
 R_IsTexStorageFormat
 
@@ -278,59 +317,6 @@ static inline int R_MaxMipLevels(int width, int height) {
     }
     return levels;
 }
-
-/*
-========================
-R_PadRgbaToBlocks
-
-Tight RGBA rows (stride width) to rows of whole 4x4 blocks (stride paddedWidth) in place, the
-padding repeats the edge pixels. etcpak reads the blocks with the padded stride: the tight rows
-gave the levels below 4 pixels and the sizes that are no multiple of 4 pixels of the wrong rows.
-========================
-*/
-static void R_PadRgbaToBlocks(uint8_t *pixels, int width, int height, int paddedWidth, int paddedHeight) {
-    const size_t rowBytes = static_cast<size_t>(width) * 4;
-    const size_t strideBytes = static_cast<size_t>(paddedWidth) * 4;
-
-    if (paddedWidth != width) {
-        // from the last row up: a row never lands on one that was not moved yet
-        for (int y = height - 1; y >= 0; y--) {
-            uint8_t *row = pixels + static_cast<size_t>(y) * strideBytes;
-            memmove(row, pixels + static_cast<size_t>(y) * rowBytes, rowBytes);
-            const uint8_t *last = row + rowBytes - 4;
-            for (int x = width; x < paddedWidth; x++) {
-                memcpy(row + static_cast<size_t>(x) * 4, last, 4);
-            }
-        }
-    }
-
-    const uint8_t *lastRow = pixels + static_cast<size_t>(height - 1) * strideBytes;
-    for (int y = height; y < paddedHeight; y++) {
-        memcpy(pixels + static_cast<size_t>(y) * strideBytes, lastRow, strideBytes);
-    }
-}
-
-
-static inline void SwapRB_NEON(uint8_t *dpic, size_t pixelCount) {
-#if defined( ID_NEON )
-    size_t i = 0;
-    for (; i + 16 <= pixelCount; i += 16) {
-        uint8x16x4_t pixels = vld4q_u8(&dpic[i * 4]);
-        uint8x16_t temp = pixels.val[0];
-        pixels.val[0] = pixels.val[2];
-        pixels.val[2] = temp;
-        vst4q_u8(&dpic[i * 4], pixels);
-    }
-    for (; i < pixelCount; i++) {
-        std::swap(dpic[i * 4], dpic[i * 4 + 2]);
-    }
-#else
-    for (size_t i = 0; i < pixelCount; i++) {
-        std::swap(dpic[i * 4], dpic[i * 4 + 2]);
-    }
-#endif
-}
-
 
 static inline void ZeroAlphaChannel(uint8_t *dpic, size_t pixelCount) {
     for (size_t i = 0; i < pixelCount; ++i) {
@@ -736,7 +722,7 @@ void idImage::CopyDepthbuffer(int x, int y, int imageWidth, int imageHeight) {
 Level uploads and the image loader's threads
 
 A SubImageUpload is described (idImageLevelUpload, on the GL thread: what its work needs of the image is copied into
-it), its CPU work is done - the hashes and the ETC2 cache, the DXT decode, the ETC2 compression, the chain a source
+it), its CPU work is done - the hashes and the ASTC cache, the DXT decode, the ASTC compression, the chain a source
 record names read from the cache - and it is uploaded on the GL thread (CommitLevelUpload).
 
 SubImageUpload does all of it at once on its thread, in the shared buffers (imageMutex). The loads of files
@@ -753,8 +739,9 @@ The pool is never destroyed: exit() runs no destructor of it, see idTextureCache
 enum levelWork_t {
     LEVEL_RAW,              // the data as it is (glTexSubImage2D)
     LEVEL_COMPRESSED,       // DXT on a GPU with S3TC (glCompressedTexSubImage2D)
-    LEVEL_DXT_TO_ETC2,      // DXT decoded and compressed to ETC2, or the cache's chain of it
-    LEVEL_RGBA_TO_ETC2,     // RGBA, XRGB or 565 compressed to ETC2, or the cache's chain of it
+    LEVEL_DXT_TO_ASTC,      // DXT decoded and compressed to ASTC, or the cache's chain of it
+    LEVEL_RGBA_TO_ASTC,     // RGBA, XRGB or 565 compressed to ASTC, or the cache's chain of it
+    LEVEL_DXT_TO_RGBA,      // DXT decoded to RGBA8 (a GPU with neither S3TC nor ASTC)
     LEVEL_SOURCE_CHAIN      // a chain a source record names, from the cache (UploadBySource)
 };
 
@@ -782,16 +769,19 @@ struct idImageLevelUpload {
     // LEVEL_SOURCE_CHAIN: the record's level
     uint64_t sourceHash = 0;
     size_t sourceSize = 0;
-    // the ETC2 work's result: the chain to upload and its key in the cache (0: none, the level is not recorded)
+    // the work's result: the chain to upload and its key in the cache (0: none, the level is not recorded); for
+    // LEVEL_DXT_TO_RGBA the decoded texels, rows of rowLength texels
     const uint8_t *chainData = nullptr;
     size_t chainSize = 0;
     GLenum chainFormat = 0;
     uint64_t chainHash = 0;
-    bool failed = false;                // LEVEL_SOURCE_CHAIN: the chain is gone
+    int rowLength = 0;
+    bool failed = false;                // LEVEL_SOURCE_CHAIN: the chain is gone; else the encoder failed
 };
 
 static inline bool R_LevelNeedsWork(const idImageLevelUpload &level) {
-    return level.work == LEVEL_DXT_TO_ETC2 || level.work == LEVEL_RGBA_TO_ETC2 || level.work == LEVEL_SOURCE_CHAIN;
+    return level.work == LEVEL_DXT_TO_ASTC || level.work == LEVEL_RGBA_TO_ASTC || level.work == LEVEL_DXT_TO_RGBA ||
+           level.work == LEVEL_SOURCE_CHAIN;
 }
 
 /*
@@ -816,9 +806,9 @@ void idImage::DescribeLevelUpload(idImageLevelUpload &level, int gpuMipLevel, in
 
     const bool isDXT = (opts.format == FMT_DXT1 || opts.format == FMT_DXT5);
 #if ANDROID
-    const bool isForcedEtc2 = IsForcedEtc2Format(opts.format, usage, opts.isRenderTarget, cubeFiles);
+    const bool isForcedAstc = IsForcedAstcFormat(opts.format, usage, opts.isRenderTarget, cubeFiles);
 #else
-    const bool isForcedEtc2 = false;
+    const bool isForcedAstc = false;
 #endif
 
     if (isDXT) {
@@ -835,12 +825,14 @@ void idImage::DescribeLevelUpload(idImageLevelUpload &level, int gpuMipLevel, in
             height = opts.height - y;
         }
 #if ANDROID
-        level.work = glConfig.textureCompressionAvailable ? LEVEL_COMPRESSED : LEVEL_DXT_TO_ETC2;
+        level.work = glConfig.textureCompressionAvailable ? LEVEL_COMPRESSED :
+                     (R_AstcAvailable() ? LEVEL_DXT_TO_ASTC : LEVEL_DXT_TO_RGBA);
 #else
         level.work = LEVEL_COMPRESSED;
 #endif
-    } else if (isForcedEtc2) {
-        assert(!(x & 3) && !(y & 3));
+    } else if (isForcedAstc) {
+        // (whole levels: every upload of this path starts at 0, 0 - an ASTC update must start on a block)
+        assert(x == 0 && y == 0);
 
         if (x + width > opts.width) {
             width = opts.width - x;
@@ -848,7 +840,7 @@ void idImage::DescribeLevelUpload(idImageLevelUpload &level, int gpuMipLevel, in
         if (y + height > opts.height) {
             height = opts.height - y;
         }
-        level.work = LEVEL_RGBA_TO_ETC2;
+        level.work = LEVEL_RGBA_TO_ASTC;
     } else {
         assert(x + width <= opts.width && y + height <= opts.height);
         level.work = LEVEL_RAW;
@@ -866,7 +858,7 @@ void idImage::DescribeLevelUpload(idImageLevelUpload &level, int gpuMipLevel, in
         level.target = level.uploadTarget = GL_TEXTURE_2D;
     }
 #if ANDROID
-    level.useCache = (level.work == LEVEL_DXT_TO_ETC2 || level.work == LEVEL_RGBA_TO_ETC2) && R_TextureCacheEnabled();
+    level.useCache = (level.work == LEVEL_DXT_TO_ASTC || level.work == LEVEL_RGBA_TO_ASTC) && R_TextureCacheEnabled();
 #endif
 }
 
@@ -897,16 +889,31 @@ void idImage::CommitLevelUpload(const idImageLevelUpload &level) {
                                       level.pic);
             break;
 
-        case LEVEL_DXT_TO_ETC2:
-        case LEVEL_RGBA_TO_ETC2:
+        case LEVEL_DXT_TO_RGBA:
+            if (level.chainData != nullptr) {
+                // the decoded blocks' rows (whole 4x4 blocks), the level's own size of them
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, level.rowLength);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexSubImage2D(level.uploadTarget, level.gpuMipLevel, level.x, level.y, level.width, level.height,
+                                GL_RGBA, GL_UNSIGNED_BYTE, level.chainData);
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            }
+            break;
+
+        case LEVEL_DXT_TO_ASTC:
+        case LEVEL_RGBA_TO_ASTC:
         case LEVEL_SOURCE_CHAIN:
-            // the level has its logical size (glTexStorage), the chain whole blocks: GLES 3 takes a size that is
-            // no multiple of 4 when the update reaches the edge of the level
+            if (level.chainData == nullptr || level.failed) {
+                idLib::Warning("%s: level %d not compressed to ASTC, left out", GetName(), level.gpuMipLevel);
+                break;
+            }
+            // the level has its logical size (glTexStorage), the chain whole blocks of its footprint: an update that
+            // reaches the edge of the level may have a size that is no multiple of the footprint
             glCompressedTexSubImage2D(level.uploadTarget, level.gpuMipLevel, level.x, level.y, level.width,
                                       level.height, level.chainFormat, static_cast<GLsizei>(level.chainSize),
                                       level.chainData);
 #if ANDROID
-            // ETC2 by source: this upload into the record of the load (BeginSourceRecord), its chain in the cache
+            // ASTC by source: this upload into the record of the load (BeginSourceRecord), its chain in the cache
             if (sourceRecorder != nullptr && level.chainHash != 0) {
                 idImageSourceLevel record;
                 memset(&record, 0, sizeof(record));
@@ -944,7 +951,7 @@ void idImage::CommitLevelUpload(const idImageLevelUpload &level) {
     }
 #if ANDROID
     if (sourceRecorder != nullptr && !recorded) {
-        sourceRecorder->complete = false;    // (an upload not from the ETC2 cache: the file's data is needed again)
+        sourceRecorder->complete = false;    // (an upload not from the ASTC cache: the file's data is needed again)
     }
 #else
     (void)recorded;
@@ -968,8 +975,8 @@ static void R_TranscodeLevel(idImageLevelUpload &level, std::vector<uint8_t> &de
         size_t size = 0;
         bool found = cache.TryGetFromRamCache(level.sourceHash, out, &size) && size == level.sourceSize;
         if (!found) {
-            found = cache.TryGetCachedETC2(level.sourceHash, width, height, level.chainFormat, level.gpuMipLevel, out,
-                                           &size) && size == level.sourceSize;
+            found = cache.TryGetCached(level.sourceHash, width, height, level.chainFormat, level.gpuMipLevel, out,
+                                       &size) && size == level.sourceSize;
             if (found) {
                 cache.SaveToRamCache(level.sourceHash, out.data(), size, width, height, level.chainFormat);
             }
@@ -981,50 +988,85 @@ static void R_TranscodeLevel(idImageLevelUpload &level, std::vector<uint8_t> &de
         return;
     }
 
-    // what AllocImage gave the texture: R_Etc2FormatForDxt of a DXT image, the RGBA ETC2 of a forced one
-    const GLenum etc2Format = level.internalFormat;
-    const bool fromDxt = (level.work == LEVEL_DXT_TO_ETC2);
+    const bool fromDxt = (level.work == LEVEL_DXT_TO_ASTC || level.work == LEVEL_DXT_TO_RGBA);
+    // DXT decodes into rows of whole 4x4 blocks: the decoder writes each block at the stride it is given
     const size_t paddedWidth = ((static_cast<size_t>(width) + 3) / 4) * 4;
     const size_t paddedHeight = ((static_cast<size_t>(height) + 3) / 4) * 4;
-    const size_t blocks = (paddedWidth / 4) * (paddedHeight / 4);
-    const size_t etc2Size = blocks * R_Etc2BlockBytes(etc2Format);
+
+    if (level.work == LEVEL_DXT_TO_RGBA) {
+        // neither S3TC nor ASTC: the texels as they are, the level's own width x height of the decoded blocks
+        out.resize(paddedWidth * paddedHeight * 4);
+        idDxtDecoder decoder;
+        const byte *src = static_cast<const byte *>(level.pic);
+        if (level.format == FMT_DXT1) {
+            decoder.DecompressImageDXT1(src, out.data(), static_cast<int>(paddedWidth), static_cast<int>(paddedHeight));
+        } else if (level.colorFormat == CFM_YCOCG_DXT5) {
+            decoder.DecompressYCoCgDXT5(src, out.data(), static_cast<int>(paddedWidth), static_cast<int>(paddedHeight));
+        } else if (level.colorFormat == CFM_NORMAL_DXT5) {
+            decoder.DecompressNormalMapDXT5Renormalize(src, out.data(), static_cast<int>(paddedWidth),
+                                                       static_cast<int>(paddedHeight));
+        } else {
+            decoder.DecompressImageDXT5(src, out.data(), static_cast<int>(paddedWidth), static_cast<int>(paddedHeight));
+        }
+        level.chainData = out.data();
+        level.chainSize = out.size();
+        level.chainFormat = GL_RGBA8;
+        level.chainHash = 0;
+        level.rowLength = static_cast<int>(paddedWidth);
+        return;
+    }
+
+    // what AllocImage gave the texture: R_AstcFormatForDxt of a DXT image, R_ForcedAstcFormat of a forced one
+    const GLenum astcFormat = level.internalFormat;
+    astctex::Footprint footprint;
+    bool srgb = false;
+    if (!astctex::FromGLFormat(static_cast<uint32_t>(astcFormat), &footprint, &srgb)) {
+        level.failed = true;
+        level.chainData = nullptr;
+        return;
+    }
+    const size_t astcSize = astctex::LevelSize(width, height, footprint);
 
     uint64_t hash = 0;
     size_t size = 0;
     bool hit = false;
     if (level.useCache) {
         if (fromDxt) {
-            hash = ComputeTextureHash(level.pic, level.compressedSize, width, height, etc2Format);
-            if ((width & 3) || (height & 3)) {
-                hash ^= DXT_PADDED_LEVEL_KEY;
-            }
+            hash = ComputeTextureHash(level.pic, level.compressedSize, width, height, astcFormat);
         } else {
             const size_t rawSourceSize = static_cast<size_t>(width) * height * ((level.format == FMT_RGB565) ? 2 : 4);
-            hash = ComputeTextureHash(level.pic, rawSourceSize, width, height, etc2Format);
+            hash = ComputeTextureHash(level.pic, rawSourceSize, width, height, astcFormat);
         }
+        // what the decode makes of the same bytes: the colour layout (YCoCg, renormalized normals), the alpha cleared
+        // of the specular maps, the alpha the engine never reads
+        const uint32_t decodeKey = (static_cast<uint32_t>(level.colorFormat) << 8) |
+                                   (level.usage == TD_SPECULAR ? 2u : 0u) |
+                                   (R_DxtAlphaUnused(level.format, level.usage, level.colorFormat) ? 1u : 0u);
+        hash ^= (static_cast<uint64_t>(decodeKey) + 1) * 0xFF51AFD7ED558CCDULL;
         // (a chain of another size is none of this level: it is made again)
-        hit = cache.TryGetFromRamCache(hash, out, &size) && size == etc2Size;
+        hit = cache.TryGetFromRamCache(hash, out, &size) && size == astcSize;
         if (!hit) {
-            hit = cache.TryGetCachedETC2(hash, width, height, etc2Format, level.gpuMipLevel, out, &size) &&
-                  size == etc2Size;
+            hit = cache.TryGetCached(hash, width, height, astcFormat, level.gpuMipLevel, out, &size) &&
+                  size == astcSize;
             if (hit) {
-                cache.SaveToRamCache(hash, out.data(), size, width, height, etc2Format);
+                cache.SaveToRamCache(hash, out.data(), size, width, height, astcFormat);
             }
         }
     }
 
     if (!hit) {
-        const size_t decodeSize = paddedWidth * paddedHeight * 4;
-        if (decode.size() < decodeSize) {
-            decode.resize(decodeSize);
-        }
-        uint8_t *dpic = decode.data();
+        uint8_t *dpic;
+        size_t pitch;
 
         if (fromDxt) {
-            // The level's blocks decoded into rows of whole blocks (paddedWidth): the decoder writes each 4x4 block at
-            // the stride it is given, etcpak reads them at the stride it is given. With the level's own width (no
-            // multiple of 4: the mips below 4 pixels, the sizes that are not) the blocks wrapped into the wrong rows
-            // and the 1x1 and 2x2 mips were read as garbage.
+            // The level's blocks decoded into rows of whole blocks (paddedWidth); the encoder reads the level's own
+            // width x height of them at that pitch and pads its edge blocks itself
+            const size_t decodeSize = paddedWidth * paddedHeight * 4;
+            if (decode.size() < decodeSize) {
+                decode.resize(decodeSize);
+            }
+            dpic = decode.data();
+            pitch = paddedWidth * 4;
             const byte *src = static_cast<const byte *>(level.pic);
             const int decodeWidth = static_cast<int>(paddedWidth);
             const int decodeHeight = static_cast<int>(paddedHeight);
@@ -1039,37 +1081,41 @@ static void R_TranscodeLevel(idImageLevelUpload &level, std::vector<uint8_t> &de
                 decoder.DecompressImageDXT5(src, dpic, decodeWidth, decodeHeight);
             }
         } else {
+            const size_t decodeSize = static_cast<size_t>(width) * height * 4;
+            if (decode.size() < decodeSize) {
+                decode.resize(decodeSize);
+            }
+            dpic = decode.data();
+            pitch = static_cast<size_t>(width) * 4;
+            // every byte of the decode buffer is written here, no memset first
             ConvertRawToRgba(level.pic, dpic, level.dataFormat, level.dataType, width, height, level.pixelPitch);
             if (level.usage == TD_SPECULAR) {
                 ZeroAlphaChannel(dpic, static_cast<size_t>(width) * height);
             }
-            // every byte of the decode buffer is written here, no memset first
-            R_PadRgbaToBlocks(dpic, width, height, static_cast<int>(paddedWidth), static_cast<int>(paddedHeight));
         }
-        SwapRB_NEON(dpic, paddedWidth * paddedHeight);
 
-        if (out.size() < etc2Size) {
-            out.resize(etc2Size);
+        const bool opaque = R_DxtAlphaUnused(level.format, level.usage, level.colorFormat) ||
+                            astctex::IsOpaque(dpic, width, height, pitch);
+        if (out.size() < astcSize) {
+            out.resize(astcSize);
         }
-        // (etcpak's width is the rows' stride, the padded one: it reads the blocks 4 rows at a time)
-        if (etc2Format == GL_COMPRESSED_RGB8_ETC2) {
-            CompressEtc2Rgb(reinterpret_cast<const uint32_t *>(dpic), reinterpret_cast<uint64_t *>(out.data()),
-                            static_cast<uint32_t>(blocks), paddedWidth, true);
-        } else {
-            CompressEtc2Rgba(reinterpret_cast<const uint32_t *>(dpic), reinterpret_cast<uint64_t *>(out.data()),
-                             static_cast<uint32_t>(blocks), paddedWidth, true);
+        if (!astctex::Encode(dpic, width, height, pitch, astctex::Order::RGBA, footprint,
+                             srgb ? astctex::Content::ColorSRGB : astctex::Content::Color, opaque, out.data())) {
+            level.failed = true;
+            level.chainData = nullptr;
+            return;
         }
-        size = etc2Size;
+        size = astcSize;
 
         if (level.useCache && hash != 0) {
-            cache.SaveToRamCache(hash, out.data(), size, width, height, etc2Format);
-            cache.SaveToCacheAsync(hash, width, height, etc2Format, level.gpuMipLevel, out.data(), size);
+            cache.SaveToRamCache(hash, out.data(), size, width, height, astcFormat);
+            cache.SaveToCacheAsync(hash, width, height, astcFormat, level.gpuMipLevel, out.data(), size);
         }
     }
 
     level.chainData = out.data();
     level.chainSize = size;
-    level.chainFormat = etc2Format;
+    level.chainFormat = astcFormat;
     level.chainHash = hash;
 }
 
@@ -1079,7 +1125,7 @@ struct idImagePendingLoad {
     bool bySource = false;
     idBinaryImage *binary = nullptr;                // the file's data the levels point into
     std::vector<idImageLevelUpload> levels;
-    std::vector<std::vector<uint8_t>> chains;       // the levels' ETC2
+    std::vector<std::vector<uint8_t>> chains;       // the levels' ASTC (or decoded RGBA)
     std::atomic<int> remaining{0};                  // the levels still on the loader's threads
     std::atomic<bool> failed{false};                // by source: a chain of the record is gone
     size_t bytes = 0;                               // what it holds, for idImageLoadBatch
@@ -1161,7 +1207,7 @@ private:
             idImageLevelUpload &level = load->levels[task.level];
             if (level.work != LEVEL_SOURCE_CHAIN || !load->failed.load(std::memory_order_relaxed)) {
                 R_TranscodeLevel(level, decode, load->chains[task.level]);
-                if (level.failed) {
+                if (level.failed && level.work == LEVEL_SOURCE_CHAIN) {
                     load->failed.store(true, std::memory_order_relaxed);
                 }
             }
@@ -1213,7 +1259,8 @@ void idImage::QueueLevelUploads(idBinaryImage *binary, int mipmapsToSkip) {
                             binary->GetImageData(i), 0);
         load->bytes += static_cast<size_t>(img.dataSize);
         if (R_LevelNeedsWork(level)) {
-            load->bytes += static_cast<size_t>(img.dataSize) * 2;    // its chain (RGBA ETC2 of DXT1 is twice the size)
+            // its chain: ASTC 4x4 of DXT1 is twice the DXT, the RGBA8 decode of a DXT level eight times
+            load->bytes += static_cast<size_t>(img.dataSize) * (level.work == LEVEL_DXT_TO_RGBA ? 8 : 2);
         }
         load->levels.push_back(level);
     }
@@ -1391,7 +1438,7 @@ void idImage::SubImageUpload(int mipLevel, int mipLevelToSkip, int x, int y, int
 #if ANDROID
     if (R_LevelNeedsWork(level)) {
         // all of it on this thread, in the shared buffers (imageMutex)
-        R_TranscodeLevel(level, s_decodeBuffer, s_etc2Buffer);
+        R_TranscodeLevel(level, s_decodeBuffer, s_astcBuffer);
     }
 #endif
     CommitLevelUpload(level);
@@ -1402,7 +1449,7 @@ void idImage::SubImageUpload(int mipLevel, int mipLevelToSkip, int x, int y, int
 ========================
 idImage::UploadBySource
 
-ETC2 by source (see above): the record of an earlier load of the generated file ActuallyLoadImage would read
+ASTC by source (see above): the record of an earlier load of the generated file ActuallyLoadImage would read
 (and the one it tries without the extension), its chains from the texture cache on the loader's threads, the image
 allocated and uploaded as that load did (FinishBySource). False: nothing changed but sourceKey, under which the load
 records its uploads.
@@ -1442,12 +1489,14 @@ bool idImage::UploadBySource(const char *generatedName) {
     }
 
     struct {
-        uint32_t version;
-        int32_t usage, cubeFiles, textureType, format, colorFormat, compression, production;
+        uint32_t version, encoderRevision;
+        int32_t usage, cubeFiles, textureType, format, colorFormat, compression, astc, production;
         int64_t sourceFileTime;
     } params;
     memset(&params, 0, sizeof(params));
-    params.version = ETC2_SOURCE_VERSION;
+    params.version = ASTC_SOURCE_VERSION;
+    params.encoderRevision = astctex::EncoderRevision();
+    params.astc = R_AstcAvailable() ? 1 : 0;
     params.usage = usage;
     params.cubeFiles = cubeFiles;
     params.textureType = opts.textureType;
@@ -1476,7 +1525,7 @@ bool idImage::UploadBySource(const char *generatedName) {
     }
     idImageSourceHeader header;
     memcpy(&header, data.data(), sizeof(header));
-    if (header.version != ETC2_SOURCE_VERSION || header.count == 0 || header.count > 16 * 6 ||
+    if (header.version != ASTC_SOURCE_VERSION || header.count == 0 || header.count > 16 * 6 ||
         data.size() != sizeof(header) + header.count * sizeof(idImageSourceLevel) ||
         (header.textureType != TT_2D && header.textureType != TT_CUBIC) ||
         header.width <= 0 || header.height <= 0 || header.numLevels <= 0) {
@@ -1500,6 +1549,10 @@ bool idImage::UploadBySource(const char *generatedName) {
         if (header.textureType == TT_CUBIC) {
             level.target = GL_TEXTURE_CUBE_MAP;
             level.uploadTarget = GL_TEXTURE_CUBE_MAP_POSITIVE_X + source.z;
+        }
+        if (!astctex::IsGLFormat(source.format)) {
+            delete load;
+            return false;    // (not an ASTC chain: the load from the file records it again)
         }
         level.gpuMipLevel = source.gpuMipLevel;
         level.x = source.x;
@@ -1583,7 +1636,7 @@ void idImage::EndSourceRecord() {
         (opts.textureType == TT_2D || opts.textureType == TT_CUBIC)) {
         idImageSourceHeader header;
         memset(&header, 0, sizeof(header));
-        header.version = ETC2_SOURCE_VERSION;
+        header.version = ASTC_SOURCE_VERSION;
         header.format = opts.format;
         header.colorFormat = opts.colorFormat;
         header.width = opts.width;
@@ -2169,12 +2222,9 @@ void idImage::AllocImage() {
     PurgeImage();
     std::lock_guard<std::mutex> lock(imageMutex);
 #if ANDROID
-    const bool forcedEtc2 = IsForcedEtc2Format(opts.format, usage, opts.isRenderTarget, cubeFiles);
-    const bool isSrgb = true;
+    const bool forcedAstc = IsForcedAstcFormat(opts.format, usage, opts.isRenderTarget, cubeFiles);
 #else
-    const bool forcedEtc2 = false;
-    const bool isSrgb = false;
-    (void)isSrgb;
+    const bool forcedAstc = false;
 #endif
 
     switch (opts.format) {
@@ -2182,7 +2232,7 @@ void idImage::AllocImage() {
 #ifndef ANDROID
             internalFormat = ( glConfig.sRGBFramebufferAvailable && ( sRGB == 1 || sRGB == 3 ) ) ? GL_SRGB8_ALPHA8 : GL_RGBA8;
 #else
-            internalFormat = forcedEtc2 ? GetEtc2InternalFormat(isSrgb) : GL_RGBA8;
+            internalFormat = forcedAstc ? R_ForcedAstcFormat(usage, opts.numLevels) : GL_RGBA8;
 #endif
             dataFormat = GL_RGBA;
             dataType = GL_UNSIGNED_BYTE;
@@ -2191,7 +2241,7 @@ void idImage::AllocImage() {
 #ifndef ANDROID
             internalFormat = ( glConfig.sRGBFramebufferAvailable && ( sRGB == 1 || sRGB == 3 ) ) ? GL_SRGB8 : GL_RGB8;
 #else
-            internalFormat = forcedEtc2 ? GetEtc2InternalFormat(isSrgb) : GL_RGB8;
+            internalFormat = forcedAstc ? R_ForcedAstcFormat(usage, opts.numLevels) : GL_RGB8;
 #endif
             dataFormat = GL_RGBA;
             dataType = GL_UNSIGNED_BYTE;
@@ -2200,7 +2250,7 @@ void idImage::AllocImage() {
 #ifndef ANDROID
             internalFormat = glConfig.directStateAccess ? GL_RGB8 : GL_RGB;
 #else
-            internalFormat = forcedEtc2 ? GetEtc2InternalFormat(isSrgb) : GL_RGB565;
+            internalFormat = forcedAstc ? R_ForcedAstcFormat(usage, opts.numLevels) : GL_RGB565;
 #endif
             dataFormat = GL_RGB;
             dataType = GL_UNSIGNED_SHORT_5_6_5;
@@ -2260,9 +2310,9 @@ void idImage::AllocImage() {
 #ifndef ANDROID
             internalFormat = ( glConfig.sRGBFramebufferAvailable && ( sRGB == 1 || sRGB == 3 ) ) ? GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT : GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
 #else
-            internalFormat = !glConfig.textureCompressionAvailable
-                             ? R_Etc2FormatForDxt(opts.format, usage, opts.colorFormat)
-                             : GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
+            // no S3TC: ASTC, or RGBA8 decoded when the context has no ASTC either (R_TranscodeLevel)
+            internalFormat = glConfig.textureCompressionAvailable ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+                           : (R_AstcAvailable() ? R_AstcFormatForDxt(usage, opts.numLevels) : GL_RGBA8);
 #endif
             dataFormat = GL_RGBA;
             dataType = GL_UNSIGNED_BYTE;
@@ -2271,9 +2321,8 @@ void idImage::AllocImage() {
 #ifndef ANDROID
             internalFormat = ( glConfig.sRGBFramebufferAvailable && ( sRGB == 1 || sRGB == 3 ) && opts.colorFormat != CFM_YCOCG_DXT5 && opts.colorFormat != CFM_NORMAL_DXT5 ) ? GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
 #else
-            internalFormat = !glConfig.textureCompressionAvailable
-                             ? GL_COMPRESSED_RGBA8_ETC2_EAC
-                             : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+            internalFormat = glConfig.textureCompressionAvailable ? GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
+                           : (R_AstcAvailable() ? R_AstcFormatForDxt(usage, opts.numLevels) : GL_RGBA8);
 #endif
 
             dataFormat = GL_RGBA;
@@ -2597,10 +2646,11 @@ void idImage::Resize(int width, int height, bool recalculateLevels) {
 
 // resize(0) kept the capacity: a 2048 texture left 16 MB of decode buffer behind for the whole session
 static size_t R_FreeTexturesBuffers() {
-    const size_t freed = s_decodeBuffer.capacity() + s_etc2Buffer.capacity();
+    const size_t freed = s_decodeBuffer.capacity() + s_astcBuffer.capacity();
     std::vector<uint8_t>().swap(s_decodeBuffer);
-    std::vector<uint8_t>().swap(s_etc2Buffer);
-    return freed;
+    std::vector<uint8_t>().swap(s_astcBuffer);
+    // (and the encoder's idle codec contexts)
+    return freed + astctex::ReleaseMemory();
 }
 
 void ClearTexturesBuffers() {

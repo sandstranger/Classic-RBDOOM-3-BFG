@@ -932,8 +932,8 @@ void idImageManager::EndLevelLoad()
 	int	end = Sys_Milliseconds();
 	idLib::Printf( "%5i images loaded in %5.1f seconds\n", loadCount, ( end - start ) * 0.001 );
 #if defined( ANDROID )
-	extern void R_PrintEtc2SourceStats();
-	R_PrintEtc2SourceStats();
+	extern void R_PrintAstcSourceStats();
+	R_PrintAstcSourceStats();
 #endif
 	idLib::Printf( "----------------------------------------\n" );
 	//R_ListImages_f( idCmdArgs( "sorted sorted", false ) );

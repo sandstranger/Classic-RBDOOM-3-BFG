@@ -409,6 +409,11 @@ static void R_CheckPortableExtensions()
 	// multisampled render targets that resolve on the tile: GLES 3.0 has no multisample textures
 	glConfig.hasMSAAEXT = GLAD_GL_EXT_multisampled_render_to_texture != 0 && glFramebufferTexture2DMultisampleEXT != nullptr;
     glConfig.textureCompressionAvailable = g_enableDXTSupport && IsDXTBCSupported();
+    // ASTC LDR: the DXT images without S3TC and the forced compression of the RGBA ones (Image_GL.cpp)
+    glConfig.astcTextureCompressionAvailable = GLAD_GL_ES_VERSION_3_2 || GLAD_GL_KHR_texture_compression_astc_ldr;
+    common->Printf("ASTC LDR textures: %s; DXT: %s\n", glConfig.astcTextureCompressionAvailable ? "yes" : "no",
+                   glConfig.textureCompressionAvailable ? "in hardware" : (glConfig.astcTextureCompressionAvailable ?
+                   "transcoded to ASTC" : "decoded to RGBA8"));
     glConfig.multitextureAvailable = true;
 	glConfig.anisotropicFilterAvailable = GLAD_GL_EXT_texture_filter_anisotropic;
 #endif

@@ -35,6 +35,13 @@ If you have questions concerning this license or the applicable additional terms
 
 LPALCREOPENDEVICESOFT alcReopenDeviceSOFTRef;
 
+// AL_SOFT_deferred_updates: the context holds every property change made during a frame (positions, gains, pitches,
+// filters and sends of every voice, the listener, the reverb slots) and Update publishes them together, once per
+// frame; without it each call is published to the mixer on its own. Playing, stopping and pausing are never held,
+// and a source takes its current properties when it starts playing.
+static LPALDEFERUPDATESSOFT alDeferUpdatesSOFTRef = NULL;
+static LPALPROCESSUPDATESSOFT alProcessUpdatesSOFTRef = NULL;
+
 
 
 extern idCVar s_showLevelMeter;
@@ -384,7 +391,20 @@ void idSoundHardware_OpenAL::Init()
 	}
 	}
 	common->Printf( "Done.\n" );
-	
+
+	alDeferUpdatesSOFTRef = NULL;
+	alProcessUpdatesSOFTRef = NULL;
+	if( alIsExtensionPresent( "AL_SOFT_deferred_updates" ) )
+	{
+		alDeferUpdatesSOFTRef = ( LPALDEFERUPDATESSOFT )alGetProcAddress( "alDeferUpdatesSOFT" );
+		alProcessUpdatesSOFTRef = ( LPALPROCESSUPDATESSOFT )alGetProcAddress( "alProcessUpdatesSOFT" );
+		if( alDeferUpdatesSOFTRef == NULL || alProcessUpdatesSOFTRef == NULL )
+		{
+			alDeferUpdatesSOFTRef = NULL;
+			alProcessUpdatesSOFTRef = NULL;
+		}
+	}
+
 	common->Printf( "OpenAL vendor: %s\n", alGetString( AL_VENDOR ) );
 	common->Printf( "OpenAL renderer: %s\n", alGetString( AL_RENDERER ) );
 	common->Printf( "OpenAL version: %s\n", alGetString( AL_VERSION ) );
@@ -676,6 +696,13 @@ void idSoundHardware_OpenAL::Update()
 			static int playingZombies;
 			playingZombies++;
 		}
+	}
+
+	// The frame's changes go to the mixer together, and the next frame's are held again
+	if( alProcessUpdatesSOFTRef != NULL )
+	{
+		alProcessUpdatesSOFTRef();
+		alDeferUpdatesSOFTRef();
 	}
 }
 

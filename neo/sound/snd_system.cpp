@@ -232,6 +232,10 @@ void idSoundSystemLocal::Init()
 	
 	idLib::Printf( "sound system initialized.\n" );
 	idLib::Printf( "--------------------------------------\n" );
+	// Not on Android: there is one output there, which OpenAL Soft's backend follows across routing changes itself,
+	// so the thread could only compare two equal device names every 5 seconds - waking every 4 ms (250 times a
+	// second) the whole game to do it.
+#if !defined(__ANDROID__)
 	if (!initOnce && s_device.GetInteger() < 0) {
 		idLib::Printf("Creating Default Device Detection Thread\n");
 #if defined(_MSC_VER) && defined(USE_XAUDIO2)
@@ -246,6 +250,7 @@ void idSoundSystemLocal::Init()
 		initOnce = true;
 		systemClosing = false;
 	}
+#endif
 }
 
 /*

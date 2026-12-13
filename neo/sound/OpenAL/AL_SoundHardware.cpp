@@ -43,6 +43,21 @@ extern idCVar s_meterPosition;
 extern idCVar s_device;
 extern idCVar s_showPerfData;
 extern idCVar s_volume_dB;
+extern idCVar s_useEAX;
+
+/*
+========================
+ReverbTailHoldMs
+
+How long a reverb rings after its last input: the reflections and late delays, 1.5 times the slowest band's decay
+time (90 dB down) and a quarter second.
+========================
+*/
+static int ReverbTailHoldMs( const EFXEAXREVERBPROPERTIES& rev )
+{
+	const float slowest = rev.flDecayTime * Max( 1.0f, Max( rev.flDecayHFRatio, rev.flDecayLFRatio ) );
+	return idMath::Ftoi( ( rev.flReflectionsDelay + rev.flLateReverbDelay + 1.5f * slowest + 0.25f ) * 1000.0f );
+}
 
 #if ANDROID
 #include <atomic>
@@ -85,6 +100,18 @@ idSoundHardware_OpenAL::idSoundHardware_OpenAL(): idSoundHardware()
 	zombieVoices.SetNum( 0 );
 	freeVoices.SetNum( 0 );
 	alcReopenDeviceSOFTRef = (LPALCREOPENDEVICESOFT)alGetProcAddress("alcReopenDeviceSOFT");
+	slot = 0;
+	voiceslot = 0;
+	voicefilter = 0;
+	hasEFX = false;
+	EAX = 0;
+	voiceEffect = 0;
+	for( int i = 0; i < REVERB_SLOT_COUNT; i++ )
+	{
+		reverbSlotBound[i] = false;
+		reverbSlotLastFed[i] = 0;
+		reverbSlotHoldMs[i] = 0;
+	}
 	//lastResetTime = 0;
 }
 
@@ -278,6 +305,13 @@ void idSoundHardware_OpenAL::Init()
 	}
 	//GK: And check if it works
 	hasEFX = true;
+	voiceEffect = 0;
+	for( int i = 0; i < REVERB_SLOT_COUNT; i++ )
+	{
+		reverbSlotBound[i] = false;
+		reverbSlotLastFed[i] = 0;
+		reverbSlotHoldMs[i] = 0;
+	}
 	ALCint size = 0;
 	alcGetIntegerv(openalDevice, ALC_MAX_AUXILIARY_SENDS, 1, &size);
 	if (!alcIsExtensionPresent(openalDevice, "ALC_EXT_EFX") || size == 0) {
@@ -301,6 +335,7 @@ void idSoundHardware_OpenAL::Init()
 		else {
 			EFXEAXREVERBPROPERTIES voicereverb = EFX_REVERB_PRESET_AUDITORIUM;
 			EFXEAXREVERBPROPERTIES* voicereverb2 = &voicereverb;
+			reverbSlotHoldMs[REVERB_SLOT_VOICE] = ReverbTailHoldMs( voicereverb );
 			ALuint EFX;
 			alGenEffectsRef(1, &EFX);
 			alEffectiRef(EFX, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
@@ -327,8 +362,8 @@ void idSoundHardware_OpenAL::Init()
 			alEffectfRef(EFX, AL_EAXREVERB_LFREFERENCE, voicereverb2->flLFReference);
 			alEffectfRef(EFX, AL_EAXREVERB_ROOM_ROLLOFF_FACTOR, voicereverb2->flRoomRolloffFactor);
 			alEffectiRef(EFX, AL_EAXREVERB_DECAY_HFLIMIT, voicereverb2->iDecayHFLimit);
-			alAuxiliaryEffectSlotiRef(((idSoundHardware_OpenAL*)soundSystemLocal.hardware)->voiceslot, AL_EFFECTSLOT_EFFECT, EFX);
-			alDeleteEffectsRef(1, &EFX);
+			// kept, and bound to the voice slot only while a voice feeds it (NoteReverbSend)
+			voiceEffect = EFX;
 		}
 
 		alGenFiltersRef(1, &voicefilter);
@@ -417,6 +452,14 @@ void idSoundHardware_OpenAL::Shutdown()
 		alAuxiliaryEffectSlotiRef(voiceslot, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
 		alDeleteAuxiliaryEffectSlotsRef(1, &voiceslot);
 	}
+	if (hasEFX && voiceEffect != 0 && alIsEffectRef(voiceEffect) == AL_TRUE) {
+		alDeleteEffectsRef(1, &voiceEffect);
+	}
+	voiceEffect = 0;
+	for( int i = 0; i < REVERB_SLOT_COUNT; i++ )
+	{
+		reverbSlotBound[i] = false;
+	}
 	
 	alcMakeContextCurrent( NULL );
 	
@@ -432,10 +475,75 @@ void idSoundHardware_OpenAL::Shutdown()
 
 void idSoundHardware_OpenAL::ShutdownReverbSystem()
 {
+	if (!hasEFX) {
+		return;
+	}
 	alAuxiliaryEffectSlotiRef(slot, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
+	reverbSlotBound[REVERB_SLOT_ROOM] = false;
 	if (alIsEffectRef(EAX) == AL_TRUE) {
 		alDeleteEffectsRef(1, &EAX);
-		EAX = 0;
+	}
+	EAX = 0;
+}
+
+/*
+========================
+idSoundHardware_OpenAL::RoomReverbActive
+========================
+*/
+bool idSoundHardware_OpenAL::RoomReverbActive() const
+{
+	return hasEFX && EAX != 0 && s_useEAX.GetBool();
+}
+
+/*
+========================
+idSoundHardware_OpenAL::BindReverbSlot
+========================
+*/
+void idSoundHardware_OpenAL::BindReverbSlot( int which, bool bound )
+{
+	const ALuint slotHandle = ( which == REVERB_SLOT_ROOM ) ? slot : voiceslot;
+	const ALuint effect = ( which == REVERB_SLOT_ROOM ) ? EAX : voiceEffect;
+	if( !hasEFX || slotHandle == 0 )
+	{
+		return;
+	}
+	bound = bound && effect != 0;
+	alAuxiliaryEffectSlotiRef( slotHandle, AL_EFFECTSLOT_EFFECT, bound ? effect : AL_EFFECT_NULL );
+	reverbSlotBound[which] = bound;
+}
+
+/*
+========================
+idSoundHardware_OpenAL::NoteReverbSend
+========================
+*/
+void idSoundHardware_OpenAL::NoteReverbSend( int which )
+{
+	reverbSlotLastFed[which] = Sys_Milliseconds();
+	if( !reverbSlotBound[which] )
+	{
+		BindReverbSlot( which, true );
+	}
+}
+
+/*
+========================
+idSoundHardware_OpenAL::UpdateReverbSlots
+
+A slot no voice has fed for longer than its reverb rings takes the null effect, which OpenAL Soft skips.
+========================
+*/
+void idSoundHardware_OpenAL::UpdateReverbSlots()
+{
+	const int now = Sys_Milliseconds();
+	for( int i = 0; i < REVERB_SLOT_COUNT; i++ )
+	{
+		if( reverbSlotBound[i] && now - reverbSlotLastFed[i] > reverbSlotHoldMs[i] )
+		{
+			BindReverbSlot( i, false );
+		}
 	}
 }
 
@@ -534,6 +642,8 @@ void idSoundHardware_OpenAL::Update()
 		listenerOrientation[5] = -((idSoundWorldLocal*)soundSystem->GetPlayingSoundWorld())->listener.axis[2].x;
 	}
 
+	UpdateReverbSlots();
+
 	if( soundSystem->IsMuted() )
 	{
 		alListenerf( AL_GAIN, 0.0f );
@@ -586,7 +696,11 @@ void idSoundHardware_OpenAL::UpdateEAXEffect(idSoundEffect* effect)
 		}*/
 		if (hasEFX) {
 			SetEFX(&EnvironmentParameters);
-			alAuxiliaryEffectSlotiRef(slot, AL_EFFECTSLOT_EFFECT, EAX);
+			reverbSlotHoldMs[REVERB_SLOT_ROOM] = ReverbTailHoldMs( EnvironmentParameters );
+			// (an idle slot takes it when a voice sends to it again)
+			if (reverbSlotBound[REVERB_SLOT_ROOM]) {
+				alAuxiliaryEffectSlotiRef(slot, AL_EFFECTSLOT_EFFECT, EAX);
+			}
 		}
 	}
 }

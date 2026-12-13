@@ -55,7 +55,10 @@ idSoundVoice_OpenAL::idSoundVoice_OpenAL()
 	triggered( false ),
 	openalSource( 0 ), idSoundVoice()
 {
-
+	appliedRoutingValid = false;
+	appliedDirectFilter = AL_FILTER_NULL;
+	appliedSendSlot[0] = appliedSendSlot[1] = AL_EFFECTSLOT_NULL;
+	appliedSendFilter[0] = appliedSendFilter[1] = AL_FILTER_NULL;
 }
 
 /*
@@ -99,6 +102,8 @@ void idSoundVoice_OpenAL::Create( const idSoundSample* leadinSample_, const idSo
 	}
 	
 	triggered = true;
+	// a new sound, perhaps a new source: its first Update sends the whole routing
+	appliedRoutingValid = false;
 	
 	leadinSample = ( idSoundSample_OpenAL* )leadinSample_;
 	loopingSample = ( idSoundSample_OpenAL* )loopingSample_;
@@ -517,21 +522,42 @@ bool idSoundVoice_OpenAL::Update()
 	}
 
 	//GK: Set the EFX in the last moment
-	alSource3i(openalSource, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
-	alSource3i(openalSource, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 1, AL_FILTER_NULL);
-	if (s_useEAX.GetBool() && alIsEffectRef(((idSoundHardware_OpenAL*)soundSystemLocal.hardware)->EAX) == AL_TRUE && ((idSoundHardware_OpenAL*)soundSystemLocal.hardware)->EAX > 0) { //GK: OpenAL thinks that 0 is valid effect
-		if (GetOcclusion() > 0.0f) {
-			alSourcei(openalSource, AL_DIRECT_FILTER, ((idSoundHardware_OpenAL*)soundSystemLocal.hardware)->voicefilter);
+	// Only what changed goes to OpenAL: every change makes it work the voice out again, and both sends were detached
+	// and attached again every frame (the mixer could take a frame without them). The direct filter (enviro suit)
+	// comes off again when the occlusion goes: it used to stay on the source, for every sound it played after.
+	idSoundHardware_OpenAL* hardware = ( idSoundHardware_OpenAL* )soundSystemLocal.hardware;
+	ALuint directFilter = AL_FILTER_NULL;
+	ALuint sendSlot[2] = { AL_EFFECTSLOT_NULL, AL_EFFECTSLOT_NULL };
+	ALuint sendFilter[2] = { AL_FILTER_NULL, AL_FILTER_NULL };
+	if( hardware->RoomReverbActive() ) {
+		const bool occluded = GetOcclusion() > 0.0f;
+		if( occluded ) {
+			directFilter = hardware->voicefilter;
 		}
-		//GK: Audio Logs, PDA Videos and Radio Comms are supposed to be produced by the suit. 
+		//GK: Audio Logs, PDA Videos and Radio Comms are supposed to be produced by the suit.
 		//And they should not blend with Room's reverb (Plus some of these reverbs are making the voices harder to understand)
 		if (channel == 9 || channel == 10 || channel == 12) {
-			alSource3i(openalSource, AL_AUXILIARY_SEND_FILTER, ((idSoundHardware_OpenAL*)soundSystemLocal.hardware)->voiceslot, 1, AL_FILTER_NULL);
+			hardware->NoteReverbSend( idSoundHardware_OpenAL::REVERB_SLOT_VOICE );
+			sendSlot[1] = hardware->voiceslot;
 		}
 		else {
-			alSource3i(openalSource, AL_AUXILIARY_SEND_FILTER, ((idSoundHardware_OpenAL*)soundSystemLocal.hardware)->slot, 0, GetOcclusion() > 0.0f ? ((idSoundHardware_OpenAL*)soundSystemLocal.hardware)->voicefilter : AL_FILTER_NULL);
+			hardware->NoteReverbSend( idSoundHardware_OpenAL::REVERB_SLOT_ROOM );
+			sendSlot[0] = hardware->slot;
+			sendFilter[0] = occluded ? hardware->voicefilter : AL_FILTER_NULL;
 		}
 	}
+	if( !appliedRoutingValid || appliedDirectFilter != directFilter ) {
+		alSourcei( openalSource, AL_DIRECT_FILTER, directFilter );
+		appliedDirectFilter = directFilter;
+	}
+	for( int i = 0; i < 2; i++ ) {
+		if( !appliedRoutingValid || appliedSendSlot[i] != sendSlot[i] || appliedSendFilter[i] != sendFilter[i] ) {
+			alSource3i( openalSource, AL_AUXILIARY_SEND_FILTER, sendSlot[i], i, sendFilter[i] );
+			appliedSendSlot[i] = sendSlot[i];
+			appliedSendFilter[i] = sendFilter[i];
+		}
+	}
+	appliedRoutingValid = true;
 	return true;
 }
 

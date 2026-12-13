@@ -118,6 +118,12 @@ private:
 	//IXAudio2SourceVoice* 	pSourceVoice;
 	bool					triggered;
 	ALuint					openalSource;
+
+	// the EFX routing last sent to OpenAL (Update sends a change only)
+	bool					appliedRoutingValid;
+	ALuint					appliedDirectFilter;
+	ALuint					appliedSendSlot[2];
+	ALuint					appliedSendFilter[2];
 	ALuint					openalStreamingOffset;
 	ALuint					openalStreamingBuffer[3];
 	ALuint					lastopenalStreamingBuffer[3];

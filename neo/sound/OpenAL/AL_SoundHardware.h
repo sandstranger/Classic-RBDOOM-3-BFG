@@ -77,6 +77,19 @@ public:
 	ALuint voiceslot;
 	ALuint voicefilter;
 
+	/*
+	The EAX reverb slots: the room's (slot, the map's .efx reverb for the listener's area) and the voice slot
+	(voiceslot, Auditorium for audio logs, PDA videos and radio). OpenAL Soft runs every slot that holds a reverb on
+	every mixer update whether a voice feeds it or not, so a slot holds its reverb only while voices send to it, plus
+	its tail (90 dB down), and the null effect otherwise. Without .efx files (the BFG Edition ships none) the voice
+	slot used to run its reverb all game long with nothing in it.
+	*/
+	enum { REVERB_SLOT_ROOM, REVERB_SLOT_VOICE, REVERB_SLOT_COUNT };
+	// whether voices send to the reverb slots: EFX, s_useEAX and a reverb for the listener's area
+	bool			RoomReverbActive() const;
+	// a playing voice sends to the slot this frame: it takes its reverb back if it was idle
+	void			NoteReverbSend( int which );
+
 	int				GetNumZombieVoices() const
 	{
 		return zombieVoices.Num();
@@ -117,6 +130,13 @@ private:
 	bool					hasEFX;
 	ALuint					EAX;
 	void SetEFX(EFXEAXREVERBPROPERTIES* rev);
+
+	ALuint					voiceEffect;	// the voice slot's reverb, kept to bind again
+	bool					reverbSlotBound[REVERB_SLOT_COUNT];
+	int						reverbSlotLastFed[REVERB_SLOT_COUNT];	// Sys_Milliseconds of the last voice sending
+	int						reverbSlotHoldMs[REVERB_SLOT_COUNT];	// the reverb's tail
+	void					BindReverbSlot( int which, bool bound );
+	void					UpdateReverbSlots();
 };
 
 /*

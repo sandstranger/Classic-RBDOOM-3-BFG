@@ -110,7 +110,7 @@ void RB_SetMVP( const idRenderMatrix& mvp );
 static void R_MDI_TestDriver();
 static void R_MDI_Discard();
 static void R_MDI_EndFrame();
-static bool R_MDI_Queue( GLsizei numIndexes, GLintptr indexOffset, GLint baseVertex );
+static bool R_MDI_Queue( GLuint elementBuffer, GLsizei numIndexes, GLintptr indexOffset, GLint baseVertex );
 #endif
 
 glContext_t glcontext;
@@ -946,6 +946,7 @@ static GLuint			s_mdiBuffer = 0;			// the commands' stream: appended, orphaned w
 static GLsizeiptr		s_mdiUsed = 0;
 static int				s_mdiCalls = 0;				// the frame's multi draws
 static int				s_mdiDraws = 0;				// and the draws they drew
+static GLuint			s_mdiElementBuffer = 0;		// the index buffer the queued draws read
 
 /*
 =============
@@ -1004,6 +1005,16 @@ static void R_MDI_Flush()
 	glMultiDrawElementsIndirectEXT( GL_TRIANGLES, GL_INDEX_TYPE, ( const void* )( uintptr_t )offset, numCommands, sizeof( mdiCommand_t ) );
 	s_mdiCalls++;
 	s_mdiDraws += numCommands;
+
+	// ANGLE (2.1.29500, ContextVk::multiDrawElementsIndirectHelper) binds the index buffer at offset 0 for
+	// the indirect draw but keeps the byte offset of the last direct draw (mLastIndexBufferOffset): the next
+	// glDrawElements* of the same buffer, type and offset then marks nothing dirty and reads its indexes from
+	// the start of the buffer. The merged world draws (32 bit, RB_DrawStaticIndexRange) came out as fans of
+	// garbage triangles over the floor (hell1, Adreno 830). An element buffer binding change makes ANGLE
+	// forget that offset (VertexArrayVk::syncState -> onIndexBufferChange): the same buffer bound again
+	// through 0, no state asked for
+	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
+	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, s_mdiElementBuffer );
 }
 
 // a GL call with draws queued (the wrappers): they are drawn first, on the context's thread
@@ -1025,12 +1036,14 @@ A draw of the bound index and vertex buffers queued for the next multi draw; fal
 now (no multi draw indirect, r_useMultiDrawIndirect 0, another thread).
 =============
 */
-static bool R_MDI_Queue( GLsizei numIndexes, GLintptr indexOffset, GLint baseVertex )
+static bool R_MDI_Queue( GLuint elementBuffer, GLsizei numIndexes, GLintptr indexOffset, GLint baseVertex )
 {
 	if( !s_mdiAvailable || !r_useMultiDrawIndirect.GetBool() || !pthread_equal( pthread_self(), s_mdiThread ) )
 	{
 		return false;
 	}
+	// (every queued draw reads the same index buffer: binding another draws the queue first)
+	s_mdiElementBuffer = elementBuffer;
 	mdiCommand_t& c = s_mdiCommands[s_mdiNumCommands];
 	c.count = ( GLuint )numIndexes;
 	c.instanceCount = 1;
@@ -1895,7 +1908,7 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 		R_InstanceAttribOff( instanceLocalViewOriginAttrib );
 		R_InstanceAttribOff( instanceLocalLightOriginAttrib );
 	}
-	else if( !R_MDI_Queue( numIndexes, indexOffset, currentBaseVertex ) )
+	else if( !R_MDI_Queue( currentIndexBuffer, numIndexes, indexOffset, currentBaseVertex ) )
 	{
 		glDrawElementsBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, currentBaseVertex );
 	}
@@ -3000,7 +3013,7 @@ void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const b
 		{
 			glDrawElementsInstancedBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount, currentBaseVertex );
 		}
-		else if( !R_MDI_Queue( numIndexes, indexOffset, currentBaseVertex ) )
+		else if( !R_MDI_Queue( currentIndexBuffer, numIndexes, indexOffset, currentBaseVertex ) )
 		{
 			// (the preload's second pass sets its stencil operations with GL calls: the first is drawn before them)
 			glDrawElementsBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, currentBaseVertex );

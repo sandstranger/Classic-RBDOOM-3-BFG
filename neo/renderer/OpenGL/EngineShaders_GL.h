@@ -432,7 +432,10 @@ static const char* const forwardLightsFragmentShader =
 SHADOW CACHE COPY
 
 The static casters of a light from the shadow cache into its frame atlas tile, under the dynamic
-casters drawn next. The viewport is the destination tile, rpUser0.xy the offset to the source.
+casters drawn next. The viewport is the destination tile; rpUser0.z the cache texels per tile texel
+(1, or about 2 for a tile a step below its light's LOD), rpUser0.xy the source's corner less the
+destination's times z. A smaller tile takes the cache texel at its own texel's centre: the light's
+projection does not depend on the tile's size, the depth is the one drawn at that point.
 
 ================================================================================================
 */
@@ -455,7 +458,7 @@ static const char* const shadowCopyFragmentShader =
 	"\n"
 	"void main()\n"
 	"{\n"
-	"	ivec2 texel = ivec2( gl_FragCoord.xy ) + ivec2( rpUser0.xy );\n"
+	"	ivec2 texel = ivec2( gl_FragCoord.xy * rpUser0.z + rpUser0.xy );\n"
 	"	gl_FragDepth = texelFetch( samp0, ivec3( texel, 0 ), 0 ).x;\n"
 	"}\n";
 

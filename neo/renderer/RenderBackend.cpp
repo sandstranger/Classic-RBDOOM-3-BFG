@@ -5701,10 +5701,12 @@ idRenderBackend::shadowCacheEntry_t* idRenderBackend::ShadowCacheAlloc( int gene
 =====================
 idRenderBackend::DrawShadowCacheCopy
 
-The cached depth of one side into the frame atlas tile, before its dynamic casters
+The cached depth of one side into the frame atlas tile, before its dynamic casters. A tile smaller
+than the entry's (the frame atlas took it a step below the light's LOD) reads the entry scaled:
+the cache texel at the centre of each of its texels.
 =====================
 */
-void idRenderBackend::DrawShadowCacheCopy( int cacheX, int cacheY, int frameX, int frameY, int size )
+void idRenderBackend::DrawShadowCacheCopy( int cacheX, int cacheY, int cacheSize, int frameX, int frameY, int size )
 {
 	if( shadowCacheSampler == 0 )
 	{
@@ -5724,7 +5726,8 @@ void idRenderBackend::DrawShadowCacheCopy( int cacheX, int cacheY, int frameX, i
 	GL_State( GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
 	renderProgManager.BindShader_ShadowCacheCopy();
 
-	const float offset[4] = { ( float )( cacheX - frameX ), ( float )( cacheY - frameY ), 0.0f, 0.0f };
+	const float scale = size > 0 && cacheSize > size ? ( float )cacheSize / ( float )size : 1.0f;
+	const float offset[4] = { ( float )cacheX - ( float )frameX * scale, ( float )cacheY - ( float )frameY * scale, scale, 0.0f };
 	SetFragmentParm( RENDERPARM_USER0, offset );
 
 	// a plain fetch of the depth: the sampler object overrides the compare mode of the texture
@@ -6110,14 +6113,16 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		}
 	}
 
-	// a cached light that didn't keep its full tile can't take a copy of its cache: all casters this
-	// frame. Its entry stays as it is: one allocated this frame is still drawn below. Dropping the
-	// entry here left it allocated and never drawn, and the next frames read it as valid: garbage
-	// depth, the light lost its shadows (or all of its light) until the engine was restarted.
+	// a cached light with dynamic casters takes a copy of its cache under them, also into a tile
+	// smaller than its full one (DrawShadowCacheCopy reads the entry scaled): without the copy it drew
+	// all of its casters again every frame whenever the atlas had to shrink its tile. Its entry
+	// stays as it is: one allocated this frame is still drawn below. Dropping the entry here left it
+	// allocated and never drawn, and the next frames read it as valid: garbage depth, the light lost
+	// its shadows (or all of its light) until the engine was restarted.
 	for( int i = 0; i < numRequests; i++ )
 	{
 		atlasRequest_t& request = requests[i];
-		request.cacheCopy = ( request.cacheEntry >= 0 && !request.cacheDirect && request.size == request.lodSize );
+		request.cacheCopy = ( request.cacheEntry >= 0 && !request.cacheDirect );
 	}
 
 	//-------------------------------------------------
@@ -6386,7 +6391,8 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 				if( entry != NULL )
 				{
 					// the cached static casters, then the dynamic ones and the static ones the entry misses on top
-					DrawShadowCacheCopy( entry->blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry->blockY[s] + SHADOW_ATLAS_TILE_BORDER, innerX, innerY, innerSize );
+					DrawShadowCacheCopy( entry->blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry->blockY[s] + SHADOW_ATLAS_TILE_BORDER,
+										 entry->tileSize - SHADOW_ATLAS_TILE_BORDER * 2, innerX, innerY, innerSize );
 					casterFilter = SHADOW_CASTERS_DYNAMIC;
 					cachedCasters = entry->casters;
 				}

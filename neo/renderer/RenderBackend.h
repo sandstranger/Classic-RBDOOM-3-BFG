@@ -443,7 +443,7 @@ private:
 	void				ShadowCacheReset( int size );
 	shadowCacheEntry_t*	ShadowCacheFind( int generation );
 	shadowCacheEntry_t*	ShadowCacheAlloc( int generation, int tileSize, int numSides );
-	void				DrawShadowCacheCopy( int cacheX, int cacheY, int frameX, int frameY, int size );
+	void				DrawShadowCacheCopy( int cacheX, int cacheY, int cacheSize, int frameX, int frameY, int size );
 
 	shadowCacheEntry_t	shadowCacheEntries[MAX_SHADOW_CACHE_ENTRIES];
 	idList<int>*		shadowCacheFreeBlocks[MAX_SHADOW_CACHE_LEVELS];	// packed x << 16 | y; pointers, no destructor at exit()

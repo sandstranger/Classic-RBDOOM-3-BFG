@@ -29,8 +29,9 @@ The RAM copies almost never served a load:
 - a reload asks for the programs in the order they were made, and an LRU smaller than all of them (32 MB, 4 MB on
   32 bit) evicted, each time, the very binary asked for next: not one hit;
 - Clear() also dropped the binaries queued for the disk, those were compiled again at the next start.
-Now the RAM copies stay over map loads (low memory only empties them), a binary that does not fit is not kept instead
-of evicting older ones (a reload hits all the ones kept), and Clear() leaves the disk writes alone.
+Now a binary that does not fit is not kept instead of evicting older ones (a reload hits all the ones kept), and Clear()
+leaves the disk writes alone. clearBlobShaderCache empties the RAM copies at every map unload
+(idFileSystemLocal::UnloadMapResources) and on a low memory notice (AndroidLifeCycleEventFilter), as it did before.
 
 The key on 32 bit was std::hash of the sources, a size_t of 32 bits there: two programs of one key took each other's
 binary, which links. It is a 64 bit FNV-1a there now (64 bit processes keep their std::hash keys and files).

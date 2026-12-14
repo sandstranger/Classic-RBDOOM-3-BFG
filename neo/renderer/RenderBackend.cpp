@@ -11298,7 +11298,9 @@ void idRenderBackend::PostProcess( const void* data )
 		renderProgManager.BindShader_SMAA_BlendingWeightCalculation();
 		DrawElementsWithCounters( &unitSquareSurface );
 		
-		Framebuffer::Unbind();
+		// back to the window, whose every pixel the neighborhood blending below replaces (ONE, ZERO over the whole
+		// screen): its color, depth and stencil, written out when the input was copied, are not loaded back
+		Framebuffer::InvalidateDefaultFramebufferForOverwrite();
 #endif
 		
 #if 1
@@ -11320,6 +11322,9 @@ void idRenderBackend::PostProcess( const void* data )
 	if( r_useFilmicPostProcessEffects.GetBool() )
 	{
 		globalImages->currentRenderImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+		// the quad below replaces every pixel of the window (ONE, ZERO over the whole screen): what the copy made it
+		// write out is not loaded back
+		Framebuffer::InvalidateDefaultFramebufferForOverwrite();
 		
 		GL_SelectTexture( 0 );
 		globalImages->currentRenderImage->Bind();

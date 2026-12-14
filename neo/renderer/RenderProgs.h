@@ -732,6 +732,16 @@ public:
 							: ( skinned ? BUILTIN_FORWARD_LIGHTS_SKINNED : BUILTIN_FORWARD_LIGHTS ) );
 	}
 
+	// the same chunk of slots on several entities of one model surface, see DrawForwardLightBatches
+	void	BindShader_ForwardLightsInstanced( bool shadows )
+	{
+		BindShader_Builtin( shadows ? BUILTIN_FORWARD_LIGHTS_SHADOWS_INSTANCED : BUILTIN_FORWARD_LIGHTS_INSTANCED );
+	}
+	bool	ForwardLightsInstancedShadersReady( bool shadows ) const
+	{
+		return EngineProgramReady( shadows ? BUILTIN_FORWARD_LIGHTS_SHADOWS_INSTANCED : BUILTIN_FORWARD_LIGHTS_INSTANCED );
+	}
+
 	void	BindShader_ShadowCacheCopy()
 	{
 		BindShader_Builtin( BUILTIN_SHADOW_CACHE_COPY );
@@ -746,6 +756,24 @@ public:
 	bool	ShadowCacheCopyShaderReady() const
 	{
 		return EngineProgramReady( BUILTIN_SHADOW_CACHE_COPY );
+	}
+	// every cache copy of a frame atlas pass in one draw, see idRenderBackend::DrawShadowCacheCopies
+	void	BindShader_ShadowCacheCopyInstanced()
+	{
+		BindShader_Builtin( BUILTIN_SHADOW_CACHE_COPY_INSTANCED );
+	}
+	bool	ShadowCacheCopyInstancedShaderReady() const
+	{
+		return EngineProgramReady( BUILTIN_SHADOW_CACHE_COPY_INSTANCED );
+	}
+	// the shadow casters of every light and side in one instanced draw, see idRenderBackend::DrawTileCasters
+	void	BindShader_TileCasters( bool alphaTest )
+	{
+		BindShader_Builtin( alphaTest ? BUILTIN_TILE_CASTERS_ALPHATEST : BUILTIN_TILE_CASTERS );
+	}
+	bool	TileCastersShadersReady() const
+	{
+		return EngineProgramReady( BUILTIN_TILE_CASTERS ) && EngineProgramReady( BUILTIN_TILE_CASTERS_ALPHATEST );
 	}
 	// the tile SSAO, see idRenderBackend::TileSSAOPrepass
 	void	BindShader_TileSSAO()
@@ -949,7 +977,12 @@ private:
 		BUILTIN_FORWARD_LIGHTS_SKINNED,
 		BUILTIN_FORWARD_LIGHTS_SHADOWS,
 		BUILTIN_FORWARD_LIGHTS_SHADOWS_SKINNED,
+		BUILTIN_FORWARD_LIGHTS_INSTANCED,
+		BUILTIN_FORWARD_LIGHTS_SHADOWS_INSTANCED,
 		BUILTIN_SHADOW_CACHE_COPY,
+		BUILTIN_SHADOW_CACHE_COPY_INSTANCED,
+		BUILTIN_TILE_CASTERS,
+		BUILTIN_TILE_CASTERS_ALPHATEST,
 		BUILTIN_TILE_SSAO,
 		BUILTIN_TILE_SSAO_BLUR,
 		BUILTIN_TILE_SSAO_APPLY,

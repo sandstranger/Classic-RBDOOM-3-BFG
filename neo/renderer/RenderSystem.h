@@ -144,6 +144,7 @@ struct glconfig_t
 	bool				directStateAccess;
 	bool				textureCompressionAvailable;
 	bool				astcTextureCompressionAvailable;	// ASTC LDR: core in OpenGL ES 3.2, else KHR_texture_compression_astc_ldr
+	bool				clipCullDistanceAvailable = false;	// GL_EXT_clip_cull_distance with four clip distances or more (Android)
 	bool				anisotropicFilterAvailable;
 	bool				textureLODBiasAvailable;
 	bool				seamlessCubeMapAvailable;

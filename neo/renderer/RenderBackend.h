@@ -168,6 +168,16 @@ struct gpuInstanceData_t
 	float localLightOrigin[4];
 };
 
+// a shadow map side's tile of the target it is drawn into (the frame atlas, the shadow cache), the inner part without
+// the guard border, see idRenderBackend::DrawTileCasters
+struct shadowTile_t
+{
+	int x;
+	int y;
+	int size;
+	int targetSize;
+};
+
 void RB_SetMVP( const idRenderMatrix& mvp );
 void RB_SetVertexColorParms( stageVertexColor_t svc );
 //void RB_GetShaderTextureMatrix( const float* shaderRegisters, const textureStage_t* texture, float matrix[16] );
@@ -318,7 +328,11 @@ private:
 	void				DrawFlickerBox();
 	
 #if defined(ANDROID) && !defined(USE_VULKAN)
-	void				DrawElementsWithCounters( const drawSurf_t* surf, const gpuInstanceData_t* instances = NULL, int instanceCount = 1 );
+	// forceInstanced: an instanced draw even of one instance (programs that only read the instances' data)
+	void				DrawElementsWithCounters( const drawSurf_t* surf, const gpuInstanceData_t* instances = NULL, int instanceCount = 1,
+			bool forceInstanced = false );
+	// six vertexes for every instance, made by the program from gl_VertexID (no vertex array read)
+	void				DrawInstancedQuads( const gpuInstanceData_t* instances, int instanceCount );
 #else
 	void				DrawElementsWithCounters( const drawSurf_t* surf );
 #endif
@@ -379,9 +393,12 @@ private:
 
 	// casterFilter: shadowCasterFilter_t, which casters of the chain are drawn
 	// cachedCasters: with SHADOW_CASTERS_DYNAMIC, the static casters that aren't in this sorted list are drawn too
+	// tile: the casters that DrawTileCasters can take are kept for it instead of being drawn (the side's tile)
 	void				DrawShadowMapCasters( const drawSurf_t* drawSurfs, const viewLight_t* vLight, int side,
 											  const idRenderMatrix& lightViewRenderMatrix, const idRenderMatrix& lightProjectionRenderMatrix, int casterFilter = 0,
-											  const idList<uint32>* cachedCasters = NULL );
+											  const idList<uint32>* cachedCasters = NULL, const shadowTile_t* tile = NULL );
+	// the casters DrawShadowMapCasters kept, every light and side of the pass, one instanced draw a geometry and stage
+	void				DrawTileCasters( int targetSize );
 
 #if !defined( USE_VULKAN )
 	// tile based GPUs: render the shadow maps of all lights of the frame into one atlas
@@ -444,6 +461,17 @@ private:
 	shadowCacheEntry_t*	ShadowCacheFind( int generation );
 	shadowCacheEntry_t*	ShadowCacheAlloc( int generation, int tileSize, int numSides );
 	void				DrawShadowCacheCopy( int cacheX, int cacheY, int cacheSize, int frameX, int frameY, int size );
+	// the copies of a frame atlas pass: one instanced draw of a quad a tile, else one by one
+	struct shadowCacheCopy_t
+	{
+		int					cacheX;
+		int					cacheY;
+		int					cacheSize;
+		int					frameX;
+		int					frameY;
+		int					size;
+	};
+	void				DrawShadowCacheCopies( const shadowCacheCopy_t* copies, int numCopies, int atlasSize );
 
 	shadowCacheEntry_t	shadowCacheEntries[MAX_SHADOW_CACHE_ENTRIES];
 	idList<int>*		shadowCacheFreeBlocks[MAX_SHADOW_CACHE_LEVELS];	// packed x << 16 | y; pointers, no destructor at exit()

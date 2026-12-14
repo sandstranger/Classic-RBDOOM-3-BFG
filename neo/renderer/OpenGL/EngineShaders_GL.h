@@ -264,6 +264,32 @@ static const char* const forwardLightsVertexShader =
 	"#if defined( USE_GPU_SKINNING )\n"
 	"uniform matrices_ubo { vec4 matrices[408]; };\n"
 	"#endif\n"
+	// _instanced: the same chunk of slots on several entities of one model surface, each instance's MVP and model view
+	// (DrawForwardLightBatches), as the uniforms are for a single draw
+	"#if defined( USE_GPU_INSTANCING )\n"
+	"in vec4 in_InstanceMVPX;\n"
+	"in vec4 in_InstanceMVPY;\n"
+	"in vec4 in_InstanceMVPZ;\n"
+	"in vec4 in_InstanceMVPW;\n"
+	"in vec4 in_InstanceModelViewX;\n"
+	"in vec4 in_InstanceModelViewY;\n"
+	"in vec4 in_InstanceModelViewZ;\n"
+	"#define FORWARD_MVP_X in_InstanceMVPX\n"
+	"#define FORWARD_MVP_Y in_InstanceMVPY\n"
+	"#define FORWARD_MVP_Z in_InstanceMVPZ\n"
+	"#define FORWARD_MVP_W in_InstanceMVPW\n"
+	"#define FORWARD_MV_X in_InstanceModelViewX\n"
+	"#define FORWARD_MV_Y in_InstanceModelViewY\n"
+	"#define FORWARD_MV_Z in_InstanceModelViewZ\n"
+	"#else\n"
+	"#define FORWARD_MVP_X rpMVPmatrixX\n"
+	"#define FORWARD_MVP_Y rpMVPmatrixY\n"
+	"#define FORWARD_MVP_Z rpMVPmatrixZ\n"
+	"#define FORWARD_MVP_W rpMVPmatrixW\n"
+	"#define FORWARD_MV_X rpModelViewMatrixX\n"
+	"#define FORWARD_MV_Y rpModelViewMatrixY\n"
+	"#define FORWARD_MV_Z rpModelViewMatrixZ\n"
+	"#endif\n"
 	"\n"
 	"out highp vec4 vofi_TexCoordBumpDiffuse;\n"
 	"out highp vec2 vofi_TexCoordSpecular;\n"
@@ -317,17 +343,17 @@ static const char* const forwardLightsVertexShader =
 	"	vec3 bitangent = vBitangent;\n"
 	"#endif\n"
 	"\n"
-	"	gl_Position = vec4( dot( modelPosition, rpMVPmatrixX ), dot( modelPosition, rpMVPmatrixY ), dot( modelPosition, rpMVPmatrixZ ), dot( modelPosition, rpMVPmatrixW ) );\n"
+	"	gl_Position = vec4( dot( modelPosition, FORWARD_MVP_X ), dot( modelPosition, FORWARD_MVP_Y ), dot( modelPosition, FORWARD_MVP_Z ), dot( modelPosition, FORWARD_MVP_W ) );\n"
 	"\n"
 	"	vec4 texCoord = vec4( in_TexCoord.xy, 0.0, 1.0 );\n"
 	"	vofi_TexCoordBumpDiffuse = vec4( dot( texCoord, rpBumpMatrixS ), dot( texCoord, rpBumpMatrixT ), dot( texCoord, rpDiffuseMatrixS ), dot( texCoord, rpDiffuseMatrixT ) );\n"
 	"	vofi_TexCoordSpecular = vec2( dot( texCoord, rpSpecularMatrixS ), dot( texCoord, rpSpecularMatrixT ) );\n"
 	"\n"
 	// the tangent space and the position in view space, the lights are in view space
-	"	vofi_Tangent = vec3( dot( rpModelViewMatrixX.xyz, tangent ), dot( rpModelViewMatrixY.xyz, tangent ), dot( rpModelViewMatrixZ.xyz, tangent ) );\n"
-	"	vofi_Bitangent = vec3( dot( rpModelViewMatrixX.xyz, bitangent ), dot( rpModelViewMatrixY.xyz, bitangent ), dot( rpModelViewMatrixZ.xyz, bitangent ) );\n"
-	"	vofi_Normal = vec3( dot( rpModelViewMatrixX.xyz, normal ), dot( rpModelViewMatrixY.xyz, normal ), dot( rpModelViewMatrixZ.xyz, normal ) );\n"
-	"	vofi_ViewPosition = vec3( dot( modelPosition, rpModelViewMatrixX ), dot( modelPosition, rpModelViewMatrixY ), dot( modelPosition, rpModelViewMatrixZ ) );\n"
+	"	vofi_Tangent = vec3( dot( FORWARD_MV_X.xyz, tangent ), dot( FORWARD_MV_Y.xyz, tangent ), dot( FORWARD_MV_Z.xyz, tangent ) );\n"
+	"	vofi_Bitangent = vec3( dot( FORWARD_MV_X.xyz, bitangent ), dot( FORWARD_MV_Y.xyz, bitangent ), dot( FORWARD_MV_Z.xyz, bitangent ) );\n"
+	"	vofi_Normal = vec3( dot( FORWARD_MV_X.xyz, normal ), dot( FORWARD_MV_Y.xyz, normal ), dot( FORWARD_MV_Z.xyz, normal ) );\n"
+	"	vofi_ViewPosition = vec3( dot( modelPosition, FORWARD_MV_X ), dot( modelPosition, FORWARD_MV_Y ), dot( modelPosition, FORWARD_MV_Z ) );\n"
 	"\n"
 	// interaction.vs: the skinned models have no vertex color
 	"#if defined( USE_GPU_SKINNING )\n"
@@ -460,6 +486,114 @@ static const char* const shadowCopyFragmentShader =
 	"{\n"
 	"	ivec2 texel = ivec2( gl_FragCoord.xy * rpUser0.z + rpUser0.xy );\n"
 	"	gl_FragDepth = texelFetch( samp0, ivec3( texel, 0 ), 0 ).x;\n"
+	"}\n";
+
+/*
+================================================================================================
+
+SHADOW CACHE COPIES AS INSTANCES
+
+Every copy of a frame atlas pass in one draw (idRenderBackend::DrawShadowCacheCopies): an instance a
+tile, its quad from gl_VertexID (glDrawArraysInstanced, six vertexes an instance) over the tile's
+rectangle of the target's clip space, the copy's parms (rpUser0 of the copy above) flat to the pixels.
+
+================================================================================================
+*/
+
+static const char* const shadowCopyInstancedVertexShader =
+	"in vec4 in_InstanceMVPX;	// the frame tile in the target's clip space: x0, y0, x1, y1\n"
+	"in vec4 in_InstanceMVPY;	// the copy: xy the cache texel of window texel 0 (the frame tile's corner scaled off), z the scale\n"
+	"flat out vec4 v_copy;\n"
+	"\n"
+	"void main()\n"
+	"{\n"
+	"	const vec2 corners[6] = vec2[6]( vec2( 0.0, 0.0 ), vec2( 1.0, 0.0 ), vec2( 0.0, 1.0 ), vec2( 0.0, 1.0 ), vec2( 1.0, 0.0 ), vec2( 1.0, 1.0 ) );\n"
+	"	vec2 corner = corners[gl_VertexID % 6];\n"
+	"	gl_Position = vec4( mix( in_InstanceMVPX.xy, in_InstanceMVPX.zw, corner ), 0.0, 1.0 );\n"
+	"	v_copy = in_InstanceMVPY;\n"
+	"}\n";
+
+static const char* const shadowCopyInstancedFragmentShader =
+	"uniform highp sampler2DArray samp0;	// the shadow cache, bound with a sampler without depth compare\n"
+	"flat in vec4 v_copy;\n"
+	"\n"
+	"void main()\n"
+	"{\n"
+	"	ivec2 texel = ivec2( gl_FragCoord.xy * v_copy.z + v_copy.xy );\n"
+	"	gl_FragDepth = texelFetch( samp0, ivec3( texel, 0 ), 0 ).x;\n"
+	"}\n";
+
+/*
+================================================================================================
+
+SHADOW CASTERS IN TILES
+
+The casters of every light and side of a shadow atlas pass (or of a shadow cache rebuild) in one
+instanced draw per geometry and alpha tested stage (idRenderBackend::DrawTileCasters), where every
+light side drew its own: an instance a caster, light and side. The instance's MVP is the side's,
+its clip space is mapped into the tile's share of the target (the whole target is the viewport) and
+clipped to the tile's rectangle with gl_ClipDistance (GL_EXT_clip_cull_distance), as the side's own
+viewport and scissor kept it. _alphatest: the alpha tested stage's texture, as texture_color's
+_alphatest variant tests it with vertex colour ignored (the stage alpha in rpColor).
+
+================================================================================================
+*/
+
+static const renderParm_t tileCasterVertexParms[] =
+{
+	RENDERPARM_TEXTUREMATRIX_S,
+	RENDERPARM_TEXTUREMATRIX_T,
+};
+
+static const renderParm_t tileCasterFragmentParms[] =
+{
+	RENDERPARM_COLOR,
+	RENDERPARM_ALPHA_TEST,
+};
+
+static const char* const tileCasterVertexShader =
+	"in vec4 in_Position;\n"
+	"in vec4 in_InstanceMVPX;\n"
+	"in vec4 in_InstanceMVPY;\n"
+	"in vec4 in_InstanceMVPZ;\n"
+	"in vec4 in_InstanceMVPW;\n"
+	"in vec4 in_InstanceModelViewX;	// the tile: xy its share of the target's clip space, zw its centre there\n"
+	"in vec4 in_InstanceModelViewY;	// the rectangle it is clipped to, the target's clip space: x0, y0, x1, y1\n"
+	"#if defined( ALPHA_TEST )\n"
+	"in vec2 in_TexCoord;\n"
+	"out vec2 v_texCoord;\n"
+	"#endif\n"
+	"\n"
+	"void main()\n"
+	"{\n"
+	"	vec4 clip = vec4( dot( in_Position, in_InstanceMVPX ), dot( in_Position, in_InstanceMVPY ),\n"
+	"		dot( in_Position, in_InstanceMVPZ ), dot( in_Position, in_InstanceMVPW ) );\n"
+	"	vec4 p = vec4( clip.xy * in_InstanceModelViewX.xy + in_InstanceModelViewX.zw * clip.w, clip.z, clip.w );\n"
+	"	gl_Position = p;\n"
+	"	gl_ClipDistance[0] = p.x - in_InstanceModelViewY.x * p.w;\n"
+	"	gl_ClipDistance[1] = in_InstanceModelViewY.z * p.w - p.x;\n"
+	"	gl_ClipDistance[2] = p.y - in_InstanceModelViewY.y * p.w;\n"
+	"	gl_ClipDistance[3] = in_InstanceModelViewY.w * p.w - p.y;\n"
+	"#if defined( ALPHA_TEST )\n"
+	"	vec4 st = vec4( in_TexCoord.xy, 0.0, 1.0 );\n"
+	"	v_texCoord = vec2( dot( st, rpTextureMatrixS ), dot( st, rpTextureMatrixT ) );\n"
+	"#endif\n"
+	"}\n";
+
+static const char* const tileCasterFragmentShader =
+	"#if defined( ALPHA_TEST )\n"
+	"uniform sampler2D samp0;\n"
+	"in vec2 v_texCoord;\n"
+	"#endif\n"
+	"\n"
+	"void main()\n"
+	"{\n"
+	"#if defined( ALPHA_TEST )\n"
+	"	if( texture( samp0, v_texCoord ).a * rpColor.a < rpAlphaTest.x )\n"
+	"	{\n"
+	"		discard;\n"
+	"	}\n"
+	"#endif\n"
 	"}\n";
 
 /*
@@ -697,12 +831,15 @@ static bool R_EngineShaderSource( const char* name, const char* suffix, rpStage_
 	int numParms = 0;
 	bool colorFunctions = false;
 	idStr defines;
+	idStr extensions;	// right after the version
 
 	if( idStr::Icmp( name, "_engine_forward" ) == 0 )
 	{
 		const bool skinned = ( idStr::Icmp( suffix, "_skinned" ) == 0 || idStr::Icmp( suffix, "_shadows_skinned" ) == 0 );
-		const bool shadows = ( idStr::Icmp( suffix, "_shadows" ) == 0 || idStr::Icmp( suffix, "_shadows_skinned" ) == 0 );
-		if( !skinned && !shadows && suffix[0] != '\0' )
+		const bool instanced = ( idStr::Icmp( suffix, "_instanced" ) == 0 || idStr::Icmp( suffix, "_shadows_instanced" ) == 0 );
+		const bool shadows = ( idStr::Icmp( suffix, "_shadows" ) == 0 || idStr::Icmp( suffix, "_shadows_skinned" ) == 0
+							   || idStr::Icmp( suffix, "_shadows_instanced" ) == 0 );
+		if( !skinned && !shadows && !instanced && suffix[0] != '\0' )
 		{
 			idLib::Warning( "no engine program %s%s", name, suffix );
 			return false;
@@ -715,6 +852,10 @@ static bool R_EngineShaderSource( const char* name, const char* suffix, rpStage_
 			if( skinned )
 			{
 				defines += "#define USE_GPU_SKINNING\n";
+			}
+			if( instanced )
+			{
+				defines += "#define USE_GPU_INSTANCING\n";
 			}
 		}
 		else
@@ -758,15 +899,51 @@ static bool R_EngineShaderSource( const char* name, const char* suffix, rpStage_
 	}
 	else if( idStr::Icmp( name, "_engine_shadowcopy" ) == 0 )
 	{
+		const bool instanced = ( idStr::Icmp( suffix, "_instanced" ) == 0 );
 		if( stage == SHADER_STAGE_VERTEX )
 		{
-			body = screenQuadVertexShader;
+			body = instanced ? shadowCopyInstancedVertexShader : screenQuadVertexShader;
+		}
+		else if( instanced )
+		{
+			body = shadowCopyInstancedFragmentShader;
 		}
 		else
 		{
 			body = shadowCopyFragmentShader;
 			parms = shadowCopyFragmentParms;
 			numParms = sizeof( shadowCopyFragmentParms ) / sizeof( shadowCopyFragmentParms[0] );
+		}
+	}
+	else if( idStr::Icmp( name, "_engine_tilecasters" ) == 0 )
+	{
+		if( !glConfig.clipCullDistanceAvailable )
+		{
+			return false;	// the casters are drawn side by side
+		}
+		const bool alphaTest = ( idStr::Icmp( suffix, "_alphatest" ) == 0 );
+		if( alphaTest )
+		{
+			defines += "#define ALPHA_TEST\n";
+		}
+		if( stage == SHADER_STAGE_VERTEX )
+		{
+			extensions += "#extension GL_EXT_clip_cull_distance : require\n";
+			body = tileCasterVertexShader;
+			if( alphaTest )
+			{
+				parms = tileCasterVertexParms;
+				numParms = sizeof( tileCasterVertexParms ) / sizeof( tileCasterVertexParms[0] );
+			}
+		}
+		else
+		{
+			body = tileCasterFragmentShader;
+			if( alphaTest )
+			{
+				parms = tileCasterFragmentParms;
+				numParms = sizeof( tileCasterFragmentParms ) / sizeof( tileCasterFragmentParms[0] );
+			}
 		}
 	}
 
@@ -777,6 +954,7 @@ static bool R_EngineShaderSource( const char* name, const char* suffix, rpStage_
 	}
 
 	glsl = "#version 320 es\n";
+	glsl += extensions;
 	glsl += va( "// %s%s, engine program\n", name, suffix );
 
 	if( stage == SHADER_STAGE_FRAGMENT )

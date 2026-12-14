@@ -1132,28 +1132,38 @@ static bool R_GPUInstanceable( const drawSurf_t* surf, bool allowPerforated = fa
 		&& surf->material->Deform() == DFRM_NONE
 		&& surf->material->GetSort() != SS_SUBVIEW;
 }
+// depthPass: the depth pre-pass, which sets no scissor, sort or extra state of a surface, and draws an opaque one with
+// the depth program alone: the instances there need the same triangles only (and an alpha tested one the same
+// material state), not the same scissor (the entities of other portal areas), material or registers
 static bool R_CanBatchGPUInstances( const drawSurf_t* first, const drawSurf_t* candidate,
-		bool requireSameSort = true, bool allowPerforated = false )
+		bool requireSameSort = true, bool allowPerforated = false, bool depthPass = false )
 {
+	const bool anyMaterial = depthPass && first->material != NULL && first->material->Coverage() == MC_OPAQUE;
+
 	// The batch builders ask this for the surfaces of a same geometry chain
 	// (R_BuildGPUInstanceChains), the drawSurf fields are checked again all the same
 	// before anything follows the material and space pointers.
 	if( candidate == NULL || first->ambientCache != candidate->ambientCache || first->indexCache != candidate->indexCache
-		|| first->numIndexes != candidate->numIndexes || first->material != candidate->material )
+		|| first->numIndexes != candidate->numIndexes || ( !anyMaterial && first->material != candidate->material ) )
 	{
 		return false;
 	}
 
 	if( !R_GPUInstanceable( first, allowPerforated ) || !R_GPUInstanceable( candidate, allowPerforated )
-		|| ( requireSameSort && first->sort != candidate->sort )
-		|| first->extraGLState != candidate->extraGLState
-		|| !first->scissorRect.Equals( candidate->scissorRect )
+		|| ( anyMaterial && candidate->material->Coverage() != MC_OPAQUE )
+		|| ( !depthPass && requireSameSort && first->sort != candidate->sort )
+		|| ( !depthPass && first->extraGLState != candidate->extraGLState )
+		|| ( !depthPass && !first->scissorRect.Equals( candidate->scissorRect ) )
 		|| first->space->weaponDepthHack != candidate->space->weaponDepthHack
 		|| first->space->modelDepthHack != candidate->space->modelDepthHack
 		|| first->ambientCache != candidate->ambientCache || first->indexCache != candidate->indexCache
-		|| first->numIndexes != candidate->numIndexes || first->material != candidate->material )
+		|| first->numIndexes != candidate->numIndexes || ( !anyMaterial && first->material != candidate->material ) )
 	{
 		return false;
+	}
+	if( anyMaterial )
+	{
+		return true;
 	}
 
 	// Different entities can have separate register arrays. The batch is safe only
@@ -1198,17 +1208,19 @@ light, depth only shadow casters, stencil counts).
 static int* gpuInstanceChainTable = NULL;		// back end thread only
 static int gpuInstanceChainTableSize = 0;
 
-static ID_INLINE bool R_SameGPUInstanceGeometry( const drawSurf_t* a, const drawSurf_t* b, bool stencilShadowVolumes )
+static ID_INLINE bool R_SameGPUInstanceGeometry( const drawSurf_t* a, const drawSurf_t* b, bool stencilShadowVolumes, bool anyMaterial )
 {
 	if( stencilShadowVolumes )
 	{
 		return a->shadowCache == b->shadowCache && a->indexCache == b->indexCache && a->numIndexes == b->numIndexes;
 	}
 	return a->ambientCache == b->ambientCache && a->indexCache == b->indexCache && a->numIndexes == b->numIndexes
-		&& a->material == b->material;
+		&& ( anyMaterial || a->material == b->material );
 }
 
-static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int* chains, bool stencilShadowVolumes )
+// anyMaterial: the chains of the depth pre-pass's opaque surfaces, the geometry alone (see R_CanBatchGPUInstances)
+static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int* chains, bool stencilShadowVolumes,
+		bool anyMaterial = false )
 {
 	if( numDrawSurfs <= 0 )
 	{
@@ -1248,7 +1260,7 @@ static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int nu
 		uint64 hash = ( stencilShadowVolumes ? surf->shadowCache : surf->ambientCache ) * 0x9E3779B97F4A7C15ULL;
 		hash ^= ( surf->indexCache + 0x632BE59BD9B4E019ULL ) + ( hash << 6 ) + ( hash >> 2 );
 		hash ^= ( uint64 )( uint32 )surf->numIndexes * 0xC2B2AE3D27D4EB4FULL;
-		if( !stencilShadowVolumes )
+		if( !stencilShadowVolumes && !anyMaterial )
 		{
 			hash ^= ( uint64 )( uintptr_t )surf->material * 0x165667B19E3779F9ULL;
 		}
@@ -1262,7 +1274,7 @@ static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int nu
 				table[slot] = i;
 				break;
 			}
-			if( R_SameGPUInstanceGeometry( surf, drawSurfs[other], stencilShadowVolumes ) )
+			if( R_SameGPUInstanceGeometry( surf, drawSurfs[other], stencilShadowVolumes, anyMaterial ) )
 			{
 				chains[i] = other;
 				table[slot] = i;
@@ -1272,7 +1284,7 @@ static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int nu
 	}
 }
 
-static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int firstIndex, const idVec3& viewOrigin, bool* consumed, const int* chains, gpuInstanceData_t* instances, bool allowPerforated = false, const drawSurf_t** instanceSurfs = NULL )
+static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int firstIndex, const idVec3& viewOrigin, bool* consumed, const int* chains, gpuInstanceData_t* instances, bool allowPerforated = false, const drawSurf_t** instanceSurfs = NULL, bool depthPass = false )
 {
 	if( glConfig.glVersion < 3.2f || !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs ) return 1;
 	const drawSurf_t* first = drawSurfs[firstIndex];
@@ -1294,7 +1306,7 @@ static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numD
 		{
 			continue;
 		}
-		if( !R_CanBatchGPUInstances( first, candidate, true, allowPerforated ) )
+		if( !R_CanBatchGPUInstances( first, candidate, true, allowPerforated, depthPass ) )
 		{
 			continue;
 		}
@@ -1381,9 +1393,9 @@ static bool R_CanBatchStencilShadowInstances( const drawSurf_t* first, const dra
 		&& candidate->jointCache == 0 && first->jointCache == 0
 		&& first->shadowVolumeState == SHADOWVOLUME_DONE && candidate->shadowVolumeState == SHADOWVOLUME_DONE
 		&& candidate->renderZFail == first->renderZFail
-		&& candidate->scissorRect.Equals( first->scissorRect )
-		&& candidate->scissorRect.zmin == first->scissorRect.zmin
-		&& candidate->scissorRect.zmax == first->scissorRect.zmax;
+		&& candidate->scissorRect.Equals( first->scissorRect );
+	// (each volume's zmin / zmax differ, but they only feed the depth bounds test, which GLES has not:
+	// GL_DepthBoundsTest does nothing on Android, so they kept volumes of the same geometry apart for nothing)
 }
 
 static int R_BuildStencilShadowGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numDrawSurfs,
@@ -1480,10 +1492,12 @@ static bool R_GPUShaderPassMaterialInstanceable( const idMaterial* material )
 	}
 	for( int stageIndex = 0; stageIndex < material->GetNumStages(); ++stageIndex )
 	{
+		// blended stages too, but where a stage ignores the depth: an opaque or perforated material's stages reach a
+		// pixel for the nearest surface alone, so the instances' order there changes nothing
 		const shaderStage_t* stage = material->GetStage( stageIndex );
 		if( stage->newStage != NULL || stage->texture.cinematic
 			|| stage->texture.texgen != TG_EXPLICIT
-			|| ( stage->drawStateBits & ( GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS ) ) != 0 )
+			|| ( stage->drawStateBits & GLS_DEPTHFUNC_BITS ) == GLS_DEPTHFUNC_ALWAYS )
 		{
 			return false;
 		}
@@ -2054,6 +2068,24 @@ void idRenderBackend::WorldMergePass( const emptyCommand_t* cmds )
 			}
 		}
 
+		// the alpha tested world (grates, fences, foliage): a group a material state, its alpha tested stages the
+		// members' own, for the depth pass (FillDepthBufferGeneric) and the ambient pass
+		int numPerforated = 0;
+		for( int i = 0; i < view->numDrawSurfs; i++ )
+		{
+			const drawSurf_t* surf = view->drawSurfs[i];
+			if( surf->material != NULL && surf->material->Coverage() == MC_PERFORATED && surf->material->GetSort() != SS_SUBVIEW
+					&& R_WorldMergeable( surf ) )
+			{
+				candidates[numPerforated++] = surf;
+			}
+		}
+		if( numPerforated >= 2 )
+		{
+			int firstIndex, numIndexes;
+			R_WorldMergeGroups( writer, candidates, numPerforated, 2, true, firstIndex, numIndexes );
+		}
+
 		// the lights, as DrawInteractions, FogAllLights and the shadow maps draw them
 		for( const viewLight_t* vLight = view->viewLights; vLight != NULL; vLight = vLight->next )
 		{
@@ -2147,6 +2179,8 @@ void idRenderBackend::FillDepthBufferGeneric( const drawSurf_t* const* drawSurfs
 	R_BuildGPUInstanceChains( drawSurfs, numDrawSurfs, gpuGenericChains, false );
 	int gpuGenericBatchCount = 0;
 	int gpuGenericDrawCallsSaved = 0;
+	// a new pass for the merged groups (R_WorldMergeSkip)
+	++s_worldMergeStamp;
 #endif
 	for( int i = 0; i < numDrawSurfs; i++ )
 	{
@@ -2189,10 +2223,22 @@ void idRenderBackend::FillDepthBufferGeneric( const drawSurf_t* const* drawSurfs
 		}
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
+		// an alpha tested world surface draws its whole material group (WorldMergePass), the rest of the group is done then
+		worldMergeSurf = NULL;
+		if( R_WorldMergeSkip( drawSurf ) )
+		{
+			continue;
+		}
+		if( R_IsWorldMergeGroupMember( drawSurf ) )
+		{
+			BeginWorldMergeGroup( drawSurf );
+		}
+
 		if( glConfig.glVersion >= 3.2f && shader->Coverage() == MC_PERFORATED )
 		{
+			// the depth pass sets no scissor or sort of a surface: the same material state is all an alpha tested batch needs
 			gpuGenericInstanceCount = R_BuildGPUInstanceBatch( drawSurfs, numDrawSurfs, i,
-					viewDef->renderView.vieworg, gpuGenericConsumed, gpuGenericChains, gpuGenericInstances, true );
+					viewDef->renderView.vieworg, gpuGenericConsumed, gpuGenericChains, gpuGenericInstances, true, NULL, true );
 			if( gpuGenericInstanceCount > 1 )
 			{
 				gpuGenericInstanceData = gpuGenericInstances;
@@ -2403,6 +2449,7 @@ void idRenderBackend::FillDepthBufferGeneric( const drawSurf_t* const* drawSurfs
 	}
 	
 #if defined(ANDROID) && !defined(USE_VULKAN)
+	worldMergeSurf = NULL;
 	if( r_gpuInstancingDebug.GetBool() && numDrawSurfs > 1 && gpuGenericBatchCount > 0 )
 	{
 		idLib::Printf( "GPU instancing generic depth pass: %d batches, %d draw calls saved\n",
@@ -2447,7 +2494,8 @@ void idRenderBackend::FillDepthBufferFast( drawSurf_t** drawSurfs, int numDrawSu
 	bool* gpuInstanceConsumed = (bool*)_alloca( numDrawSurfs * sizeof(bool) );
 	memset( gpuInstanceConsumed, 0, numDrawSurfs * sizeof(bool) );
 	int* gpuInstanceChains = (int*)_alloca( ( numDrawSurfs > 0 ? numDrawSurfs : 1 ) * sizeof( int ) );
-	R_BuildGPUInstanceChains( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, gpuInstanceChains, false );
+	// the depth program draws an opaque surface whatever its material: one chain a geometry
+	R_BuildGPUInstanceChains( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, gpuInstanceChains, false, true );
 	int gpuInstanceBatchCount = 0;
 	int gpuInstanceDrawCallsSaved = 0;
 #endif
@@ -2515,8 +2563,8 @@ void idRenderBackend::FillDepthBufferFast( drawSurf_t** drawSurfs, int numDrawSu
 		}
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
-		// drawn with the merged world surfaces above
-		if( mergedView != NULL && R_IsWorldMergeGroupMember( surf ) )
+		// drawn with the merged world surfaces above (the opaque ones: the alpha tested groups go to FillDepthBufferGeneric)
+		if( mergedView != NULL && R_IsWorldMergeGroupMember( surf ) && shader->Coverage() == MC_OPAQUE )
 		{
 			continue;
 		}
@@ -2536,7 +2584,7 @@ void idRenderBackend::FillDepthBufferFast( drawSurf_t** drawSurfs, int numDrawSu
 		int gpuInstanceCount = 1;
 		if( glConfig.glVersion >= 3.2f )
 		{
-			gpuInstanceCount = R_BuildGPUInstanceBatch( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, surfNum, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances );
+			gpuInstanceCount = R_BuildGPUInstanceBatch( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, surfNum, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, false, NULL, true );
 			if( gpuInstanceCount > 1 )
 			{
 				gpuInstanceData = gpuInstances;
@@ -4934,12 +4982,268 @@ idRenderBackend::DrawShadowMapCasters
 Draws the casters of one shadow map side into the bound target and viewport
 =====================
 */
+#if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+=====================
+Shadow casters in tiles
+
+Every light side of a shadow atlas pass (and of a shadow cache rebuild) drew its casters with draws
+of its own, so a model casting into six point light sides and three lights was eighteen draws,
+instanced only with the other casters of the same side. DrawShadowMapCasters keeps the casters that
+_engine_tilecasters can draw instead, with the side's MVP and tile, and DrawTileCasters draws them
+after every side of the pass: one instanced draw per geometry (and alpha tested stage), an instance
+a caster, light and side, its clip space mapped into its tile of the whole target and clipped to it
+(GL_EXT_clip_cull_distance), as the side's own viewport and scissor kept it. The merged world casters
+of a side stay one draw of their own; skinned casters, polygon offset materials and alpha tested
+stages with a texgen, a cinematic or a polygon offset of their own are drawn by their side as before.
+Shadow maps take nothing but depth (LESS), so the order of the draws changes nothing.
+=====================
+*/
+static idCVar r_shadowTileInstancing( "r_shadowTileInstancing", "1", CVAR_RENDERER | CVAR_BOOL, "the shadow casters of every light and side of a shadow atlas pass in one instanced draw per geometry, each clipped to its tile (GL_EXT_clip_cull_distance)" );
+
+struct tileCaster_t
+{
+	const drawSurf_t*	surf;
+	int					stage;		// its alpha tested stage, -1: the opaque depth
+	gpuInstanceData_t	instance;	// the side's MVP, the tile (modelView rows 0 and 1)
+};
+
+// grown, never freed: nothing here may run a destructor at exit()
+static tileCaster_t*	s_tileCasters = NULL;
+static int				s_tileCasterCapacity = 0;
+static int				s_numTileCasters = 0;
+
+static bool R_TileCastersOn()
+{
+	return r_shadowTileInstancing.GetBool() && glConfig.clipCullDistanceAvailable && renderProgManager.TileCastersShadersReady()
+		   && glConfig.glVersion >= 3.2f;
+}
+
+// a caster the tile casters can draw: no skinning, no polygon offset, its alpha tested stages plain
+static bool R_TileCasterDrawable( const drawSurf_t* surf )
+{
+	const idMaterial* shader = surf->material;
+	if( surf->jointCache != 0 || surf->ambientCache == 0 || surf->indexCache == 0 || surf->space == NULL || shader == NULL
+			|| shader->TestMaterialFlag( MF_POLYGONOFFSET ) )
+	{
+		return false;
+	}
+	if( shader->Coverage() == MC_PERFORATED )
+	{
+		const float* regs = surf->shaderRegisters;
+		for( int stage = 0; stage < shader->GetNumStages(); stage++ )
+		{
+			const shaderStage_t* pStage = shader->GetStage( stage );
+			if( !pStage->hasAlphaTest || regs[ pStage->conditionRegister ] == 0 )
+			{
+				continue;
+			}
+			if( pStage->privatePolygonOffset || pStage->texture.texgen != TG_EXPLICIT || pStage->texture.cinematic
+					|| pStage->texture.image == NULL )
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static void R_AddTileCaster( const drawSurf_t* surf, int stage, const idRenderMatrix& lightViewRenderMatrix,
+							 const idRenderMatrix& lightProjectionRenderMatrix, const viewLight_t* vLight, int side,
+							 const shadowTile_t& tile )
+{
+	if( s_numTileCasters == s_tileCasterCapacity )
+	{
+		const int capacity = Max( 1024, s_tileCasterCapacity * 2 );
+		tileCaster_t* grown = ( tileCaster_t* )Mem_Alloc( capacity * sizeof( tileCaster_t ), TAG_RENDER );
+		if( s_tileCasters != NULL )
+		{
+			memcpy( grown, s_tileCasters, s_numTileCasters * sizeof( tileCaster_t ) );
+			Mem_Free( s_tileCasters );
+		}
+		s_tileCasters = grown;
+		s_tileCasterCapacity = capacity;
+	}
+	tileCaster_t& caster = s_tileCasters[s_numTileCasters++];
+	caster.surf = surf;
+	caster.stage = stage;
+	gpuInstanceData_t& instance = caster.instance;
+	memset( &instance, 0, sizeof( instance ) );
+
+	// the side's MVP, as DrawShadowMapCasters sets it for a single draw
+	idRenderMatrix modelRenderMatrix;
+	idRenderMatrix::Transpose( *( idRenderMatrix* )surf->space->modelMatrix, modelRenderMatrix );
+	idRenderMatrix modelToLightRenderMatrix;
+	idRenderMatrix::Multiply( lightViewRenderMatrix, modelRenderMatrix, modelToLightRenderMatrix );
+	idRenderMatrix clipMVP;
+	idRenderMatrix::Multiply( lightProjectionRenderMatrix, modelToLightRenderMatrix, clipMVP );
+	if( !vLight->parallel && side < 0 )
+	{
+		// from OpenGL view space to OpenGL NDC ( -1 : 1 in XYZ )
+		idRenderMatrix MVP;
+		idRenderMatrix::Multiply( renderMatrix_windowSpaceToClipSpace, clipMVP, MVP );
+		memcpy( instance.mvp, MVP[0], sizeof( instance.mvp ) );
+	}
+	else
+	{
+		memcpy( instance.mvp, clipMVP[0], sizeof( instance.mvp ) );
+	}
+
+	// the tile: its share of the target's clip space and its centre there, then the rectangle it is clipped to
+	const float target = ( float )tile.targetSize;
+	instance.modelView[0] = ( float )tile.size / target;
+	instance.modelView[1] = ( float )tile.size / target;
+	instance.modelView[2] = ( 2.0f * tile.x + tile.size ) / target - 1.0f;
+	instance.modelView[3] = ( 2.0f * tile.y + tile.size ) / target - 1.0f;
+	instance.modelView[4] = 2.0f * tile.x / target - 1.0f;
+	instance.modelView[5] = 2.0f * tile.y / target - 1.0f;
+	instance.modelView[6] = 2.0f * ( tile.x + tile.size ) / target - 1.0f;
+	instance.modelView[7] = 2.0f * ( tile.y + tile.size ) / target - 1.0f;
+}
+
+// the same triangles drawn alike: the geometry, and an alpha tested stage's material state
+static int R_CompareTileCasters( const void* a, const void* b )
+{
+	const tileCaster_t* ca = ( const tileCaster_t* )a;
+	const tileCaster_t* cb = ( const tileCaster_t* )b;
+	const drawSurf_t* sa = ca->surf;
+	const drawSurf_t* sb = cb->surf;
+	if( sa->ambientCache != sb->ambientCache )
+	{
+		return sa->ambientCache < sb->ambientCache ? -1 : 1;
+	}
+	if( sa->indexCache != sb->indexCache )
+	{
+		return sa->indexCache < sb->indexCache ? -1 : 1;
+	}
+	if( sa->numIndexes != sb->numIndexes )
+	{
+		return sa->numIndexes < sb->numIndexes ? -1 : 1;
+	}
+	if( ca->stage != cb->stage )
+	{
+		return ca->stage < cb->stage ? -1 : 1;
+	}
+	if( ca->stage >= 0 )
+	{
+		if( sa->material != sb->material )
+		{
+			return ( uintptr_t )sa->material < ( uintptr_t )sb->material ? -1 : 1;
+		}
+		if( sa->shaderRegisters != sb->shaderRegisters )
+		{
+			const int c = memcmp( sa->shaderRegisters, sb->shaderRegisters, sa->material->GetNumRegisters() * sizeof( float ) );
+			if( c != 0 )
+			{
+				return c;
+			}
+		}
+	}
+	return 0;
+}
+
+/*
+=====================
+idRenderBackend::DrawTileCasters
+
+The casters DrawShadowMapCasters kept for the sides of the pass, into the target bound now (the
+frame atlas, the shadow cache) whose whole is the viewport: one instanced draw per geometry and
+stage, 128 instances at most a draw.
+=====================
+*/
+void idRenderBackend::DrawTileCasters( int targetSize )
+{
+	const int count = s_numTileCasters;
+	s_numTileCasters = 0;
+	if( count == 0 )
+	{
+		return;
+	}
+	qsort( s_tileCasters, count, sizeof( tileCaster_t ), R_CompareTileCasters );
+
+	// the side state of BeginShadowMapSide: culling and the shadow map polygon offset
+	BeginShadowMapSide();
+	const uint64 sideGLState = glStateBits;
+	GL_ViewportAndScissor( 0, 0, targetSize, targetSize );
+	for( int i = 0; i < 4; i++ )
+	{
+		glEnable( GL_CLIP_DISTANCE0_EXT + i );
+	}
+
+	static gpuInstanceData_t instances[MAX_GPU_INSTANCES_PER_DRAW];
+	for( int first = 0; first < count; )
+	{
+		int last = first + 1;
+		while( last < count && R_CompareTileCasters( &s_tileCasters[first], &s_tileCasters[last] ) == 0 )
+		{
+			last++;
+		}
+		const tileCaster_t& head = s_tileCasters[first];
+		const drawSurf_t* surf = head.surf;
+		const shaderStage_t* pStage = NULL;
+		if( head.stage >= 0 )
+		{
+			// as DrawShadowMapCasters draws an alpha tested stage
+			pStage = surf->material->GetStage( head.stage );
+			const float* regs = surf->shaderRegisters;
+			idVec4 color( 0, 0, 0, regs[ pStage->color.registers[3] ] );
+			GL_Color( color );
+			GL_State( 0 );
+			idVec4 alphaTestValue( regs[ pStage->alphaTestRegister ] );
+			SetFragmentParm( RENDERPARM_ALPHA_TEST, alphaTestValue.ToFloatPtr() );
+			renderProgManager.BindShader_TileCasters( true );
+			RB_SetVertexColorParms( SVC_IGNORE );
+			GL_SelectTexture( 0 );
+			pStage->texture.image->Bind();
+			PrepareStageTexturing( pStage, surf );
+		}
+		else
+		{
+			GL_State( sideGLState );
+			renderProgManager.BindShader_TileCasters( false );
+		}
+
+		for( int chunk = first; chunk < last; chunk += MAX_GPU_INSTANCES_PER_DRAW )
+		{
+			const int numInstances = Min( MAX_GPU_INSTANCES_PER_DRAW, last - chunk );
+			for( int k = 0; k < numInstances; k++ )
+			{
+				instances[k] = s_tileCasters[chunk + k].instance;
+			}
+			DrawElementsWithCounters( surf, instances, numInstances, true );
+			pc.c_shadowCasterDraws++;
+		}
+
+		if( pStage != NULL )
+		{
+			FinishStageTexturing( pStage, surf );
+		}
+		first = last;
+	}
+
+	for( int i = 0; i < 4; i++ )
+	{
+		glDisable( GL_CLIP_DISTANCE0_EXT + i );
+	}
+	currentSpace = NULL;
+	SetFragmentParm( RENDERPARM_ALPHA_TEST, vec4_zero.ToFloatPtr() );
+}
+#else
+void idRenderBackend::DrawTileCasters( int targetSize )
+{
+}
+#endif
+
 void idRenderBackend::DrawShadowMapCasters( const drawSurf_t* drawSurfs, const viewLight_t* vLight, int side,
 		const idRenderMatrix& lightViewRenderMatrix, const idRenderMatrix& lightProjectionRenderMatrix, int casterFilter,
-		const idList<uint32>* cachedCasters )
+		const idList<uint32>* cachedCasters, const shadowTile_t* tile )
 {
 	// the front end flags the point light sides a caster can't reach
 	const int culledSideBit = ( vLight->pointLight && !vLight->parallel && side >= 0 ) ? ( 1 << side ) : 0;
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the casters DrawTileCasters can draw are kept for it, with this side's MVP and tile
+	const bool tileCasters = ( tile != NULL ) && R_TileCastersOn();
+#endif
 
 	// the shadow cache holds the static casters (drawSurf_t::shadowCacheId), the frame atlas the dynamic ones on top,
 	// with the static ones the cache entry doesn't have yet
@@ -5076,6 +5380,37 @@ void idRenderBackend::DrawShadowMapCasters( const drawSurf_t* drawSurfs, const v
 		}
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
+		if( tileCasters && R_TileCasterDrawable( drawSurf ) )
+		{
+			// kept for DrawTileCasters, what the stages below would draw: every alpha tested stage that is on
+			// (one with no alpha left draws nothing), else the opaque depth
+			const idMaterial* shader = drawSurf->material;
+			bool alphaTested = false;
+			if( shader->Coverage() == MC_PERFORATED )
+			{
+				const float* regs = drawSurf->shaderRegisters;
+				for( int stage = 0; stage < shader->GetNumStages(); stage++ )
+				{
+					const shaderStage_t* pStage = shader->GetStage( stage );
+					if( !pStage->hasAlphaTest || regs[ pStage->conditionRegister ] == 0 )
+					{
+						continue;
+					}
+					alphaTested = true;
+					if( regs[ pStage->color.registers[3] ] <= 0.0f )
+					{
+						continue;
+					}
+					R_AddTileCaster( drawSurf, stage, lightViewRenderMatrix, lightProjectionRenderMatrix, vLight, side, *tile );
+				}
+			}
+			if( !alphaTested )
+			{
+				R_AddTileCaster( drawSurf, -1, lightViewRenderMatrix, lightProjectionRenderMatrix, vLight, side, *tile );
+			}
+			continue;
+		}
+
 		gpuInstanceData_t gpuShadowInstances[MAX_GPU_INSTANCES_PER_DRAW];
 		const gpuInstanceData_t* gpuShadowInstanceData = NULL;
 		int gpuShadowInstanceCount = 1;
@@ -5740,6 +6075,76 @@ void idRenderBackend::DrawShadowCacheCopy( int cacheX, int cacheY, int cacheSize
 	glBindSampler( 0, 0 );
 	pc.c_shadowCacheCopies++;
 }
+
+/*
+=====================
+idRenderBackend::DrawShadowCacheCopies
+
+The cache copies of a frame atlas pass, before any caster: one instanced draw of a quad a frame tile,
+each reading its cache entry as DrawShadowCacheCopy does; one by one without the instanced program.
+=====================
+*/
+void idRenderBackend::DrawShadowCacheCopies( const shadowCacheCopy_t* copies, int numCopies, int atlasSize )
+{
+	if( numCopies <= 0 )
+	{
+		return;
+	}
+	if( numCopies == 1 || !renderProgManager.ShadowCacheCopyInstancedShaderReady() || glConfig.glVersion < 3.2f )
+	{
+		for( int i = 0; i < numCopies; i++ )
+		{
+			const shadowCacheCopy_t& copy = copies[i];
+			DrawShadowCacheCopy( copy.cacheX, copy.cacheY, copy.cacheSize, copy.frameX, copy.frameY, copy.size );
+		}
+		return;
+	}
+	if( shadowCacheSampler == 0 )
+	{
+		GLuint sampler = 0;
+		glGenSamplers( 1, &sampler );
+		glSamplerParameteri( sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+		glSamplerParameteri( sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
+		glSamplerParameteri( sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+		glSamplerParameteri( sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+		glSamplerParameteri( sampler, GL_TEXTURE_COMPARE_MODE, GL_NONE );
+		shadowCacheSampler = sampler;
+	}
+
+	GL_ViewportAndScissor( 0, 0, atlasSize, atlasSize );
+	GL_State( GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+	renderProgManager.BindShader_ShadowCacheCopyInstanced();
+	GL_SelectTexture( 0 );
+	globalImages->shadowCacheImage->Bind();
+	glBindSampler( 0, shadowCacheSampler );
+
+	static gpuInstanceData_t instances[MAX_GPU_INSTANCES_PER_DRAW];
+	const float target = ( float )atlasSize;
+	for( int first = 0; first < numCopies; first += MAX_GPU_INSTANCES_PER_DRAW )
+	{
+		const int count = Min( MAX_GPU_INSTANCES_PER_DRAW, numCopies - first );
+		for( int k = 0; k < count; k++ )
+		{
+			const shadowCacheCopy_t& copy = copies[first + k];
+			gpuInstanceData_t& instance = instances[k];
+			memset( &instance, 0, sizeof( instance ) );
+			// the frame tile in the target's clip space
+			instance.mvp[0] = 2.0f * copy.frameX / target - 1.0f;
+			instance.mvp[1] = 2.0f * copy.frameY / target - 1.0f;
+			instance.mvp[2] = 2.0f * ( copy.frameX + copy.size ) / target - 1.0f;
+			instance.mvp[3] = 2.0f * ( copy.frameY + copy.size ) / target - 1.0f;
+			// DrawShadowCacheCopy's rpUser0
+			const float scale = copy.size > 0 && copy.cacheSize > copy.size ? ( float )copy.cacheSize / ( float )copy.size : 1.0f;
+			instance.mvp[4] = ( float )copy.cacheX - ( float )copy.frameX * scale;
+			instance.mvp[5] = ( float )copy.cacheY - ( float )copy.frameY * scale;
+			instance.mvp[6] = scale;
+		}
+		DrawInstancedQuads( instances, count );
+		pc.c_shadowCacheCopies += count;
+	}
+
+	glBindSampler( 0, 0 );
+}
 #endif // ANDROID
 
 /*
@@ -6282,10 +6687,13 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 				idRenderMatrix lightProjectionRenderMatrix;
 				SetupShadowMapMatrices( vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix );
 				GL_ViewportAndScissor( entry.blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry.blockY[s] + SHADOW_ATLAS_TILE_BORDER, innerSize, innerSize );
-				DrawShadowMapCasters( vLight->globalShadows, vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix, SHADOW_CASTERS_STATIC );
+				const shadowTile_t tile = { entry.blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry.blockY[s] + SHADOW_ATLAS_TILE_BORDER, innerSize, shadowCacheSize };
+				DrawShadowMapCasters( vLight->globalShadows, vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix, SHADOW_CASTERS_STATIC, NULL, &tile );
 			}
 			entry.drawn = true;
 		}
+		// the casters of every entry drawn again, an instanced draw per geometry (every tile was cleared above)
+		DrawTileCasters( shadowCacheSize );
 
 		renderLog.CloseBlock();
 		pc.shadowStaticMicroSec += ( int )( Sys_Microseconds() - cacheStart );
@@ -6358,6 +6766,34 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		GL_ViewportAndScissor( 0, 0, usedWidth, usedHeight );
 		glClear( GL_DEPTH_BUFFER_BIT );
 
+#if defined(ANDROID)
+		// the cached static casters of the lights that copy their cache entry, before any caster of the pass
+		static shadowCacheCopy_t copies[MAX_SHADOW_ATLAS_LIGHTS * 6];
+		int numCopies = 0;
+		for( int i = 0; i < numRequests; i++ )
+		{
+			const atlasRequest_t& request = requests[i];
+			if( !request.placed || atlasLightOfRequest[i] < 0 || !request.cacheCopy )
+			{
+				continue;
+			}
+			const shadowAtlasLight_t& atlasLight = shadowAtlasLights[atlasLightOfRequest[i]];
+			const shadowCacheEntry_t& entry = shadowCacheEntries[request.cacheEntry];
+			const int innerSize = atlasLight.tileSize - SHADOW_ATLAS_TILE_BORDER * 2;
+			for( int s = 0; s < atlasLight.numSides && numCopies < MAX_SHADOW_ATLAS_LIGHTS * 6; s++ )
+			{
+				shadowCacheCopy_t& copy = copies[numCopies++];
+				copy.cacheX = entry.blockX[s] + SHADOW_ATLAS_TILE_BORDER;
+				copy.cacheY = entry.blockY[s] + SHADOW_ATLAS_TILE_BORDER;
+				copy.cacheSize = entry.tileSize - SHADOW_ATLAS_TILE_BORDER * 2;
+				copy.frameX = atlasLight.tileX[s] + SHADOW_ATLAS_TILE_BORDER;
+				copy.frameY = atlasLight.tileY[s] + SHADOW_ATLAS_TILE_BORDER;
+				copy.size = innerSize;
+			}
+		}
+		DrawShadowCacheCopies( copies, numCopies, atlasSize );
+#endif
+
 		for( int i = 0; i < numRequests; i++ )
 		{
 			const atlasRequest_t& request = requests[i];
@@ -6390,9 +6826,8 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 #if defined(ANDROID)
 				if( entry != NULL )
 				{
-					// the cached static casters, then the dynamic ones and the static ones the entry misses on top
-					DrawShadowCacheCopy( entry->blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry->blockY[s] + SHADOW_ATLAS_TILE_BORDER,
-										 entry->tileSize - SHADOW_ATLAS_TILE_BORDER * 2, innerX, innerY, innerSize );
+					// the cached static casters (copied above, DrawShadowCacheCopies), then the dynamic ones and the
+					// static ones the entry misses on top
 					casterFilter = SHADOW_CASTERS_DYNAMIC;
 					cachedCasters = entry->casters;
 				}
@@ -6406,11 +6841,15 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 
 				GL_ViewportAndScissor( innerX, innerY, innerSize, innerSize );
 
-				DrawShadowMapCasters( vLight->globalShadows, vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix, casterFilter, cachedCasters );
+				const shadowTile_t tile = { innerX, innerY, innerSize, atlasSize };
+				DrawShadowMapCasters( vLight->globalShadows, vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix, casterFilter, cachedCasters, &tile );
 			}
 
 			renderLog.CloseBlock();
 		}
+
+		// the casters of every light and side above, an instanced draw per geometry
+		DrawTileCasters( atlasSize );
 
 		pc.shadowDynamicMicroSec += ( int )( Sys_Microseconds() - frameStart );
 	}
@@ -7717,7 +8156,17 @@ void idRenderBackend::DrawForwardLightBatches()
 		pc.c_forwardBatchPairs += chunk.numSlots * bucket.numChunks;
 	}
 
-	// the model surfaces: the whole surface of the view, a draw per interaction and chunk
+	// the model surfaces: the whole surface of the view, a draw per interaction and chunk. The chunks of one model
+	// surface's triangles, material state and slots on several entities (the same lights reach them) are instances
+	// of one draw: each instance's MVP and model view, as setSpace gives a single draw (the _instanced programs)
+	struct forwardModelDraw_t
+	{
+		int		group;
+		int		chunk;
+	};
+	static idList<forwardModelDraw_t>* modelDrawList = new idList<forwardModelDraw_t>();	// no destructor at exit()
+	idList<forwardModelDraw_t>& modelDrawItems = *modelDrawList;
+	modelDrawItems.SetNum( 0 );
 	for( int gi = 0; gi < groups.Num(); gi++ )
 	{
 		const forwardGroup_t& group = groups[gi];
@@ -7725,33 +8174,151 @@ void idRenderBackend::DrawForwardLightBatches()
 		{
 			continue;
 		}
-
-		// its own triangles, not a merged world group
-		drawSurf_t surf = *group.viewSurf;
-		surf.mergedGroup = 0;
-		surf.staticIndexes = NULL;
-
-		const int numInteractions = Min( CollectSurfaceInteractions( &surf, false, interactions, MAX_FORWARD_INTERACTIONS ), MAX_FORWARD_INTERACTIONS );
-		const bool skinned = ( surf.jointCache != 0 );
-
 		for( int ci = group.firstChunk; ci < group.firstChunk + group.numChunks; ci++ )
 		{
-			const forwardChunk_t& chunk = chunks[ci];
-			if( chunk.dataBlock < 0 || chunk.scissor.IsEmpty() )
+			if( chunks[ci].dataBlock >= 0 && !chunks[ci].scissor.IsEmpty() )
 			{
-				continue;
+				forwardModelDraw_t item;
+				item.group = gi;
+				item.chunk = ci;
+				modelDrawItems.Append( item );
 			}
-			bindProgram( skinned, chunk.shadows );
-			setSpace( surf.space );
+		}
+	}
+	// the same triangles lit alike: geometry, material state, slots
+	auto modelDrawKey = [&]( const forwardModelDraw_t & a, const forwardModelDraw_t & b ) -> int
+	{
+		const drawSurf_t* sa = groups[a.group].viewSurf;
+		const drawSurf_t* sb = groups[b.group].viewSurf;
+		if( sa->ambientCache != sb->ambientCache )
+		{
+			return sa->ambientCache < sb->ambientCache ? -1 : 1;
+		}
+		if( sa->indexCache != sb->indexCache )
+		{
+			return sa->indexCache < sb->indexCache ? -1 : 1;
+		}
+		if( sa->numIndexes != sb->numIndexes )
+		{
+			return sa->numIndexes < sb->numIndexes ? -1 : 1;
+		}
+		if( sa->material != sb->material )
+		{
+			return ( uintptr_t )sa->material < ( uintptr_t )sb->material ? -1 : 1;
+		}
+		if( sa->shaderRegisters != sb->shaderRegisters )
+		{
+			const int c = memcmp( sa->shaderRegisters, sb->shaderRegisters, sa->material->GetNumRegisters() * sizeof( float ) );
+			if( c != 0 )
+			{
+				return c;
+			}
+		}
+		const forwardChunk_t& ca = chunks[a.chunk];
+		const forwardChunk_t& cb = chunks[b.chunk];
+		if( ca.numSlots != cb.numSlots )
+		{
+			return ca.numSlots < cb.numSlots ? -1 : 1;
+		}
+		for( int s = 0; s < ca.numSlots; s++ )
+		{
+			if( ca.entries[s] != cb.entries[s] )
+			{
+				return ca.entries[s] < cb.entries[s] ? -1 : 1;
+			}
+			if( ca.backFacesDark[s] != cb.backFacesDark[s] )
+			{
+				return ca.backFacesDark[s] ? 1 : -1;
+			}
+		}
+		return 0;
+	};
+	// the instances of a draw: one model surface, its own vertexes and indexes, no skinning and no depth hack
+	auto modelDrawInstanceable = [&]( const forwardModelDraw_t & item ) -> bool
+	{
+		const drawSurf_t* viewSurf = groups[item.group].viewSurf;
+		return viewSurf->jointCache == 0 && viewSurf->ambientCache != 0 && viewSurf->indexCache != 0
+			   && !viewSurf->space->weaponDepthHack && viewSurf->space->modelDepthHack == 0.0f && !viewSurf->space->isGuiSurface
+			   && renderProgManager.GPUInstancingShadersReady() && renderProgManager.ForwardLightsInstancedShadersReady( chunks[item.chunk].shadows );
+	};
+	if( modelDrawItems.Num() > 1 )
+	{
+		std::sort( modelDrawItems.Ptr(), modelDrawItems.Ptr() + modelDrawItems.Num(),
+				   [&]( const forwardModelDraw_t & a, const forwardModelDraw_t & b )
+		{
+			const int c = modelDrawKey( a, b );
+			return c != 0 ? c < 0 : ( a.group != b.group ? a.group < b.group : a.chunk < b.chunk );
+		} );
+	}
+
+	static gpuInstanceData_t forwardInstances[MAX_GPU_INSTANCES_PER_DRAW];
+	for( int first = 0; first < modelDrawItems.Num(); )
+	{
+		int last = first + 1;
+		while( last < modelDrawItems.Num() && last - first < MAX_GPU_INSTANCES_PER_DRAW && modelDrawKey( modelDrawItems[first], modelDrawItems[last] ) == 0 )
+		{
+			last++;
+		}
+		const int numItems = last - first;
+		const bool instanced = ( numItems > 1 ) && modelDrawInstanceable( modelDrawItems[first] );
+		for( int k = first; k < last; k++ )
+		{
+			const forwardModelDraw_t& item = modelDrawItems[k];
+			const forwardGroup_t& group = groups[item.group];
+			const forwardChunk_t& chunk = chunks[item.chunk];
+
+			// its own triangles, not a merged world group
+			drawSurf_t surf = *group.viewSurf;
+			surf.mergedGroup = 0;
+			surf.staticIndexes = NULL;
+			const bool skinned = ( surf.jointCache != 0 );
+			const int numInteractions = Min( CollectSurfaceInteractions( &surf, false, interactions, MAX_FORWARD_INTERACTIONS ), MAX_FORWARD_INTERACTIONS );
+
+			int numInstances = 1;
+			if( instanced )
+			{
+				for( int n = 0; n < numItems; n++ )
+				{
+					R_FillGPUInstanceData( forwardInstances[n], groups[modelDrawItems[first + n].group].viewSurf, viewDef->renderView.vieworg );
+				}
+				numInstances = numItems;
+				renderProgManager.BindShader_ForwardLightsInstanced( chunk.shadows );
+				boundProgram = -1;
+				if( !globalsSet )
+				{
+					LightBatchSetGlobals();
+					LightBatchBindShadowImages( 3, 4, 5 );
+					globalsSet = true;
+				}
+			}
+			else
+			{
+				bindProgram( skinned, chunk.shadows );
+				setSpace( surf.space );
+			}
 			setSlots( chunk );
 			for( int ii = 0; ii < numInteractions; ii++ )
 			{
 				setInteraction( interactions[ii] );
-				DrawElementsWithCounters( &surf );
+				if( instanced )
+				{
+					DrawElementsWithCounters( &surf, forwardInstances, numInstances );
+				}
+				else
+				{
+					DrawElementsWithCounters( &surf );
+				}
 				modelDraws++;
 			}
-			pc.c_forwardBatchPairs += chunk.numSlots;
+			pc.c_forwardBatchPairs += chunk.numSlots * numInstances;
+			if( instanced )
+			{
+				// the uniforms hold no space now
+				currentSpace = NULL;
+				break;
+			}
 		}
+		first = last;
 	}
 
 	pc.c_forwardWorldDraws += worldDraws;

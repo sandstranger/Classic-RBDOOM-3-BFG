@@ -466,6 +466,15 @@ static void R_CheckPortableExtensions()
 	R_PrintExtensionStatus( glConfig.hasMSAAEXT && GLAD_GL_EXT_multisampled_render_to_texture2 != 0, "GL_EXT_multisampled_render_to_texture2" );
 	R_PrintExtensionStatus( GLAD_GL_EXT_buffer_storage != 0, "GL_EXT_buffer_storage" );
 	R_PrintExtensionStatus( GLAD_GL_EXT_discard_framebuffer != 0, "GL_EXT_discard_framebuffer" );
+	// the shadow casters of every light and side of a shadow atlas pass in one instanced draw, each clipped to its tile
+	glConfig.clipCullDistanceAvailable = false;
+	if( GLAD_GL_EXT_clip_cull_distance != 0 )
+	{
+		GLint clipDistances = 0;
+		glGetIntegerv( GL_MAX_CLIP_DISTANCES_EXT, &clipDistances );
+		glConfig.clipCullDistanceAvailable = ( clipDistances >= 4 );
+	}
+	R_PrintExtensionStatus( glConfig.clipCullDistanceAvailable, "GL_EXT_clip_cull_distance" );
 #endif
 
 	// GL_ARB_seamless_cube_map
@@ -1831,7 +1840,52 @@ static void R_InstanceAttribOff( GLuint attrib )
 	glDisableVertexAttribArray( attrib );
 }
 
-void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gpuInstanceData_t* instances, int instanceCount )
+/*
+=============
+idRenderBackend::DrawInstancedQuads
+
+Six vertexes for every instance, the program makes them from gl_VertexID and the instances' data:
+one glDrawArraysInstanced, no vertex array read
+=============
+*/
+void idRenderBackend::DrawInstancedQuads( const gpuInstanceData_t* instances, int instanceCount )
+{
+	if( instances == NULL || instanceCount <= 0 )
+	{
+		return;
+	}
+	renderProgManager.CommitUniforms( glStateBits );
+
+	GLuint instanceBuffer = 0;
+	GLintptr instanceOffset = 0;
+	R_UploadInstances( instances, instanceCount, gpuInstanceBuffer, instanceBuffer, instanceOffset );
+	R_BindInstances( instanceBuffer, instanceOffset );
+	for( int row = 0; row < 4; ++row )
+	{
+		R_InstanceAttrib( instanceMVPAttribs[row] );
+		R_InstanceAttrib( instanceModelViewAttribs[row] );
+	}
+	R_InstanceAttrib( instanceLocalViewOriginAttrib );
+	R_InstanceAttrib( instanceLocalLightOriginAttrib );
+
+	glDrawArraysInstanced( GL_TRIANGLES, 0, 6, instanceCount );
+
+	for( int row = 0; row < 4; ++row )
+	{
+		R_InstanceAttribOff( instanceMVPAttribs[row] );
+		R_InstanceAttribOff( instanceModelViewAttribs[row] );
+	}
+	R_InstanceAttribOff( instanceLocalViewOriginAttrib );
+	R_InstanceAttribOff( instanceLocalLightOriginAttrib );
+
+	pc.c_drawElements++;
+	pc.c_drawIndexes += 6 * instanceCount;
+	pc.c_drawsByCategory[drawCategory]++;
+	pc.c_indexesByCategory[drawCategory] += 6 * instanceCount;
+}
+
+void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gpuInstanceData_t* instances, int instanceCount,
+		bool forceInstanced )
 {
 	// the first surface of a merged world group draws the whole group
 	if( worldMergeSurf != NULL && surf == worldMergeSurf )
@@ -1840,7 +1894,7 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 		return;
 	}
 
-	const bool useInstancing = ( instances != NULL && instanceCount > 1 );
+	const bool useInstancing = ( instances != NULL && ( instanceCount > 1 || ( forceInstanced && instanceCount == 1 ) ) );
 
 	idVertexBuffer* vertexBuffer;
 	idIndexBuffer* indexBuffer;

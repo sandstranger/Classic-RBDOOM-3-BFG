@@ -6999,6 +6999,12 @@ static bool R_LightBatchCandidate( const viewLight_t* vLight )
 	{
 		return false;
 	}
+	// a light with shadows of which no caster reaches the view (R_CullShadowBoundsToView): its light tris left out
+	// the triangles facing away from it, the per light draws keep them dark exactly
+	if( vLight->shadowCastersCulled )
+	{
+		return false;
+	}
 	const idMaterial* lightShader = vLight->lightShader;
 	if( lightShader->IsFogLight() || lightShader->IsBlendLight() || lightShader->Spectrum() != 0 )
 	{
@@ -7105,6 +7111,13 @@ bool idRenderBackend::LightBatchable( const viewLight_t* vLight ) const
 
 	// stencil shadows need the stencil test of the light
 	if( !r_useShadowMapping.GetBool() && ( vLight->globalShadows != NULL || vLight->localShadows != NULL ) )
+	{
+		return false;
+	}
+
+	// shadows of which no caster reaches the view (R_CullShadowBoundsToView): drawn per light like the lights whose
+	// shadows are there, as R_LightBatchCandidate says
+	if( vLight->shadowCastersCulled )
 	{
 		return false;
 	}

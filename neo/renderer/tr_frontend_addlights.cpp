@@ -268,6 +268,30 @@ static void R_AddSingleLight( viewLight_t* vLight )
 		vLight->scissorRect.zmin = projected[0][2];
 		vLight->scissorRect.zmax = projected[1][2];
 		
+		// its projected bounds are seen through none of the portals of its areas
+		if( r_useScreenRectCulling.GetBool() && vLight->scissorRect.IsEmpty() )
+		{
+			tr.pc.c_cullLightsRect++;
+			return;
+		}
+		
+		// all of the light volume is behind the static world: it can't light (or shadow) a visible pixel
+		if( occlusionCulling.IsActive() && !lightShader->IsFogLight() && !lightShader->IsBlendLight() )
+		{
+			ALIGNTYPE16 frustumCorners_t corners;
+			idRenderMatrix::GetFrustumCorners( corners, light->inverseBaseLightProject, bounds_zeroOneCube );
+			idVec3 points[NUM_FRUSTUM_CORNERS];
+			for( int i = 0; i < NUM_FRUSTUM_CORNERS; i++ )
+			{
+				points[i].Set( corners.x[i], corners.y[i], corners.z[i] );
+			}
+			if( occlusionCulling.PointsHidden( points, NUM_FRUSTUM_CORNERS ) )
+			{
+				tr.pc.c_cullLightsHidden++;
+				return;
+			}
+		}
+		
 		// RB: calculate shadow LOD similar to Q3A .md3 LOD code
 		vLight->shadowLOD = 0;
 		
@@ -485,6 +509,12 @@ static void R_AddSingleLight( viewLight_t* vLight )
 			// this doesn't say that the shadow can't effect anything, only that it can't
 			// effect anything in the view, so we shouldn't set up a view entity
 			if( idRenderMatrix::CullBoundsToMVP( viewDef->worldSpace.mvp, shadowBounds ) )
+			{
+				continue;
+			}
+			
+			// nor if it can't reach a visible pixel of the light (outside its scissor rect, behind the static world)
+			if( r_useShadowCasterCulling.GetBool() && !vLight->parallel && R_CullShadowBoundsToView( shadowBounds, vLight ) )
 			{
 				continue;
 			}
@@ -823,6 +853,9 @@ void R_OptimizeViewLightsList()
 	for( viewLight_t* vLight = tr.viewDef->viewLights; vLight != NULL; vLight = vLight->next )
 	{
 		numViewLights++;
+		// the order of the lights below: the rect before the surfaces shrink it, the order of their additive passes
+		// stays the one of the light volumes
+		vLight->sortArea = vLight->scissorRect.GetArea();
 		// If the light didn't have any lit surfaces visible, there is no need to
 		// draw any of the shadows.  We still keep the vLight for debugging draws.
 		if( !vLight->localInteractions && !vLight->globalInteractions && !vLight->translucentInteractions )
@@ -876,6 +909,39 @@ void R_OptimizeViewLightsList()
 		}
 	}
 	
+	// The interactions got the rect their surface is seen in (R_AddSingleModel, r_useScreenRectCulling) for the
+	// unions above. The back end draws the surfaces of a light together: all of them get the light's rect again,
+	// which holds each of them. Shadows left without a rect can't touch a lit pixel.
+	for( viewLight_t* vLight = tr.viewDef->viewLights; vLight != NULL; vLight = vLight->next )
+	{
+		drawSurf_t* const chains[3] = { vLight->globalInteractions, vLight->localInteractions, vLight->translucentInteractions };
+		for( int i = 0; i < 3; i++ )
+		{
+			for( drawSurf_t* surf = chains[i]; surf != NULL; surf = surf->nextOnLight )
+			{
+				// (only x / y: zmin / zmax stay the light's)
+				surf->scissorRect.x1 = vLight->scissorRect.x1;
+				surf->scissorRect.y1 = vLight->scissorRect.y1;
+				surf->scissorRect.x2 = vLight->scissorRect.x2;
+				surf->scissorRect.y2 = vLight->scissorRect.y2;
+			}
+		}
+		// (the shadow volume jobs may still write zmin / zmax of these, never x / y or the chain)
+		drawSurf_t** const shadowChains[2] = { &vLight->localShadows, &vLight->globalShadows };
+		for( int i = 0; i < 2; i++ )
+		{
+			for( drawSurf_t** link = shadowChains[i]; *link != NULL; )
+			{
+				if( ( *link )->scissorRect.IsEmpty() )
+				{
+					*link = ( *link )->nextOnLight;
+					continue;
+				}
+				link = &( *link )->nextOnLight;
+			}
+		}
+	}
+	
 	// sort the viewLights list so the largest lights come first, which will reduce
 	// the chance of GPU pipeline bubbles
 	struct sortLight_t
@@ -892,7 +958,7 @@ void R_OptimizeViewLightsList()
 	for( viewLight_t* vLight = tr.viewDef->viewLights; vLight != NULL; vLight = vLight->next )
 	{
 		sortLights[ numSortLightsFilled ].vLight = vLight;
-		sortLights[ numSortLightsFilled ].screenArea = vLight->scissorRect.GetArea();
+		sortLights[ numSortLightsFilled ].screenArea = vLight->sortArea;
 		numSortLightsFilled++;
 	}
 	

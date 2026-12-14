@@ -1416,6 +1416,49 @@ bool idRenderModelStatic::IsStaticWorldModel() const
 
 /*
 ================
+R_DeformLeavesBounds
+================
+*/
+bool R_DeformLeavesBounds( const idMaterial* shader, const idDeclSkin* skin )
+{
+	if( shader != NULL && skin != NULL )
+	{
+		shader = skin->RemapShaderBySkin( shader );
+	}
+	if( shader == NULL )
+	{
+		return false;
+	}
+	switch( shader->Deform() )
+	{
+		case DFRM_NONE:
+		case DFRM_TURB:		// the texture coordinates
+		case DFRM_EYEBALL:	// the texture coordinates of the skinned vertices
+			return false;
+		default:
+			return true;
+	}
+}
+
+/*
+================
+idRenderModelStatic::HasUnboundedDeforms
+================
+*/
+bool idRenderModelStatic::HasUnboundedDeforms( const idDeclSkin* skin ) const
+{
+	for( int i = 0; i < surfaces.Num(); i++ )
+	{
+		if( R_DeformLeavesBounds( surfaces[i].shader, skin ) )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+================
 idRenderModelStatic::IsDynamicModel
 ================
 */

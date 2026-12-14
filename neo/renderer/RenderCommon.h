@@ -449,6 +449,12 @@ struct viewLight_t
 
 	// r_shadowedLightBudget: the light lights the view without shadows this frame
 	bool					shadowBudgetRejected;
+	// R_CullShadowBoundsToView took shadow casters of it (their shadows can't reach a visible pixel): it stays a light
+	// with shadows for the back end, the multi light draws (which leave the back faces dark per pixel, not by the
+	// light tris) don't take it
+	bool					shadowCastersCulled;
+	// R_OptimizeViewLightsList: the scissor rect area the lights are sorted by (before r_useShadowSurfaceScissor)
+	int						sortArea;
 	float					shadowPriority;
 };
 
@@ -481,6 +487,16 @@ struct viewEntity_t
 
 	// an _area model of the world: identity transform, so the surfaces of all of them share one MVP
 	bool					staticWorldArea;
+
+	// R_CullViewEntities: the scissor rect of the portals cut to the projected reference bounds, where the model can be
+	// seen as far as the bounds say: the culling of its surfaces and the rects of its interactions take it. The
+	// scissorRect it draws with stays the portals' (particles and the like may leave the bounds a little).
+	idScreenRect			boundsRect;
+	// R_CullViewEntities: the reference bounds are inside the view frustum and the scissor rect of the portals,
+	// the surfaces need neither test
+	bool					surfacesInside;
+	// R_CullViewEntities: the surfaces can be culled by their bounds (screen rect, occlusion): no unbounded deforms
+	bool					surfaceCulling;
 
 	float					modelMatrix[16];		// local coords to global coords
 	float					modelViewMatrix[16];	// local coords to eye coords
@@ -782,6 +798,19 @@ struct performanceCounters_t
 	int		c_lightReferences;
 	int		c_guiSurfs;
 	int		frontEndMicroSec;	// sum of time in all RE_RenderScene's in a frame
+	
+	// culling (r_showCulling)
+	int		c_cullEntitiesRect;		// projected bounds outside the scissor rect of their portals
+	int		c_cullEntitiesHidden;	// behind the static world
+	int		c_cullSurfacesRect;
+	int		c_cullSurfacesHidden;
+	int		c_cullInteractionsRect;	// visible surfaces outside the light's scissor rect
+	int		c_cullLightsRect;		// projected bounds outside the scissor rect of their portals
+	int		c_cullLightsHidden;
+	int		c_cullShadowsRect;		// casters whose shadow region misses the light's scissor rect
+	int		c_cullShadowsHidden;
+	int		c_occluderPolys;		// occluder polygons drawn into the occlusion buffer
+	int		c_occlusionMicroSec;
 };
 
 enum vertexLayoutType_t
@@ -1587,5 +1616,6 @@ void RB_SetVertexColorParms( stageVertexColor_t svc );
 #include "RenderWorld_local.h"
 #include "GuiModel.h"
 #include "VertexCache.h"
+#include "OcclusionCulling.h"
 
 #endif /* !__TR_LOCAL_H__ */

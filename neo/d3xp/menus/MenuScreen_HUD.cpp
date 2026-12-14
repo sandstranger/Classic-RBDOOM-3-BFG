@@ -2572,7 +2572,7 @@ void idMenuScreen_HUDLocal::setCinematic(bool value)
 	if (communication != NULL) {
 		communication->SetVisible(false);
 	}
-	if (oxygen->IsVisible() == true) {
+	if (oxygen != NULL && oxygen->IsVisible()) {
 		oxygen->SetVisible(false);
 	}
 	if (flashlight != NULL) {

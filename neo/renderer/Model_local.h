@@ -29,6 +29,9 @@ If you have questions concerning this license or the applicable additional terms
 #ifndef __MODEL_LOCAL_H__
 #define __MODEL_LOCAL_H__
 
+// the material (remapped by the skin) moves the vertices of its surface beyond the surface's bounds
+bool R_DeformLeavesBounds( const idMaterial* shader, const idDeclSkin* skin );
+
 /*
 ===============================================================================
 
@@ -86,6 +89,7 @@ public:
 	virtual srfTriangles_t* 	AllocSurfaceTriangles( int numVerts, int numIndexes ) const;
 	virtual void				FreeSurfaceTriangles( srfTriangles_t* tris ) const;
 	virtual bool				IsStaticWorldModel() const;
+	virtual bool				HasUnboundedDeforms( const idDeclSkin* skin ) const;
 	virtual dynamicModel_t		IsDynamicModel() const;
 	virtual bool				IsDefaultModel() const;
 	virtual bool				IsReloadable() const;
@@ -214,6 +218,7 @@ public:
 	virtual bool				LoadBinaryModel( idFile* file, const ID_TIME_T sourceTimeStamp );
 	virtual void				WriteBinaryModel( idFile* file, ID_TIME_T* _timeStamp = NULL ) const;
 	virtual dynamicModel_t		IsDynamicModel() const;
+	virtual bool				HasUnboundedDeforms( const idDeclSkin* skin ) const;
 	virtual idBounds			Bounds( const struct renderEntity_s* ent ) const;
 	virtual void				Print() const;
 	virtual void				List() const;

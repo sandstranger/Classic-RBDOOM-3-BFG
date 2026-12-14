@@ -1460,6 +1460,25 @@ dynamicModel_t idRenderModelMD5::IsDynamicModel() const
 
 /*
 ====================
+idRenderModelMD5::HasUnboundedDeforms
+
+The materials of the meshes: the instantiated surfaces get them.
+====================
+*/
+bool idRenderModelMD5::HasUnboundedDeforms( const idDeclSkin* skin ) const
+{
+	for( int i = 0; i < meshes.Num(); i++ )
+	{
+		if( R_DeformLeavesBounds( meshes[i].shader, skin ) )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+====================
 idRenderModelMD5::NumJoints
 ====================
 */

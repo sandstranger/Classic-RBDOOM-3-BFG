@@ -3522,6 +3522,41 @@ void idMaterial::CheckForConstantRegisters()
 
 /*
 ===================
+idMaterial::IsStaticOccluder
+===================
+*/
+bool idMaterial::IsStaticOccluder() const
+{
+	if( numStages == 0 || entityGui != 0 || gui != NULL || coverage != MC_OPAQUE || deform != DFRM_NONE || hasSubview || portalSky
+			|| sort != SS_OPAQUE || cullType == CT_BACK_SIDED || TestMaterialFlag( MF_POLYGONOFFSET ) )
+	{
+		return false;
+	}
+	if( constantRegisters != NULL )
+	{
+		return true;
+	}
+	// every stage condition must be a constant that is true: a register no op writes, past the predefined ones
+	for( int i = 0; i < numStages; i++ )
+	{
+		const int reg = stages[i].conditionRegister;
+		if( reg < EXP_REG_NUM_PREDEFINED || reg >= numRegisters || expressionRegisters[reg] == 0.0f )
+		{
+			return false;
+		}
+		for( int j = 0; j < numOps; j++ )
+		{
+			if( ops[j].c == reg )
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/*
+===================
 idMaterial::ImageName
 ===================
 */

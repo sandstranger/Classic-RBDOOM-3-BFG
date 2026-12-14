@@ -258,6 +258,10 @@ public:
 	// models of the form "_area*" may have a prelight shadow model associated with it
 	virtual bool				IsStaticWorldModel() const = 0;
 	
+	// a surface material (remapped by the skin) deforms its vertices beyond the model's bounds: sprites, tubes,
+	// flares, expand, move, particles. The bounds can't cull such a model (eyeballs and turbulence stay inside).
+	virtual bool				HasUnboundedDeforms( const idDeclSkin* skin ) const = 0;
+	
 	// models parsed from inside map files or dynamically created cannot be reloaded by
 	// reloadmodels
 	virtual bool				IsReloadable() const = 0;

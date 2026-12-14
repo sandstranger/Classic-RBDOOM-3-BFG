@@ -500,6 +500,10 @@ public:
 		return ( numStages > 0 || entityGui != 0 || gui != NULL );
 	}
 	
+	// opaque at all times where it is drawn: no translucency, alpha test, deform, subview or gui, no stage that a
+	// condition may switch off (CPU occlusion culling takes its surfaces as occluders)
+	bool				IsStaticOccluder() const;
+	
 	// returns true if the material will draw any non light interaction stages
 	bool				HasAmbient() const
 	{

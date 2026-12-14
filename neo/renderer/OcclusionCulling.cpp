@@ -1,0 +1,1209 @@
+/*
+===========================================================================
+
+Doom 3 BFG Edition GPL Source Code
+Copyright (C) 1993-2012 id Software LLC, a ZeniMax Media company.
+
+This file is part of the Doom 3 BFG Edition GPL Source Code ("Doom 3 BFG Edition Source Code").
+
+Doom 3 BFG Edition Source Code is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Doom 3 BFG Edition Source Code is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with Doom 3 BFG Edition Source Code.  If not, see <http://www.gnu.org/licenses/>.
+
+===========================================================================
+*/
+
+#include "precompiled.h"
+#pragma hdrstop
+
+#include "RenderCommon.h"
+
+#include <algorithm>
+
+idCVar r_useOcclusionCulling( "r_useOcclusionCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull entities, surfaces, lights and shadow casters hidden behind the opaque static world (CPU depth buffer of the primary view, conservative)" );
+idCVar r_useScreenRectCulling( "r_useScreenRectCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull entities and surfaces whose projected bounds miss the scissor rect of the portals they are seen through, give the interactions the rect of their surface (r_useShadowSurfaceScissor then shrinks the light scissor to them)" );
+idCVar r_useShadowCasterCulling( "r_useShadowCasterCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull shadow casters whose shadow can't reach a visible pixel of the light: outside its scissor rect or hidden behind the static world" );
+idCVar r_showCulling( "r_showCulling", "0", CVAR_RENDERER | CVAR_BOOL, "print the culling counters of the primary view" );
+
+idOcclusionCulling occlusionCulling;
+
+static const float	OCC_NEAR_CLIP_SCALE = 1.01f;	// occluders are clipped a little beyond the near plane
+static const float	OCC_DEPTH_MARGIN = 0.5f;	// units a box must be behind the occluders
+static const float	OCC_DEPTH_SCALE = 0.002f;	// plus this fraction of its distance
+static const float	OCC_EDGE_EPSILON = 0.01f;	// pixels a covered pixel must be inside each occluder edge
+static const int	OCC_MAX_POLY_VERTS = 16;
+static const int	OCC_CLUSTER_POLYS = 32;
+static const float	OCC_MIN_POLY_AREA = 16.0f;	// square units: smaller polygons rarely cover a whole pixel
+static const float	OCC_PLANE_NORMAL_EPSILON = 0.99999f;
+static const float	OCC_PLANE_DIST_EPSILON = 0.01f;
+
+/*
+===============================================================================
+
+Occluder polygons of a static world model
+
+===============================================================================
+*/
+
+class idOccluderModel
+{
+public:
+	struct poly_t
+	{
+		int				firstVert;
+		int				numVerts;
+		idPlane			plane;			// normal toward the drawn side
+		bool			twoSided;
+	};
+	struct cluster_t
+	{
+		idBounds		bounds;
+		int				firstPoly;
+		int				numPolys;
+	};
+
+	const idRenderModel*	model;
+	uint32				signature;
+	idList<idVec3>		verts;
+	idList<poly_t>		polys;
+	idList<cluster_t>	clusters;
+
+	void				Build( const idRenderModel* model );
+	static uint32		Signature( const idRenderModel* model );
+};
+
+/*
+==================
+idOccluderModel::Signature
+
+Changes when the model's surfaces do (a reloaded model, another model at the same address).
+==================
+*/
+uint32 idOccluderModel::Signature( const idRenderModel* model )
+{
+	uint32 sig = ( uint32 )model->NumSurfaces() * 2654435761u;
+	for( int i = 0; i < model->NumSurfaces(); i++ )
+	{
+		const modelSurface_t* surf = model->Surface( i );
+		const uint64 tri = ( uint64 )( uintptr_t )surf->geometry;
+		const uint64 shader = ( uint64 )( uintptr_t )surf->shader;
+		sig = sig * 31u + ( uint32 )( tri ^ ( tri >> 32 ) );
+		sig = sig * 31u + ( uint32 )( shader ^ ( shader >> 32 ) );
+		if( surf->geometry != NULL )
+		{
+			sig = sig * 31u + ( uint32 )surf->geometry->numIndexes * 7u + ( uint32 )surf->geometry->numVerts;
+		}
+	}
+	return sig;
+}
+
+/*
+==================
+idOccluderModel::Build
+
+The triangles of the opaque surfaces (idMaterial::IsStaticOccluder), with their GPU facing: a front sided material
+is drawn where the triangle appears clockwise (GLS_CULL_FRONTSIDED culls GL_FRONT), so the drawn side is the one
+(c - a) x (b - a) points to. Triangles whose vertex normals disagree are left out. Coplanar triangles sharing an edge
+are merged greedily into convex polygons (a slightly concave merge still rasterizes inside the polygon: the edge
+half planes of a polygon only meet inside it).
+==================
+*/
+void idOccluderModel::Build( const idRenderModel* m )
+{
+	const int startTime = Sys_Microseconds();
+	model = m;
+	signature = Signature( m );
+	verts.Clear();
+	polys.Clear();
+	clusters.Clear();
+
+	struct occTri_t
+	{
+		int			v[3];
+		idVec3		normal;		// drawn side
+		float		dist;
+		float		area;
+		bool		twoSided;
+		bool		used;
+	};
+
+	idList<idVec3> pos;
+	idHashIndex posHash( 16384, 16384 );
+	idList<occTri_t> tris;
+	int numAgainstNormals = 0;
+
+	auto weld = [&]( const idVec3 & p ) -> int
+	{
+		uint32 bits[3];
+		memcpy( bits, p.ToFloatPtr(), sizeof( bits ) );
+		const int key = ( int )( bits[0] * 73856093u ^ bits[1] * 19349663u ^ bits[2] * 83492791u );
+		for( int i = posHash.First( key ); i != -1; i = posHash.Next( i ) )
+		{
+			if( pos[i] == p )
+			{
+				return i;
+			}
+		}
+		const int index = pos.Append( p );
+		posHash.Add( key, index );
+		return index;
+	};
+
+	for( int s = 0; s < m->NumSurfaces(); s++ )
+	{
+		const modelSurface_t* surf = m->Surface( s );
+		const srfTriangles_t* tri = surf->geometry;
+		if( surf->shader == NULL || !surf->shader->IsStaticOccluder() || tri == NULL || tri->verts == NULL || tri->indexes == NULL )
+		{
+			continue;
+		}
+		const bool twoSided = ( surf->shader->GetCullType() == CT_TWO_SIDED );
+		for( int j = 0; j + 2 < tri->numIndexes; j += 3 )
+		{
+			const idDrawVert& va = tri->verts[tri->indexes[j + 0]];
+			const idDrawVert& vb = tri->verts[tri->indexes[j + 1]];
+			const idDrawVert& vc = tri->verts[tri->indexes[j + 2]];
+			idVec3 normal = ( vc.xyz - va.xyz ).Cross( vb.xyz - va.xyz );
+			const float length = normal.Normalize();
+			if( length < 0.1f )
+			{
+				continue;	// degenerate
+			}
+			if( !twoSided )
+			{
+				const idVec3 vertexNormals = va.GetNormal() + vb.GetNormal() + vc.GetNormal();
+				if( vertexNormals * normal < 1.5f )
+				{
+					numAgainstNormals++;
+					continue;	// the vertex normals don't say the same: leave it out
+				}
+			}
+			occTri_t t;
+			t.v[0] = weld( va.xyz );
+			t.v[1] = weld( vb.xyz );
+			t.v[2] = weld( vc.xyz );
+			if( t.v[0] == t.v[1] || t.v[1] == t.v[2] || t.v[2] == t.v[0] )
+			{
+				continue;
+			}
+			t.normal = normal;
+			t.dist = normal * va.xyz;
+			t.area = length * 0.5f;
+			t.twoSided = twoSided;
+			t.used = false;
+			tris.Append( t );
+		}
+	}
+	if( tris.Num() == 0 )
+	{
+		return;
+	}
+	const int numTris = tris.Num();
+
+	// directed edges: the triangle with the edge v0 -> v1 in its winding
+	struct edge_t
+	{
+		int		v0, v1;
+		int		tri;
+	};
+	idList<edge_t> edges;
+	edges.SetNum( tris.Num() * 3 );
+	idHashIndex edgeHash( 16384, tris.Num() * 3 );
+	for( int i = 0; i < tris.Num(); i++ )
+	{
+		for( int k = 0; k < 3; k++ )
+		{
+			edge_t& e = edges[i * 3 + k];
+			e.v0 = tris[i].v[k];
+			e.v1 = tris[i].v[( k + 1 ) % 3];
+			e.tri = i;
+			edgeHash.Add( edgeHash.GenerateKey( e.v0, e.v1 ), i * 3 + k );
+		}
+	}
+
+	// largest triangles first: they make the polygons
+	idList<int> order;
+	order.SetNum( tris.Num() );
+	for( int i = 0; i < tris.Num(); i++ )
+	{
+		order[i] = i;
+	}
+	std::sort( order.Ptr(), order.Ptr() + order.Num(), [&]( int a, int b )
+	{
+		return tris[a].area > tris[b].area;
+	} );
+
+	int loop[OCC_MAX_POLY_VERTS];
+	for( int oi = 0; oi < order.Num(); oi++ )
+	{
+		occTri_t& start = tris[order[oi]];
+		if( start.used )
+		{
+			continue;
+		}
+		start.used = true;
+		int numLoop = 3;
+		loop[0] = start.v[0];
+		loop[1] = start.v[1];
+		loop[2] = start.v[2];
+		// the loop's winding normal: (b - a) x (c - a), the opposite of the drawn side
+		const idVec3 winding = -start.normal;
+
+		bool grown = true;
+		while( grown && numLoop < OCC_MAX_POLY_VERTS )
+		{
+			grown = false;
+			for( int i = 0; i < numLoop && !grown; i++ )
+			{
+				const int a = loop[i];
+				const int b = loop[( i + 1 ) % numLoop];
+				// the neighbour has the edge b -> a
+				for( int e = edgeHash.First( edgeHash.GenerateKey( b, a ) ); e != -1; e = edgeHash.Next( e ) )
+				{
+					if( edges[e].v0 != b || edges[e].v1 != a )
+					{
+						continue;
+					}
+					occTri_t& n = tris[edges[e].tri];
+					if( n.used || n.twoSided != start.twoSided || n.normal * start.normal < OCC_PLANE_NORMAL_EPSILON
+							|| idMath::Fabs( n.dist - start.dist ) > OCC_PLANE_DIST_EPSILON )
+					{
+						continue;
+					}
+					int q = -1;
+					for( int k = 0; k < 3; k++ )
+					{
+						if( n.v[k] != a && n.v[k] != b )
+						{
+							q = n.v[k];
+						}
+					}
+					bool inLoop = ( q == -1 );
+					for( int k = 0; k < numLoop && !inLoop; k++ )
+					{
+						inLoop = ( loop[k] == q );
+					}
+					if( inLoop )
+					{
+						continue;
+					}
+					// convex at a, q and b with q between a and b
+					const idVec3& pPrev = pos[loop[( i + numLoop - 1 ) % numLoop]];
+					const idVec3& pA = pos[a];
+					const idVec3& pQ = pos[q];
+					const idVec3& pB = pos[b];
+					const idVec3& pNext = pos[loop[( i + 2 ) % numLoop]];
+					auto convex = [&]( const idVec3 & p0, const idVec3 & p1, const idVec3 & p2 )
+					{
+						const idVec3 e0 = p1 - p0;
+						const idVec3 e1 = p2 - p1;
+						return e0.Cross( e1 ) * winding >= -1e-4f * e0.Length() * e1.Length();
+					};
+					if( !convex( pPrev, pA, pQ ) || !convex( pA, pQ, pB ) || !convex( pQ, pB, pNext ) )
+					{
+						continue;
+					}
+					for( int k = numLoop; k > i + 1; k-- )
+					{
+						loop[k] = loop[k - 1];
+					}
+					loop[i + 1] = q;
+					numLoop++;
+					n.used = true;
+					grown = true;
+					break;
+				}
+			}
+		}
+
+		// area of the polygon
+		idVec3 areaVec = vec3_zero;
+		for( int k = 1; k + 1 < numLoop; k++ )
+		{
+			areaVec += ( pos[loop[k]] - pos[loop[0]] ).Cross( pos[loop[k + 1]] - pos[loop[0]] );
+		}
+		if( areaVec.Length() * 0.5f < OCC_MIN_POLY_AREA )
+		{
+			continue;
+		}
+
+		poly_t& p = polys.Alloc();
+		p.firstVert = verts.Num();
+		p.numVerts = numLoop;
+		p.plane.SetNormal( start.normal );
+		p.plane.SetDist( start.dist );
+		p.twoSided = start.twoSided;
+		for( int k = 0; k < numLoop; k++ )
+		{
+			verts.Append( pos[loop[k]] );
+		}
+	}
+
+	// clusters of nearby polygons (Morton order of the centers) for culling them together
+	idBounds bounds;
+	bounds.Clear();
+	for( int i = 0; i < verts.Num(); i++ )
+	{
+		bounds.AddPoint( verts[i] );
+	}
+	const idVec3 size = bounds[1] - bounds[0];
+	auto spread = []( uint32 x )
+	{
+		x &= 0x3ff;
+		x = ( x | ( x << 16 ) ) & 0x030000ff;
+		x = ( x | ( x << 8 ) ) & 0x0300f00f;
+		x = ( x | ( x << 4 ) ) & 0x030c30c3;
+		x = ( x | ( x << 2 ) ) & 0x09249249;
+		return x;
+	};
+	idList<uint32> codes;
+	codes.SetNum( polys.Num() );
+	for( int i = 0; i < polys.Num(); i++ )
+	{
+		idVec3 center = vec3_zero;
+		for( int k = 0; k < polys[i].numVerts; k++ )
+		{
+			center += verts[polys[i].firstVert + k];
+		}
+		center /= ( float )polys[i].numVerts;
+		uint32 c[3];
+		for( int k = 0; k < 3; k++ )
+		{
+			c[k] = ( size[k] > 0.0f ) ? ( uint32 )idMath::ClampFloat( 0.0f, 1023.0f, ( center[k] - bounds[0][k] ) / size[k] * 1023.0f ) : 0;
+		}
+		codes[i] = spread( c[0] ) | ( spread( c[1] ) << 1 ) | ( spread( c[2] ) << 2 );
+	}
+	idList<int> polyOrder;
+	polyOrder.SetNum( polys.Num() );
+	for( int i = 0; i < polys.Num(); i++ )
+	{
+		polyOrder[i] = i;
+	}
+	std::sort( polyOrder.Ptr(), polyOrder.Ptr() + polyOrder.Num(), [&]( int a, int b )
+	{
+		return codes[a] < codes[b];
+	} );
+	idList<poly_t> sorted;
+	sorted.SetNum( polys.Num() );
+	for( int i = 0; i < polys.Num(); i++ )
+	{
+		sorted[i] = polys[polyOrder[i]];
+	}
+	polys = sorted;
+
+	for( int first = 0; first < polys.Num(); first += OCC_CLUSTER_POLYS )
+	{
+		cluster_t& c = clusters.Alloc();
+		c.firstPoly = first;
+		c.numPolys = Min( OCC_CLUSTER_POLYS, polys.Num() - first );
+		c.bounds.Clear();
+		for( int i = first; i < first + c.numPolys; i++ )
+		{
+			for( int k = 0; k < polys[i].numVerts; k++ )
+			{
+				c.bounds.AddPoint( verts[polys[i].firstVert + k] );
+			}
+		}
+	}
+
+	verts.Condense();
+	polys.Condense();
+	clusters.Condense();
+
+	if( r_showCulling.GetBool() )
+	{
+		common->Printf( "occluders of %s: %i triangles (%i left out against their vertex normals) -> %i polygons, %i clusters in %i us\n",
+						m->Name(), numTris, numAgainstNormals, polys.Num(), clusters.Num(), Sys_Microseconds() - startTime );
+	}
+}
+
+/*
+===============================================================================
+
+idOcclusionCulling
+
+===============================================================================
+*/
+
+idOcclusionCulling::idOcclusionCulling() :
+	activeView( NULL ),
+	nearW( 1.0f ),
+	width( 0 ),
+	height( 0 ),
+	blocksWide( 0 ),
+	blocksHigh( 0 ),
+	modelHash( 256, 256 )
+{
+}
+
+/*
+==================
+idOcclusionCulling::Clear
+==================
+*/
+void idOcclusionCulling::Clear()
+{
+	activeView = NULL;
+	models.DeleteContents( true );
+	modelHash.Clear();
+}
+
+/*
+==================
+idOcclusionCulling::ForgetModel
+==================
+*/
+void idOcclusionCulling::ForgetModel( const idRenderModel* model )
+{
+	const int key = modelHash.GenerateKey( ( int )( ( uintptr_t )model >> 4 ) );
+	for( int i = modelHash.First( key ); i != -1; i = modelHash.Next( i ) )
+	{
+		if( models[i]->model == model )
+		{
+			// (the slot stays, a freed model never matches it again)
+			models[i]->model = NULL;
+			models[i]->verts.Clear();
+			models[i]->polys.Clear();
+			models[i]->clusters.Clear();
+		}
+	}
+	activeView = NULL;
+}
+
+/*
+==================
+idOcclusionCulling::IsActive
+==================
+*/
+bool idOcclusionCulling::IsActive() const
+{
+	return activeView != NULL && activeView == tr.viewDef;
+}
+
+/*
+==================
+idOcclusionCulling::OccluderModelFor
+==================
+*/
+idOccluderModel* idOcclusionCulling::OccluderModelFor( const idRenderModel* model )
+{
+	const int key = modelHash.GenerateKey( ( int )( ( uintptr_t )model >> 4 ) );
+	for( int i = modelHash.First( key ); i != -1; i = modelHash.Next( i ) )
+	{
+		if( models[i]->model == model )
+		{
+			if( models[i]->signature != idOccluderModel::Signature( model ) )
+			{
+				models[i]->Build( model );
+			}
+			return models[i];
+		}
+	}
+	idOccluderModel* om = new( TAG_RENDER ) idOccluderModel;
+	om->Build( model );
+	modelHash.Add( key, models.Append( om ) );
+	return om;
+}
+
+/*
+==================
+idOcclusionCulling::BeginView
+==================
+*/
+void idOcclusionCulling::BeginView( const viewDef_t* viewDef )
+{
+	activeView = NULL;
+	if( !r_useOcclusionCulling.GetBool() || viewDef->isSubview || viewDef->isMirror || viewDef->isXraySubview
+			|| viewDef->areaNum < 0 || viewDef->renderWorld == NULL || tr.primaryRenderView.globalMaterial != NULL )
+	{
+		return;
+	}
+
+	const int startTime = Sys_Microseconds();
+
+	// the GPU clips everything closer than the near plane: occluders there are no occluders (a camera against a
+	// wall), a box reaching it counts as seen
+	nearW = viewDef->renderView.cramZNear ? ( r_znear.GetFloat() * 0.25f ) : r_znear.GetFloat();
+	nearW = Max( nearW, 0.01f );
+	const float occluderNearW = nearW * OCC_NEAR_CLIP_SCALE;
+
+	const float viewWidth = ( float )viewDef->viewport.x2 - ( float )viewDef->viewport.x1;
+	const float viewHeight = ( float )viewDef->viewport.y2 - ( float )viewDef->viewport.y1;
+	if( viewWidth < 1.0f || viewHeight < 1.0f )
+	{
+		return;
+	}
+	width = MAX_WIDTH;
+	height = idMath::Ftoi( width * viewHeight / viewWidth );
+	height = idMath::ClampInt( BLOCK_SIZE * 4, MAX_HEIGHT, ( height + BLOCK_SIZE - 1 ) & ~( BLOCK_SIZE - 1 ) );
+	blocksWide = width >> BLOCK_SHIFT;
+	blocksHigh = height >> BLOCK_SHIFT;
+	memset( depth, 0, width * height * sizeof( depth[0] ) );
+
+	const float toBufferX = ( float )width / viewWidth;
+	const float toBufferY = ( float )height / viewHeight;
+
+	for( const viewEntity_t* vEnt = viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next )
+	{
+		if( vEnt->scissorRect.IsEmpty() )
+		{
+			continue;
+		}
+		const idRenderEntityLocal* def = vEnt->entityDef;
+		const renderEntity_t& parms = def->parms;
+		if( parms.hModel == NULL || !parms.hModel->IsStaticWorldModel() || parms.hModel->IsDynamicModel() != DM_STATIC
+				|| parms.customShader != NULL || parms.customSkin != NULL || parms.weaponDepthHack || parms.modelDepthHack != 0.0f
+				|| parms.suppressSurfaceInViewID != 0 || parms.allowSurfaceInViewID != 0 )
+		{
+			continue;
+		}
+		const idOccluderModel* om = OccluderModelFor( parms.hModel );
+		if( om->polys.Num() == 0 )
+		{
+			continue;
+		}
+
+		idRenderMatrix mvp;
+		idRenderMatrix::Multiply( viewDef->worldSpace.mvp, def->modelRenderMatrix, mvp );
+		idVec3 localViewOrigin;
+		R_GlobalPointToLocal( def->modelMatrix, viewDef->renderView.vieworg, localViewOrigin );
+
+		// only where the model is seen through the portals (anything elsewhere is behind the walls around them)
+		const int rx1 = Max( 0, idMath::Ftoi( idMath::Floor( vEnt->scissorRect.x1 * toBufferX ) ) - 1 );
+		const int ry1 = Max( 0, idMath::Ftoi( idMath::Floor( vEnt->scissorRect.y1 * toBufferY ) ) - 1 );
+		const int rx2 = Min( width - 1, idMath::Ftoi( idMath::Ceil( ( vEnt->scissorRect.x2 + 1 ) * toBufferX ) ) );
+		const int ry2 = Min( height - 1, idMath::Ftoi( idMath::Ceil( ( vEnt->scissorRect.y2 + 1 ) * toBufferY ) ) );
+		if( rx1 > rx2 || ry1 > ry2 )
+		{
+			continue;
+		}
+		DrawOccluderModel( om, mvp, localViewOrigin, occluderNearW, rx1, ry1, rx2, ry2 );
+	}
+
+	BuildBlocks();
+	activeView = viewDef;
+
+	tr.pc.c_occlusionMicroSec += Sys_Microseconds() - startTime;
+}
+
+/*
+==================
+idOcclusionCulling::DrawOccluderModel
+==================
+*/
+void idOcclusionCulling::DrawOccluderModel( const idOccluderModel* om, const idRenderMatrix& mvp, const idVec3& localViewOrigin, float clipW, int rx1, int ry1, int rx2, int ry2 )
+{
+	idVec4 clip[OCC_MAX_POLY_VERTS * 2];
+	idVec4 clipped[OCC_MAX_POLY_VERTS * 2];
+	screenVert_t screen[OCC_MAX_POLY_VERTS * 2];
+
+	for( int c = 0; c < om->clusters.Num(); c++ )
+	{
+		const idOccluderModel::cluster_t& cluster = om->clusters[c];
+		if( idRenderMatrix::CullBoundsToMVP( mvp, cluster.bounds ) )
+		{
+			continue;
+		}
+		for( int pi = cluster.firstPoly; pi < cluster.firstPoly + cluster.numPolys; pi++ )
+		{
+			const idOccluderModel::poly_t& poly = om->polys[pi];
+			if( !poly.twoSided && poly.plane.Distance( localViewOrigin ) <= 0.01f )
+			{
+				continue;	// seen from behind: the GPU culls it
+			}
+			const idVec3* v = &om->verts[poly.firstVert];
+			int outside = 0x3f;
+			bool behind = false;
+			for( int k = 0; k < poly.numVerts; k++ )
+			{
+				idVec4& cv = clip[k];
+				for( int r = 0; r < 4; r++ )
+				{
+					cv[r] = mvp[r][0] * v[k].x + mvp[r][1] * v[k].y + mvp[r][2] * v[k].z + mvp[r][3];
+				}
+				int bits = 0;
+				bits |= ( cv.x > -cv.w ) ? 0 : 1;
+				bits |= ( cv.x < cv.w ) ? 0 : 2;
+				bits |= ( cv.y > -cv.w ) ? 0 : 4;
+				bits |= ( cv.y < cv.w ) ? 0 : 8;
+				bits |= ( cv.w >= clipW ) ? 0 : 16;
+				outside &= bits;
+				behind |= ( cv.w < clipW );
+			}
+			if( outside != 0 )
+			{
+				continue;	// all corners outside one plane
+			}
+
+			// clip to w >= clipW
+			const idVec4* in = clip;
+			int numIn = poly.numVerts;
+			if( behind )
+			{
+				int numOut = 0;
+				for( int k = 0; k < numIn; k++ )
+				{
+					const idVec4& a = in[k];
+					const idVec4& b = in[( k + 1 ) % numIn];
+					const float da = a.w - clipW;
+					const float db = b.w - clipW;
+					if( da >= 0.0f )
+					{
+						clipped[numOut++] = a;
+					}
+					if( ( da >= 0.0f ) != ( db >= 0.0f ) )
+					{
+						const float f = da / ( da - db );
+						clipped[numOut] = a + ( b - a ) * f;
+						clipped[numOut].w = clipW;
+						numOut++;
+					}
+				}
+				if( numOut < 3 )
+				{
+					continue;
+				}
+				in = clipped;
+				numIn = numOut;
+			}
+
+			for( int k = 0; k < numIn; k++ )
+			{
+				const float invW = 1.0f / in[k].w;
+				screen[k].x = ( in[k].x * invW * 0.5f + 0.5f ) * width;
+				screen[k].y = ( in[k].y * invW * 0.5f + 0.5f ) * height;
+				screen[k].d = invW;
+			}
+			DrawPolygon( screen, numIn, rx1, ry1, rx2, ry2 );
+		}
+	}
+}
+
+/*
+==================
+idOcclusionCulling::DrawPolygon
+
+Writes the pixels the convex polygon covers completely, each with the smallest 1/w the polygon has in it.
+==================
+*/
+void idOcclusionCulling::DrawPolygon( const screenVert_t* v, int numVerts, int rx1, int ry1, int rx2, int ry2 )
+{
+	float minX = v[0].x, maxX = v[0].x, minY = v[0].y, maxY = v[0].y, maxD = v[0].d;
+	double area2 = 0.0;
+	for( int k = 0; k < numVerts; k++ )
+	{
+		const screenVert_t& a = v[k];
+		const screenVert_t& b = v[( k + 1 ) % numVerts];
+		minX = Min( minX, a.x );
+		maxX = Max( maxX, a.x );
+		minY = Min( minY, a.y );
+		maxY = Max( maxY, a.y );
+		maxD = Max( maxD, a.d );
+		area2 += ( double )a.x * b.y - ( double )b.x * a.y;
+	}
+	if( maxX - minX < 1.0f || maxY - minY < 1.0f || idMath::Fabs( ( float )area2 ) < 2.0f )
+	{
+		return;		// covers no whole pixel
+	}
+	const int y0 = Max( ry1, ( int )floorf( minY ) );
+	const int y1 = Min( ry2, ( int )ceilf( maxY ) - 1 );
+	const int x0 = Max( rx1, ( int )floorf( minX ) );
+	const int x1 = Min( rx2, ( int )ceilf( maxX ) - 1 );
+	if( y0 > y1 || x0 > x1 )
+	{
+		return;
+	}
+
+	// normalized edge functions, positive inside
+	const double orientation = ( area2 > 0.0 ) ? 1.0 : -1.0;
+	double ea[OCC_MAX_POLY_VERTS * 2], eb[OCC_MAX_POLY_VERTS * 2], ec[OCC_MAX_POLY_VERTS * 2];
+	int numEdges = 0;
+	for( int k = 0; k < numVerts; k++ )
+	{
+		const screenVert_t& a = v[k];
+		const screenVert_t& b = v[( k + 1 ) % numVerts];
+		const double dx = ( double )b.x - a.x;
+		const double dy = ( double )b.y - a.y;
+		const double length = sqrt( dx * dx + dy * dy );
+		if( length < 1e-6 )
+		{
+			continue;
+		}
+		ea[numEdges] = -dy * orientation / length;
+		eb[numEdges] = dx * orientation / length;
+		ec[numEdges] = -( ea[numEdges] * a.x + eb[numEdges] * a.y );
+		numEdges++;
+	}
+
+	// 1/w over the screen: the plane through three vertices spanning a large triangle (the farthest vertex from the
+	// first one, then the one farthest from the line between them)
+	const int i0 = 0;
+	int i1 = 1;
+	double best = -1.0;
+	for( int k = 1; k < numVerts; k++ )
+	{
+		const double dx = ( double )v[k].x - v[i0].x, dy = ( double )v[k].y - v[i0].y;
+		if( dx * dx + dy * dy > best )
+		{
+			best = dx * dx + dy * dy;
+			i1 = k;
+		}
+	}
+	int i2 = ( i1 == 1 ) ? 2 : 1;
+	best = -1.0;
+	for( int k = 1; k < numVerts; k++ )
+	{
+		if( k == i1 )
+		{
+			continue;
+		}
+		const double t = fabs( ( ( double )v[i1].x - v[i0].x ) * ( ( double )v[k].y - v[i0].y ) - ( ( double )v[k].x - v[i0].x ) * ( ( double )v[i1].y - v[i0].y ) );
+		if( t > best )
+		{
+			best = t;
+			i2 = k;
+		}
+	}
+	const double ax = v[i1].x - v[i0].x, ay = v[i1].y - v[i0].y, ad = v[i1].d - v[i0].d;
+	const double bx = v[i2].x - v[i0].x, by = v[i2].y - v[i0].y, bd = v[i2].d - v[i0].d;
+	const double det = ax * by - bx * ay;
+	if( idMath::Fabs( ( float )det ) < 0.5f )
+	{
+		return;
+	}
+	const double planeA = ( ad * by - bd * ay ) / det;
+	const double planeB = ( ax * bd - bx * ad ) / det;
+	const double planeC = v[i0].d - planeA * v[i0].x - planeB * v[i0].y;
+	// the corner of a pixel with the smallest 1/w
+	const double cornerX = ( planeA < 0.0 ) ? 1.0 : 0.0;
+	const double cornerY = ( planeB < 0.0 ) ? 1.0 : 0.0;
+
+	for( int y = y0; y <= y1; y++ )
+	{
+		double lo = x0, hi = x1;
+		for( int e = 0; e < numEdges && lo <= hi; e++ )
+		{
+			// the pixel's worst corner for this edge must be inside it
+			const double k = eb[e] * ( y + ( ( eb[e] < 0.0 ) ? 1.0 : 0.0 ) ) + ec[e] - OCC_EDGE_EPSILON;
+			if( ea[e] > 1e-9 )
+			{
+				lo = Max( lo, ceil( -k / ea[e] ) );
+			}
+			else if( ea[e] < -1e-9 )
+			{
+				hi = Min( hi, floor( -k / ea[e] ) - 1.0 );
+			}
+			else if( k < 0.0 )
+			{
+				hi = lo - 1.0;
+			}
+		}
+		if( lo > hi )
+		{
+			continue;
+		}
+		float* row = &depth[y * width];
+		const double rowD = planeB * ( y + cornerY ) + planeC;
+		for( int x = ( int )lo; x <= ( int )hi; x++ )
+		{
+			float d = ( float )( planeA * ( x + cornerX ) + rowD );
+			d = Min( d, maxD );
+			if( d > row[x] )
+			{
+				row[x] = d;
+			}
+		}
+	}
+	tr.pc.c_occluderPolys++;
+}
+
+/*
+==================
+idOcclusionCulling::BuildBlocks
+==================
+*/
+void idOcclusionCulling::BuildBlocks()
+{
+	for( int by = 0; by < blocksHigh; by++ )
+	{
+		for( int bx = 0; bx < blocksWide; bx++ )
+		{
+			float m = depth[( by * BLOCK_SIZE ) * width + bx * BLOCK_SIZE];
+			for( int y = 0; y < BLOCK_SIZE; y++ )
+			{
+				const float* row = &depth[( by * BLOCK_SIZE + y ) * width + bx * BLOCK_SIZE];
+				for( int x = 0; x < BLOCK_SIZE; x++ )
+				{
+					m = Min( m, row[x] );
+				}
+			}
+			blockDepth[by * blocksWide + bx] = m;
+		}
+	}
+}
+
+/*
+==================
+idOcclusionCulling::RectHidden
+
+Every pixel of the rect holds an occluder nearer than nearestW (with the margin).
+==================
+*/
+bool idOcclusionCulling::RectHidden( int x1, int y1, int x2, int y2, float nearestW ) const
+{
+	const float limitW = nearestW - ( OCC_DEPTH_MARGIN + OCC_DEPTH_SCALE * nearestW );
+	if( limitW < nearW )
+	{
+		return false;
+	}
+	const float limitD = 1.0f / limitW;
+	for( int by = y1 >> BLOCK_SHIFT; by <= ( y2 >> BLOCK_SHIFT ); by++ )
+	{
+		for( int bx = x1 >> BLOCK_SHIFT; bx <= ( x2 >> BLOCK_SHIFT ); bx++ )
+		{
+			if( blockDepth[by * blocksWide + bx] > limitD )
+			{
+				continue;	// all of the block is nearer
+			}
+			const int px1 = Max( x1, bx << BLOCK_SHIFT );
+			const int px2 = Min( x2, ( bx << BLOCK_SHIFT ) + BLOCK_SIZE - 1 );
+			const int py1 = Max( y1, by << BLOCK_SHIFT );
+			const int py2 = Min( y2, ( by << BLOCK_SHIFT ) + BLOCK_SIZE - 1 );
+			for( int y = py1; y <= py2; y++ )
+			{
+				const float* row = &depth[y * width];
+				for( int x = px1; x <= px2; x++ )
+				{
+					if( row[x] <= limitD )
+					{
+						return false;
+					}
+				}
+			}
+		}
+	}
+	return true;
+}
+
+/*
+==================
+idOcclusionCulling::BoxHidden
+==================
+*/
+bool idOcclusionCulling::BoxHidden( const idRenderMatrix& mvp, const idBounds& bounds ) const
+{
+	if( !IsActive() || bounds.IsCleared() )
+	{
+		return false;
+	}
+	idVec3 corners[8];
+	bounds.ToPoints( corners );
+
+	float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
+	float nearestW = 1e30f;
+	for( int k = 0; k < 8; k++ )
+	{
+		const idVec3& p = corners[k];
+		const float cx = mvp[0][0] * p.x + mvp[0][1] * p.y + mvp[0][2] * p.z + mvp[0][3];
+		const float cy = mvp[1][0] * p.x + mvp[1][1] * p.y + mvp[1][2] * p.z + mvp[1][3];
+		const float cw = mvp[3][0] * p.x + mvp[3][1] * p.y + mvp[3][2] * p.z + mvp[3][3];
+		if( cw < nearW )
+		{
+			return false;	// reaches the eye
+		}
+		const float invW = 1.0f / cw;
+		const float x = ( cx * invW * 0.5f + 0.5f ) * width;
+		const float y = ( cy * invW * 0.5f + 0.5f ) * height;
+		minX = Min( minX, x );
+		maxX = Max( maxX, x );
+		minY = Min( minY, y );
+		maxY = Max( maxY, y );
+		nearestW = Min( nearestW, cw );
+	}
+	// the pixels the projection touches
+	const int x1 = Max( 0, ( int )floorf( minX ) );
+	const int x2 = Min( width - 1, ( int )ceilf( maxX ) - 1 );
+	const int y1 = Max( 0, ( int )floorf( minY ) );
+	const int y2 = Min( height - 1, ( int )ceilf( maxY ) - 1 );
+	if( x1 > x2 || y1 > y2 )
+	{
+		return false;	// off the view: not this test's business
+	}
+	return RectHidden( x1, y1, x2, y2, nearestW );
+}
+
+/*
+==================
+idOcclusionCulling::PointsHidden
+==================
+*/
+bool idOcclusionCulling::PointsHidden( const idVec3* points, int numPoints ) const
+{
+	if( !IsActive() || numPoints <= 0 )
+	{
+		return false;
+	}
+	const idRenderMatrix& mvp = activeView->worldSpace.mvp;
+	float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
+	float nearestW = 1e30f;
+	for( int k = 0; k < numPoints; k++ )
+	{
+		const idVec3& p = points[k];
+		const float cx = mvp[0][0] * p.x + mvp[0][1] * p.y + mvp[0][2] * p.z + mvp[0][3];
+		const float cy = mvp[1][0] * p.x + mvp[1][1] * p.y + mvp[1][2] * p.z + mvp[1][3];
+		const float cw = mvp[3][0] * p.x + mvp[3][1] * p.y + mvp[3][2] * p.z + mvp[3][3];
+		if( cw < nearW )
+		{
+			return false;
+		}
+		const float invW = 1.0f / cw;
+		const float x = ( cx * invW * 0.5f + 0.5f ) * width;
+		const float y = ( cy * invW * 0.5f + 0.5f ) * height;
+		minX = Min( minX, x );
+		maxX = Max( maxX, x );
+		minY = Min( minY, y );
+		maxY = Max( maxY, y );
+		nearestW = Min( nearestW, cw );
+	}
+	const int x1 = Max( 0, ( int )floorf( minX ) );
+	const int x2 = Min( width - 1, ( int )ceilf( maxX ) - 1 );
+	const int y1 = Max( 0, ( int )floorf( minY ) );
+	const int y2 = Min( height - 1, ( int )ceilf( maxY ) - 1 );
+	if( x1 > x2 || y1 > y2 )
+	{
+		return false;
+	}
+	return RectHidden( x1, y1, x2, y2, nearestW );
+}
+
+/*
+===============================================================================
+
+Front end culling
+
+===============================================================================
+*/
+
+/*
+==================
+R_ScreenRectForBounds
+==================
+*/
+bool R_ScreenRectForBounds( const idRenderMatrix& mvp, const idBounds& bounds, idScreenRect& rect )
+{
+	const viewDef_t* viewDef = tr.viewDef;
+	const float screenWidth = ( float )viewDef->viewport.x2 - ( float )viewDef->viewport.x1;
+	const float screenHeight = ( float )viewDef->viewport.y2 - ( float )viewDef->viewport.y1;
+
+	// all corners in front of the eye: the projection is the hull of the projected corners, clamped to the view (it
+	// may be a little larger than the fully clipped bounds, never smaller)
+	idVec3 corners[8];
+	bounds.ToPoints( corners );
+	float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
+	bool inFront = true;
+	for( int k = 0; k < 8 && inFront; k++ )
+	{
+		const idVec3& p = corners[k];
+		const float cx = mvp[0][0] * p.x + mvp[0][1] * p.y + mvp[0][2] * p.z + mvp[0][3];
+		const float cy = mvp[1][0] * p.x + mvp[1][1] * p.y + mvp[1][2] * p.z + mvp[1][3];
+		const float cw = mvp[3][0] * p.x + mvp[3][1] * p.y + mvp[3][2] * p.z + mvp[3][3];
+		if( cw < 0.1f )
+		{
+			inFront = false;
+			break;
+		}
+		const float invW = 1.0f / cw;
+		minX = Min( minX, cx * invW );
+		maxX = Max( maxX, cx * invW );
+		minY = Min( minY, cy * invW );
+		maxY = Max( maxY, cy * invW );
+	}
+	if( inFront )
+	{
+		if( minX >= 1.0f || maxX <= -1.0f || minY >= 1.0f || maxY <= -1.0f )
+		{
+			return false;	// outside a side of the frustum
+		}
+		minX = Max( minX, -1.0f );
+		maxX = Min( maxX, 1.0f );
+		minY = Max( minY, -1.0f );
+		maxY = Min( maxY, 1.0f );
+		rect.x1 = idMath::Ftoi( ( minX * 0.5f + 0.5f ) * screenWidth );
+		rect.x2 = idMath::Ftoi( ( maxX * 0.5f + 0.5f ) * screenWidth );
+		rect.y1 = idMath::Ftoi( ( minY * 0.5f + 0.5f ) * screenHeight );
+		rect.y2 = idMath::Ftoi( ( maxY * 0.5f + 0.5f ) * screenHeight );
+		rect.zmin = 0.0f;
+		rect.zmax = 1.0f;
+		rect.Expand();
+		return true;
+	}
+
+	idBounds projected;
+	idRenderMatrix::ProjectedFullyClippedBounds( projected, mvp, bounds );
+	if( projected[0][2] >= projected[1][2] )
+	{
+		return false;
+	}
+	rect.x1 = idMath::Ftoi( projected[0][0] * screenWidth );
+	rect.x2 = idMath::Ftoi( projected[1][0] * screenWidth );
+	rect.y1 = idMath::Ftoi( projected[0][1] * screenHeight );
+	rect.y2 = idMath::Ftoi( projected[1][1] * screenHeight );
+	rect.zmin = projected[0][2];
+	rect.zmax = projected[1][2];
+	rect.Expand();
+	return true;
+}
+
+/*
+==================
+R_BoundsInsideFrustum
+
+All corners inside the clip volume (the planes CullBoundsToMVP tests).
+==================
+*/
+static bool R_BoundsInsideFrustum( const idRenderMatrix& mvp, const idBounds& bounds )
+{
+	idVec3 corners[8];
+	bounds.ToPoints( corners );
+	for( int k = 0; k < 8; k++ )
+	{
+		const idVec3& p = corners[k];
+		idVec4 c;
+		for( int r = 0; r < 4; r++ )
+		{
+			c[r] = mvp[r][0] * p.x + mvp[r][1] * p.y + mvp[r][2] * p.z + mvp[r][3];
+		}
+#if defined( CLIP_SPACE_D3D )
+		const float minZ = 0.0f;
+#else
+		const float minZ = -c.w;
+#endif
+		if( !( c.x > -c.w && c.x < c.w && c.y > -c.w && c.y < c.w && c.z > minZ && c.z < c.w ) )
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+==================
+R_CullViewEntities
+==================
+*/
+void R_CullViewEntities()
+{
+	viewDef_t* viewDef = tr.viewDef;
+
+	// the occluders: the static world models seen through the portals
+	occlusionCulling.BeginView( viewDef );
+
+	const bool rectCulling = r_useScreenRectCulling.GetBool();
+	const bool occlusion = occlusionCulling.IsActive();
+	if( !rectCulling && !occlusion )
+	{
+		return;
+	}
+
+	for( viewEntity_t* vEnt = viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next )
+	{
+		if( vEnt->scissorRect.IsEmpty() )
+		{
+			continue;
+		}
+		const idRenderEntityLocal* def = vEnt->entityDef;
+		const renderEntity_t& parms = def->parms;
+		if( parms.hModel == NULL || parms.weaponDepthHack || parms.modelDepthHack != 0.0f )
+		{
+			continue;
+		}
+		// sprites, particles, expand...: the surfaces can leave the bounds
+		if( ( parms.customShader != NULL && parms.customShader->Deform() != DFRM_NONE ) || parms.hModel->HasUnboundedDeforms( parms.customSkin ) )
+		{
+			continue;
+		}
+
+		idRenderMatrix mvp;
+		idRenderMatrix::Multiply( viewDef->worldSpace.mvp, def->modelRenderMatrix, mvp );
+		const idBounds& bounds = def->localReferenceBounds;
+
+		vEnt->boundsRect = vEnt->scissorRect;
+		if( rectCulling )
+		{
+			idScreenRect rect;
+			if( !R_ScreenRectForBounds( mvp, bounds, rect ) )
+			{
+				vEnt->scissorRect.Clear();
+				tr.pc.c_cullEntitiesRect++;
+				continue;
+			}
+			vEnt->boundsRect.Intersect( rect );
+			if( vEnt->boundsRect.IsEmpty() )
+			{
+				vEnt->scissorRect.Clear();
+				tr.pc.c_cullEntitiesRect++;
+				continue;
+			}
+			// the whole model inside the frustum and the portals: its surfaces need neither test
+			const idScreenRect& portalRect = vEnt->scissorRect;
+			vEnt->surfacesInside = ( rect.x1 >= portalRect.x1 && rect.x2 <= portalRect.x2 && rect.y1 >= portalRect.y1 && rect.y2 <= portalRect.y2 )
+								   && R_BoundsInsideFrustum( mvp, bounds );
+		}
+
+		if( occlusion && occlusionCulling.BoxHidden( mvp, bounds ) )
+		{
+			vEnt->scissorRect.Clear();
+			vEnt->surfacesInside = false;
+			tr.pc.c_cullEntitiesHidden++;
+			continue;
+		}
+
+		vEnt->surfaceCulling = true;
+	}
+}
+
+/*
+==================
+R_CullShadowBoundsToView
+==================
+*/
+bool R_CullShadowBoundsToView( const idBounds& shadowBounds, viewLight_t* vLight )
+{
+	const idRenderMatrix& mvp = tr.viewDef->worldSpace.mvp;
+	idScreenRect rect;
+	bool culled = false;
+	if( !R_ScreenRectForBounds( mvp, shadowBounds, rect ) )
+	{
+		tr.pc.c_cullShadowsRect++;
+		culled = true;
+	}
+	else
+	{
+		rect.Intersect( vLight->scissorRect );
+		if( rect.IsEmpty() )
+		{
+			tr.pc.c_cullShadowsRect++;
+			culled = true;
+		}
+		else if( occlusionCulling.BoxHidden( mvp, shadowBounds ) )
+		{
+			tr.pc.c_cullShadowsHidden++;
+			culled = true;
+		}
+	}
+	if( culled )
+	{
+		// (parallel jobs may set it together: they all write true)
+		vLight->shadowCastersCulled = true;
+	}
+	return culled;
+}

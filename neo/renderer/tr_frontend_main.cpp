@@ -509,6 +509,10 @@ void R_RenderView( viewDef_t* parms )
 	// wait for any shadow volume jobs from the previous frame to finish
 	tr.frontEndJobList->Wait();
 	
+	// tighten the scissor rects of the visible entities to their projected bounds, cull those outside them or behind
+	// the static world (occlusion buffer of the primary view)
+	R_CullViewEntities();
+	
 	// make sure that interactions exist for all light / entity combinations that are visible
 	// add any pre-generated light shadows, and calculate the light shader values
 	R_AddLights();
@@ -543,6 +547,14 @@ void R_RenderView( viewDef_t* parms )
 	
 	// add the rendering commands for this viewDef
 	R_AddDrawViewCmd( parms, false );
+	
+	if( r_showCulling.GetBool() && !parms->isSubview )
+	{
+		const performanceCounters_t& pc = tr.pc;
+		common->Printf( "culled: entities %i rect %i hidden, surfaces %i rect %i hidden, interactions %i rect, lights %i rect %i hidden, shadows %i rect %i hidden | occluders %i polys %i us\n",
+						pc.c_cullEntitiesRect, pc.c_cullEntitiesHidden, pc.c_cullSurfacesRect, pc.c_cullSurfacesHidden, pc.c_cullInteractionsRect,
+						pc.c_cullLightsRect, pc.c_cullLightsHidden, pc.c_cullShadowsRect, pc.c_cullShadowsHidden, pc.c_occluderPolys, pc.c_occlusionMicroSec );
+	}
 	
 	// restore view in case we are a subview
 	tr.viewDef = oldView;

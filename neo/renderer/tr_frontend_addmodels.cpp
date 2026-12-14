@@ -812,8 +812,40 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 		// view frustum culling for the precise surface bounds, which is tighter
 		// than the entire entity reference bounds
 		// If the entire model wasn't visible, there is no need to check the
-		// individual surfaces.
-		const bool surfaceDirectlyVisible = modelIsVisible && !idRenderMatrix::CullBoundsToMVP( vEntity->mvp, tri->bounds );
+		// individual surfaces. Neither when all of it is inside the view and its portals (R_CullViewEntities).
+		// The surfaces of a model with several are also culled by the scissor rect of the model (the portals it is
+		// seen through) and the occlusion buffer: surfaceRect is where the surface is seen, its interactions take it.
+		bool surfaceDirectlyVisible = modelIsVisible;
+		idScreenRect surfaceRect = vEntity->surfaceCulling ? vEntity->boundsRect : vEntity->scissorRect;
+		if( surfaceDirectlyVisible && !vEntity->surfacesInside )
+		{
+			surfaceDirectlyVisible = !idRenderMatrix::CullBoundsToMVP( vEntity->mvp, tri->bounds );
+		}
+		if( surfaceDirectlyVisible && vEntity->surfaceCulling && model->NumSurfaces() > 1 && shader->Deform() == DFRM_NONE && tri->staticModelWithJoints == NULL )
+		{
+			if( !vEntity->surfacesInside && r_useScreenRectCulling.GetBool() )
+			{
+				idScreenRect rect;
+				if( R_ScreenRectForBounds( vEntity->mvp, tri->bounds, rect ) )
+				{
+					surfaceRect.Intersect( rect );
+				}
+				else
+				{
+					surfaceRect.Clear();
+				}
+				if( surfaceRect.IsEmpty() )
+				{
+					surfaceDirectlyVisible = false;
+					tr.pc.c_cullSurfacesRect++;
+				}
+			}
+			if( surfaceDirectlyVisible && occlusionCulling.BoxHidden( vEntity->mvp, tri->bounds ) )
+			{
+				surfaceDirectlyVisible = false;
+				tr.pc.c_cullSurfacesHidden++;
+			}
+		}
 		
 		// RB: added check wether GPU skinning is available at all
 		const bool gpuSkinned = ( tri->staticModelWithJoints != NULL && r_useGPUSkinning.GetBool() && glConfig.gpuSkinningAvailable );
@@ -958,7 +990,19 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 			
 			dynamicShadowVolumeParms_t* dynamicShadowParms = NULL;
 			
-			if( addInteractions && surfaceDirectlyVisible && shader->ReceivesLighting() )
+			// the part of the light's scissor rect the surface is seen in: nothing to light when it's empty, the union
+			// of these shrinks the light's rect (R_OptimizeViewLightsList, r_useShadowSurfaceScissor)
+			idScreenRect interactionRect = vLight->scissorRect;
+			if( r_useScreenRectCulling.GetBool() )
+			{
+				interactionRect.Intersect( surfaceRect );
+				if( interactionRect.IsEmpty() && addInteractions && surfaceDirectlyVisible && shader->ReceivesLighting() )
+				{
+					tr.pc.c_cullInteractionsRect++;
+				}
+			}
+			
+			if( addInteractions && surfaceDirectlyVisible && shader->ReceivesLighting() && !interactionRect.IsEmpty() )
 			{
 				// static interactions can commonly find that no triangles from a surface
 				// contact the light, even when the total model does
@@ -1061,7 +1105,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 						lightDrawSurf->space = vEntity;
 						lightDrawSurf->material = shader;
 						lightDrawSurf->extraGLState = 0;
-						lightDrawSurf->scissorRect = vLight->scissorRect; // interactionScissor;
+						lightDrawSurf->scissorRect = interactionRect;
 						lightDrawSurf->sort = 0.0f;
 						lightDrawSurf->renderZFail = 0;
 						lightDrawSurf->shaderRegisters = shaderRegisters;
@@ -1179,6 +1223,22 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 			if( entityDef->parms.suppressShadowInLightID && entityDef->parms.suppressShadowInLightID == lightDef->parms.lightId )
 			{
 				continue;
+			}
+			
+			// No shadow if it can't reach a visible pixel of the light: the region it can fall into is outside the
+			// light's scissor rect or behind the static world (shadow volumes and shadow maps alike)
+			if( r_useShadowCasterCulling.GetBool() && !vLight->parallel && !renderEntity->weaponDepthHack && renderEntity->modelDepthHack == 0.0f )
+			{
+				// skeletal models have difficult to compute bounds for surfaces, so use the whole entity
+				const idBounds& casterBounds = tri->staticModelWithJoints ? entityDef->localReferenceBounds : tri->bounds;
+				idBounds globalCasterBounds;
+				globalCasterBounds.FromTransformedBounds( casterBounds, renderEntity->origin, renderEntity->axis );
+				idBounds shadowBounds;
+				R_ShadowBounds( globalCasterBounds, lightDef->globalLightBounds, lightDef->globalLightOrigin, shadowBounds );
+				if( R_CullShadowBoundsToView( shadowBounds, vLight ) )
+				{
+					continue;
+				}
 			}
 			
 			

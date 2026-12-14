@@ -1135,8 +1135,9 @@ static bool R_GPUInstanceable( const drawSurf_t* surf, bool allowPerforated = fa
 // depthPass: the depth pre-pass, which sets no scissor, sort or extra state of a surface, and draws an opaque one with
 // the depth program alone: the instances there need the same triangles only (and an alpha tested one the same
 // material state), not the same scissor (the entities of other portal areas), material or registers
+// scissorUnused: a pass that sets no scissor of a surface (the ambient pass, the motion blur mask)
 static bool R_CanBatchGPUInstances( const drawSurf_t* first, const drawSurf_t* candidate,
-		bool requireSameSort = true, bool allowPerforated = false, bool depthPass = false )
+		bool requireSameSort = true, bool allowPerforated = false, bool depthPass = false, bool scissorUnused = false )
 {
 	const bool anyMaterial = depthPass && first->material != NULL && first->material->Coverage() == MC_OPAQUE;
 
@@ -1153,7 +1154,7 @@ static bool R_CanBatchGPUInstances( const drawSurf_t* first, const drawSurf_t* c
 		|| ( anyMaterial && candidate->material->Coverage() != MC_OPAQUE )
 		|| ( !depthPass && requireSameSort && first->sort != candidate->sort )
 		|| ( !depthPass && first->extraGLState != candidate->extraGLState )
-		|| ( !depthPass && !first->scissorRect.Equals( candidate->scissorRect ) )
+		|| ( !depthPass && !scissorUnused && !first->scissorRect.Equals( candidate->scissorRect ) )
 		|| first->space->weaponDepthHack != candidate->space->weaponDepthHack
 		|| first->space->modelDepthHack != candidate->space->modelDepthHack
 		|| first->ambientCache != candidate->ambientCache || first->indexCache != candidate->indexCache
@@ -1284,7 +1285,7 @@ static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int nu
 	}
 }
 
-static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int firstIndex, const idVec3& viewOrigin, bool* consumed, const int* chains, gpuInstanceData_t* instances, bool allowPerforated = false, const drawSurf_t** instanceSurfs = NULL, bool depthPass = false )
+static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int firstIndex, const idVec3& viewOrigin, bool* consumed, const int* chains, gpuInstanceData_t* instances, bool allowPerforated = false, const drawSurf_t** instanceSurfs = NULL, bool depthPass = false, bool scissorUnused = false )
 {
 	if( glConfig.glVersion < 3.2f || !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs ) return 1;
 	const drawSurf_t* first = drawSurfs[firstIndex];
@@ -1306,7 +1307,7 @@ static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numD
 		{
 			continue;
 		}
-		if( !R_CanBatchGPUInstances( first, candidate, true, allowPerforated, depthPass ) )
+		if( !R_CanBatchGPUInstances( first, candidate, true, allowPerforated, depthPass, scissorUnused ) )
 		{
 			continue;
 		}
@@ -3773,7 +3774,8 @@ void idRenderBackend::AmbientPass( const drawSurf_t* const* drawSurfs, int numDr
 		gpuInstanceData_t gpuInstances[MAX_GPU_INSTANCES_PER_DRAW];
 		if( glConfig.glVersion >= 3.2f )
 		{
-			gpuInstanceCount = R_BuildGPUInstanceBatch( drawSurfs, numDrawSurfs, i, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, surfaceMaterial->Coverage() == MC_PERFORATED );
+			// the ambient pass sets no scissor of a surface: the entities of other portal areas batch too
+			gpuInstanceCount = R_BuildGPUInstanceBatch( drawSurfs, numDrawSurfs, i, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, surfaceMaterial->Coverage() == MC_PERFORATED, NULL, false, true );
 			if( gpuInstanceCount > 1 )
 			{
 				gpuInstanceData = gpuInstances;
@@ -11562,8 +11564,9 @@ void idRenderBackend::MotionBlur()
 #if defined(ANDROID) && !defined(USE_VULKAN)
 		if( glConfig.glVersion >= 3.2f )
 		{
+			// the mask sets no scissor of a surface: the entities of other portal areas batch too
 			const int instanceCount = R_BuildGPUInstanceBatch( motionBlurBatchSurfs, numMotionBlurSurfs,
-					surfNum, viewDef->renderView.vieworg, motionBlurConsumed, motionBlurChains, motionBlurInstances );
+					surfNum, viewDef->renderView.vieworg, motionBlurConsumed, motionBlurChains, motionBlurInstances, false, NULL, false, true );
 			if( instanceCount > 1 )
 			{
 				motionBlurInstanceCount = instanceCount;

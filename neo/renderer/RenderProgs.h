@@ -775,6 +775,15 @@ public:
 	{
 		return EngineProgramReady( BUILTIN_TILE_CASTERS ) && EngineProgramReady( BUILTIN_TILE_CASTERS_ALPHATEST );
 	}
+	// many stencil volumes of a light in one draw, see idRenderBackend::DrawStencilShadowBatch
+	void	BindShader_ShadowBatch()
+	{
+		BindShader_Builtin( BUILTIN_SHADOW_BATCH );
+	}
+	bool	ShadowBatchShaderReady() const
+	{
+		return EngineProgramReady( BUILTIN_SHADOW_BATCH );
+	}
 	// the tile SSAO, see idRenderBackend::TileSSAOPrepass
 	void	BindShader_TileSSAO()
 	{
@@ -988,6 +997,7 @@ private:
 		BUILTIN_TILE_SSAO,
 		BUILTIN_TILE_SSAO_BLUR,
 		BUILTIN_TILE_SSAO_APPLY,
+		BUILTIN_SHADOW_BATCH,
 #endif
 
 		MAX_BUILTINS

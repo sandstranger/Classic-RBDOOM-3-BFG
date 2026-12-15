@@ -221,7 +221,8 @@ static const char* const forwardLightsCommon =
 	"\n"
 	"	vec3 color = ( diffuseColor + specularColor ) * lambert * lightColor;\n"
 	"#if defined( LB_SHADOWS )\n"
-	"	if( type >= 2.0 )\n"
+	// a pixel the slot leaves black takes no taps: zero times its shadow (LB_Shadow reads level 0 explicitly)
+	"	if( type >= 2.0 && any( notEqual( color, vec3( 0.0 ) ) ) )\n"
 	"	{\n"
 	"		color *= LB_Shadow( b, type, position, viewDepth, toLight );\n"
 	"	}\n"
@@ -636,6 +637,58 @@ static const char* const tileCasterFragmentShader =
 /*
 ================================================================================================
 
+STENCIL VOLUME BATCHES
+
+Up to SB_VOLUMES stencil volumes of a light in one draw (idRenderBackend::DrawStencilShadowBatch): their
+shadow vertexes share a buffer, so nothing changes between their draws and the multi draw indirect queue
+takes them as one. lightbatch_ubo holds each volume's local light origin and MVP rows (shadow.vs's
+rpLocalLightOrigin and rpMVPmatrix*), then the volumes' first vertexes in the buffer, ascending, four a
+vec4 (the unused ones past every vertex). A vertex's volume is the last whose first vertex is at most
+gl_VertexID (each draw's base vertex is its volume's first vertex). The position is shadow.vs's word for
+word, with the values its own draw would have as uniforms: the same position to the bit.
+
+================================================================================================
+*/
+
+static const char* const shadowBatchVertexShader =
+	"#define SB_VOLUMES 32\n"
+	"layout( std140 ) uniform lightbatch_ubo\n"
+	"{\n"
+	"	vec4 lightBatch[ SB_VOLUMES * 5 + SB_VOLUMES / 4 ];\n"
+	"};\n"
+	"float dot4( vec4 a, vec4 b ) { return dot( a, b ); }\n"
+	"in highp vec4 in_Position;\n"
+	"\n"
+	"void main()\n"
+	"{\n"
+	"	int k = 0;\n"
+	"	float vertex = float( gl_VertexID );\n"
+	"	for( int step = SB_VOLUMES / 2; step > 0; step >>= 1 )\n"
+	"	{\n"
+	"		int c = k + step;\n"
+	"		if( lightBatch[ SB_VOLUMES * 5 + ( c >> 2 ) ][ c & 3 ] <= vertex )\n"
+	"		{\n"
+	"			k = c;\n"
+	"		}\n"
+	"	}\n"
+	"	vec4 localLightOrigin = lightBatch[ k * 5 ];\n"
+	"	vec4 vPos = in_Position - localLightOrigin;\n"
+	"	vPos = ( vPos.wwww * localLightOrigin ) + vPos;\n"
+	"	gl_Position.x = dot4( vPos, lightBatch[ k * 5 + 1 ] );\n"
+	"	gl_Position.y = dot4( vPos, lightBatch[ k * 5 + 2 ] );\n"
+	"	gl_Position.z = dot4( vPos, lightBatch[ k * 5 + 3 ] );\n"
+	"	gl_Position.w = dot4( vPos, lightBatch[ k * 5 + 4 ] );\n"
+	"}\n";
+
+// the volumes count in the stencil only, colour writes off (shadow.ps's output goes nowhere)
+static const char* const shadowBatchFragmentShader =
+	"void main()\n"
+	"{\n"
+	"}\n";
+
+/*
+================================================================================================
+
 TILE SSAO
 
 The SSAO of Android, made for tile based GPUs (idRenderBackend::TileSSAOPrepass / TileSSAOApply): before the
@@ -908,6 +961,10 @@ static bool R_EngineShaderSource( const char* name, const char* suffix, rpStage_
 				defines += "#define LB_SHADOWS\n";
 			}
 		}
+	}
+	else if( idStr::Icmp( name, "_engine_shadowbatch" ) == 0 )
+	{
+		body = ( stage == SHADER_STAGE_VERTEX ) ? shadowBatchVertexShader : shadowBatchFragmentShader;
 	}
 	else if( idStr::Icmp( name, "_engine_ssao" ) == 0 )
 	{

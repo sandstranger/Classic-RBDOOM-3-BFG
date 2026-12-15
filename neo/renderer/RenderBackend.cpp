@@ -1831,6 +1831,11 @@ static void R_WorldMergeFogLight( worldMergeWriter_t& writer, const drawSurf_t* 
 	}
 }
 
+#if defined(ANDROID) && !defined(USE_VULKAN)
+static bool R_TileCastersOn();
+static bool R_TileCasterDrawable( const drawSurf_t* surf );
+#endif
+
 // the opaque world casters of a light's shadow map sides
 static void R_WorldMergeCasters( worldMergeWriter_t& writer, const viewLight_t* vLight )
 {
@@ -1869,6 +1874,42 @@ static void R_WorldMergeCasters( worldMergeWriter_t& writer, const viewLight_t* 
 	{
 		numSides = 6;
 	}
+
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// A caster alone on every side it reaches gains nothing from the merge (a merged draw of one surface a side): it
+	// stays out, and the tile casters draw it with the casters of its geometry, one draw for every side and light
+	// (DrawTileCasters). PREY's stand: all of its single caster draws were those.
+	if( R_TileCastersOn() )
+	{
+		int onSide[6] = { 0, 0, 0, 0, 0, 0 };
+		for( int i = 0; i < numCasters; i++ )
+		{
+			for( int side = 0; side < numSides; side++ )
+			{
+				onSide[side] += ( !pointLightSides || !( casters[i]->shadowMapCulledSides & ( 1 << side ) ) ) ? 1 : 0;
+			}
+		}
+		int kept = 0;
+		for( int i = 0; i < numCasters; i++ )
+		{
+			bool alone = R_TileCasterDrawable( casters[i] );
+			for( int side = 0; side < numSides && alone; side++ )
+			{
+				const bool reaches = !pointLightSides || !( casters[i]->shadowMapCulledSides & ( 1 << side ) );
+				alone = !reaches || onSide[side] == 1;
+			}
+			if( !alone )
+			{
+				casters[kept++] = casters[i];
+			}
+		}
+		numCasters = kept;
+		if( numCasters < 2 )
+		{
+			return;
+		}
+	}
+#endif
 
 	// all sides fit, or the light keeps drawing its casters one by one
 	int total = 0;
@@ -4145,6 +4186,88 @@ idRenderBackend::StencilShadowPass
 The stencil buffer should have been set to 128 on any surfaces that might receive shadows.
 =====================
 */
+#if defined(ANDROID) && !defined(USE_VULKAN)
+static idCVar r_stencilShadowBatching( "r_stencilShadowBatching", "1", CVAR_RENDERER | CVAR_BOOL,
+	"the stencil volumes of a light that share their buffers, scissor and stencil operations drawn as one (DrawStencilShadowBatch)" );
+
+/*
+==================
+R_GatherStencilShadowBatch
+
+The volumes from first on that DrawStencilShadowBatch can draw with it: the run of the same scissor, unskinned, and
+the same z-pass or z-fail (StencilShadowPass sorted them so), their shadow vertexes and indexes in the same buffers
+at the vertex size's phase (gl_VertexID counts from it), none an instance chain's (instancing draws those), each
+vertex block once (two volumes of one block would be two volumes in one range), 32 at most. How many, in their order.
+==================
+*/
+static int R_GatherStencilShadowBatch( const drawSurf_t* const* surfs, int numSurfs, int first, const bool* consumed,
+		const bool* chained, const drawSurf_t** batch, int* batchIndex )
+{
+	const drawSurf_t* head = surfs[first];
+	const bool forceZPass = r_forceZPassStencilShadows.GetBool();
+	const bool headZPass = ( head->renderZFail == 0 ) || forceZPass;
+	// the vertex cache's static buffers, or the frame's
+	const bool headStaticVerts = vertexCache.CacheIsStatic( head->shadowCache );
+	const bool headStaticIndexes = vertexCache.CacheIsStatic( head->indexCache );
+	if( head->shadowCache == 0 || head->indexCache == 0 )
+	{
+		return 0;
+	}
+	int n = 0;
+	for( int j = first; j < numSurfs && n < 32; j++ )
+	{
+		const drawSurf_t* surf = surfs[j];
+		const bool zPass = ( surf->renderZFail == 0 ) || forceZPass;
+		if( !surf->scissorRect.Equals( head->scissorRect ) || surf->jointCache != 0 || zPass != headZPass )
+		{
+			break;	// the sorted run ends
+		}
+		if( consumed[j] || chained[j] || surf->numIndexes == 0 || surf->shadowVolumeState != SHADOWVOLUME_DONE )
+		{
+			continue;
+		}
+		if( surf->shadowCache == 0 || surf->indexCache == 0 || vertexCache.CacheIsStatic( surf->shadowCache ) != headStaticVerts
+				|| vertexCache.CacheIsStatic( surf->indexCache ) != headStaticIndexes )
+		{
+			continue;
+		}
+		const uintptr_t vertOffset = ( uintptr_t )( ( surf->shadowCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK );
+		if( ( vertOffset % sizeof( idShadowVert ) ) != 0 )
+		{
+			continue;
+		}
+		bool twice = false;
+		for( int m = 0; m < n && !twice; m++ )
+		{
+			twice = ( batch[m]->shadowCache == surf->shadowCache );
+		}
+		if( twice )
+		{
+			continue;
+		}
+		batch[n] = surf;
+		batchIndex[n] = j;
+		n++;
+	}
+	// ascending first vertexes, the program's search
+	for( int i = 1; i < n; i++ )
+	{
+		const drawSurf_t* surf = batch[i];
+		const int index = batchIndex[i];
+		const uint64 key = ( surf->shadowCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK;
+		int j = i - 1;
+		for( ; j >= 0 && ( ( batch[j]->shadowCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK ) > key; j-- )
+		{
+			batch[j + 1] = batch[j];
+			batchIndex[j + 1] = batchIndex[j];
+		}
+		batch[j + 1] = surf;
+		batchIndex[j + 1] = index;
+	}
+	return n;
+}
+#endif
+
 void idRenderBackend::StencilShadowPass( const drawSurf_t* drawSurfs, const viewLight_t* vLight )
 {
 	if( r_skipShadows.GetBool() )
@@ -4265,6 +4388,18 @@ void idRenderBackend::StencilShadowPass( const drawSurf_t* drawSurfs, const view
 	memset( stencilShadowConsumed, 0, stencilShadowAllocCount * sizeof( bool ) );
 	int* stencilShadowChains = (int*)_alloca( stencilShadowAllocCount * sizeof( int ) );
 	R_BuildGPUInstanceChains( stencilShadowSurfs, numStencilShadowSurfs, stencilShadowChains, true );
+	// the volumes instancing may take: left to it
+	bool* stencilShadowChained = ( bool* )_alloca( stencilShadowAllocCount * sizeof( bool ) );
+	memset( stencilShadowChained, 0, stencilShadowAllocCount * sizeof( bool ) );
+	for( int i = 0; i < numStencilShadowSurfs; ++i )
+	{
+		if( stencilShadowChains[i] >= 0 )
+		{
+			stencilShadowChained[i] = true;
+			stencilShadowChained[stencilShadowChains[i]] = true;
+		}
+	}
+	pc.c_shadowVolumes += numStencilShadowSurfs;
 	int stencilShadowBatchCount = 0;
 	int stencilShadowDrawCallsSaved = 0;
 	for( int stencilShadowIndex = 0; stencilShadowIndex < numStencilShadowSurfs; ++stencilShadowIndex )
@@ -4315,6 +4450,52 @@ void idRenderBackend::StencilShadowPass( const drawSurf_t* drawSurfs, const view
 				stencilShadowInstanceData = stencilShadowInstances;
 				++stencilShadowBatchCount;
 				stencilShadowDrawCallsSaved += stencilShadowInstanceCount - 1;
+			}
+		}
+
+		// one draw with the volumes that share its buffers, scissor and stencil operations (DrawStencilShadowBatch)
+		const bool batchZPass = ( drawSurf->renderZFail == 0 ) || r_forceZPassStencilShadows.GetBool();
+		if( stencilShadowInstanceCount == 1 && r_stencilShadowBatching.GetBool() && r_showShadows.GetInteger() == 0
+				&& !drawSurf->jointCache && !stencilShadowChained[stencilShadowIndex] && ( batchZPass || !r_useStencilShadowPreload.GetBool() ) )
+		{
+			const drawSurf_t* batch[32];
+			int batchIndex[32];
+			const int numBatch = R_GatherStencilShadowBatch( stencilShadowSurfs, numStencilShadowSurfs, stencilShadowIndex,
+										 stencilShadowConsumed, stencilShadowChained, batch, batchIndex );
+			if( numBatch >= 2 )
+			{
+				if( !currentScissor.Equals( drawSurf->scissorRect ) && r_useScissor.GetBool() )
+				{
+					GL_Scissor( viewDef->viewport.x1 + drawSurf->scissorRect.x1,
+								viewDef->viewport.y1 + drawSurf->scissorRect.y1,
+								drawSurf->scissorRect.x2 + 1 - drawSurf->scissorRect.x1,
+								drawSurf->scissorRect.y2 + 1 - drawSurf->scissorRect.y1 );
+					currentScissor = drawSurf->scissorRect;
+				}
+				const int batchMode = batchZPass ? 0 : 2;
+				if( batchMode != previousStencilShadowMode )
+				{
+					if( batchZPass )
+					{
+						glStencilOpSeparate( GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR );
+						glStencilOpSeparate( GL_BACK, GL_KEEP, GL_KEEP, GL_DECR );
+					}
+					else
+					{
+						glStencilOpSeparate( GL_FRONT, GL_KEEP, GL_DECR, GL_KEEP );
+						glStencilOpSeparate( GL_BACK, GL_KEEP, GL_INCR, GL_KEEP );
+					}
+					previousStencilShadowMode = batchMode;
+				}
+				if( DrawStencilShadowBatch( batch, numBatch, vLight ) )
+				{
+					for( int m = 0; m < numBatch; m++ )
+					{
+						stencilShadowConsumed[batchIndex[m]] = true;
+					}
+					pc.c_shadowVolumePixels += drawSurf->scissorRect.GetArea() * numBatch;
+					continue;
+				}
 			}
 		}
 #endif

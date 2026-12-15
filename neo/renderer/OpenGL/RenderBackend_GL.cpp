@@ -3001,6 +3001,87 @@ idRenderBackend::DrawStencilShadowPass
 ==================
 */
 #if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+==================
+idRenderBackend::DrawStencilShadowBatch
+
+Up to 32 stencil volumes of the light in one draw: their shadow vertexes and indexes share the buffers,
+their scissor and stencil operations are the same (StencilShadowPass picks them and sets both). Their
+own draws changed the MVP and the local light origin between them, every volume flushed the multi draw
+indirect queue: one GL draw a volume. _engine_shadowbatch reads each one's values from lightbatch_ubo
+(the ones its own draw has as uniforms, the position the same to the bit) and finds a vertex's volume
+by gl_VertexID, so nothing changes between their draws and the queue takes them as one draw where the
+driver has multi draw indirect (and saves the uniform uploads everywhere). False: nothing was drawn.
+==================
+*/
+bool idRenderBackend::DrawStencilShadowBatch( const drawSurf_t* const* surfs, int numSurfs, const viewLight_t* vLight )
+{
+	static const int SB_VOLUMES = 32;
+	if( numSurfs < 2 || numSurfs > SB_VOLUMES || !renderProgManager.ShadowBatchShaderReady() )
+	{
+		return false;
+	}
+	idVertexBuffer* vertexBuffer;
+	idIndexBuffer* indexBuffer;
+	if( !R_GetDrawBuffers( surfs[0]->shadowCache, surfs[0]->indexCache, vertexBuffer, indexBuffer, "DrawStencilShadowBatch" ) )
+	{
+		return false;
+	}
+
+	// each volume's local light origin and MVP rows, then the first vertexes (ascending: the caller's order)
+	float data[( SB_VOLUMES * 5 + SB_VOLUMES / 4 ) * 4];
+	memset( data, 0, sizeof( data ) );
+	float* bases = &data[SB_VOLUMES * 5 * 4];
+	for( int k = 0; k < SB_VOLUMES; k++ )
+	{
+		bases[k] = 1.0e30f;		// past every vertex
+	}
+	for( int k = 0; k < numSurfs; k++ )
+	{
+		const drawSurf_t* surf = surfs[k];
+		float* slot = &data[k * 5 * 4];
+		idVec3 localLight;
+		R_GlobalPointToLocal( surf->space->modelMatrix, vLight->globalLightOrigin, localLight );
+		slot[0] = localLight.x;
+		slot[1] = localLight.y;
+		slot[2] = localLight.z;
+		slot[3] = 0.0f;
+		memcpy( slot + 4, surf->space->mvp[0], 16 * sizeof( float ) );
+		const uintptr_t vertOffset = ( uintptr_t )( ( surf->shadowCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK );
+		bases[k] = ( float )( vertOffset / sizeof( idShadowVert ) );
+	}
+	unsigned int dataBuffer = 0;
+	int dataOffset = 0;
+	if( !UploadLightBatchData( data, SB_VOLUMES * 5 + SB_VOLUMES / 4, dataBuffer, dataOffset ) )
+	{
+		return false;
+	}
+
+	renderProgManager.BindShader_ShadowBatch();
+	glBindBufferRange( GL_UNIFORM_BUFFER, 1, dataBuffer, dataOffset, sizeof( data ) );
+	renderProgManager.CommitUniforms( glStateBits );
+	BindIndexBuffer( ( unsigned int )indexBuffer->GetAPIObject() );
+	for( int k = 0; k < numSurfs; k++ )
+	{
+		const drawSurf_t* surf = surfs[k];
+		const uintptr_t vertOffset = ( uintptr_t )( ( surf->shadowCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK );
+		const GLintptr indexOffset = ( GLintptr )( ( surf->indexCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK );
+		// the same buffer at the same phase: no GL call, the draw's base vertex is the volume's first vertex
+		SetVertexAttribs( LAYOUT_DRAW_SHADOW_VERT, ( unsigned int )vertexBuffer->GetAPIObject(), vertOffset );
+		const GLsizei numIndexes = r_singleTriangle.GetBool() ? 3 : surf->numIndexes;
+		if( !R_MDI_Queue( currentIndexBuffer, numIndexes, indexOffset, currentBaseVertex ) )
+		{
+			glDrawElementsBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, currentBaseVertex );
+		}
+		pc.c_shadowElements++;
+		pc.c_drawsByCategory[DRAW_CATEGORY_SHADOW]++;
+		pc.c_shadowIndexes += surf->numIndexes;
+	}
+	pc.c_shadowVolumesBatched += numSurfs;
+	pc.c_shadowVolumeBatches++;
+	return true;
+}
+
 void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const bool renderZPass,
 		const gpuInstanceData_t* instances, int instanceCount )
 {

@@ -92,6 +92,9 @@ struct backEndCounters_t
 	// shadows
 	int		c_shadowedLights;		// lights drawn with shadows
 	int		c_shadowVolumePixels;	// the scissor areas of the shadow volumes drawn (an instance each)
+	int		c_shadowVolumes;		// the stencil volumes drawn
+	int		c_shadowVolumesBatched;	// those drawn in batches (DrawStencilShadowBatch)
+	int		c_shadowVolumeBatches;	// the batches
 	int		c_lightDepthBoundsQuads;// StencilClearLight's depth bound quads
 	int		c_shadowMapSides;		// shadow map sides rendered this frame
 	int		c_shadowCasterDraws;	// caster draws into shadow maps
@@ -339,6 +342,8 @@ private:
 	void				DrawElementsWithCounters( const drawSurf_t* surf );
 #endif
 #if defined(ANDROID) && !defined(USE_VULKAN)
+	// up to 32 volumes of a light with the same buffers, scissor and stencil operations in one draw
+	bool				DrawStencilShadowBatch( const drawSurf_t* const* surfs, int numSurfs, const viewLight_t* vLight );
 	void				DrawStencilShadowPass( const drawSurf_t* drawSurf, const bool renderZPass,
 					const gpuInstanceData_t* instances = NULL, int instanceCount = 1 );
 #else

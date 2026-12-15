@@ -1136,16 +1136,53 @@ static bool R_GPUInstanceable( const drawSurf_t* surf, bool allowPerforated = fa
 // the depth program alone: the instances there need the same triangles only (and an alpha tested one the same
 // material state), not the same scissor (the entities of other portal areas), material or registers
 // scissorUnused: a pass that sets no scissor of a surface (the ambient pass, the motion blur mask)
+// Batches of several geometries (R_MixedGeometryInstancing): the surfaces of one material and state in the same vertex and
+// index buffers (the static ones, or the frame's) at the same vertex phase, drawn as the commands of one multi draw that
+// each read their own instance (DrawElementsWithCounters, batchInstanceSurfs): one buffer binding serves them all
+static ID_INLINE int R_InstanceVertexPhase( const drawSurf_t* surf )
+{
+	return ( int )( ( ( surf->ambientCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK ) % sizeof( idDrawVert ) );
+}
+static ID_INLINE bool R_SameInstanceBuffers( const drawSurf_t* a, const drawSurf_t* b )
+{
+	return ( a->ambientCache & VERTCACHE_STATIC ) == ( b->ambientCache & VERTCACHE_STATIC )
+		&& ( a->indexCache & VERTCACHE_STATIC ) == ( b->indexCache & VERTCACHE_STATIC )
+		&& R_InstanceVertexPhase( a ) == R_InstanceVertexPhase( b );
+}
+static ID_INLINE bool R_SameInstanceGeometry( const drawSurf_t* a, const drawSurf_t* b )
+{
+	return a->ambientCache == b->ambientCache && a->indexCache == b->indexCache && a->numIndexes == b->numIndexes;
+}
+// several geometries in one batch: GPU instancing and multi draws with base instances (GL_EXT_base_instance) are on
+static bool R_MixedGeometryInstancing()
+{
+	return renderProgManager.GPUInstancingShadersReady() && R_MultiDrawBaseInstancesUsable();
+}
+// the instances of a batch are all of one geometry (one instanced draw), not several (a multi draw)
+static bool R_InstancesShareGeometry( const drawSurf_t* const* surfs, int count )
+{
+	for( int i = 1; i < count; i++ )
+	{
+		if( !R_SameInstanceGeometry( surfs[0], surfs[i] ) )
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// mixedGeometry: a batch may hold several geometries of the same buffers (R_MixedGeometryInstancing)
 static bool R_CanBatchGPUInstances( const drawSurf_t* first, const drawSurf_t* candidate,
-		bool requireSameSort = true, bool allowPerforated = false, bool depthPass = false, bool scissorUnused = false )
+		bool requireSameSort = true, bool allowPerforated = false, bool depthPass = false, bool scissorUnused = false,
+		bool mixedGeometry = false )
 {
 	const bool anyMaterial = depthPass && first->material != NULL && first->material->Coverage() == MC_OPAQUE;
 
 	// The batch builders ask this for the surfaces of a same geometry chain
 	// (R_BuildGPUInstanceChains), the drawSurf fields are checked again all the same
 	// before anything follows the material and space pointers.
-	if( candidate == NULL || first->ambientCache != candidate->ambientCache || first->indexCache != candidate->indexCache
-		|| first->numIndexes != candidate->numIndexes || ( !anyMaterial && first->material != candidate->material ) )
+	if( candidate == NULL || !( mixedGeometry ? R_SameInstanceBuffers( first, candidate ) : R_SameInstanceGeometry( first, candidate ) )
+		|| ( !anyMaterial && first->material != candidate->material ) )
 	{
 		return false;
 	}
@@ -1157,8 +1194,7 @@ static bool R_CanBatchGPUInstances( const drawSurf_t* first, const drawSurf_t* c
 		|| ( !depthPass && !scissorUnused && !first->scissorRect.Equals( candidate->scissorRect ) )
 		|| first->space->weaponDepthHack != candidate->space->weaponDepthHack
 		|| first->space->modelDepthHack != candidate->space->modelDepthHack
-		|| first->ambientCache != candidate->ambientCache || first->indexCache != candidate->indexCache
-		|| first->numIndexes != candidate->numIndexes || ( !anyMaterial && first->material != candidate->material ) )
+		|| ( !anyMaterial && first->material != candidate->material ) )
 	{
 		return false;
 	}
@@ -1209,19 +1245,21 @@ light, depth only shadow casters, stencil counts).
 static int* gpuInstanceChainTable = NULL;		// back end thread only
 static int gpuInstanceChainTableSize = 0;
 
-static ID_INLINE bool R_SameGPUInstanceGeometry( const drawSurf_t* a, const drawSurf_t* b, bool stencilShadowVolumes, bool anyMaterial )
+static ID_INLINE bool R_SameGPUInstanceGeometry( const drawSurf_t* a, const drawSurf_t* b, bool stencilShadowVolumes, bool anyMaterial,
+		bool mixedGeometry )
 {
 	if( stencilShadowVolumes )
 	{
 		return a->shadowCache == b->shadowCache && a->indexCache == b->indexCache && a->numIndexes == b->numIndexes;
 	}
-	return a->ambientCache == b->ambientCache && a->indexCache == b->indexCache && a->numIndexes == b->numIndexes
-		&& ( anyMaterial || a->material == b->material );
+	return ( mixedGeometry ? R_SameInstanceBuffers( a, b ) : R_SameInstanceGeometry( a, b ) ) && ( anyMaterial || a->material == b->material );
 }
 
 // anyMaterial: the chains of the depth pre-pass's opaque surfaces, the geometry alone (see R_CanBatchGPUInstances)
+// mixedGeometry: the chains of a material's surfaces in the same buffers at the same vertex phase, whatever their geometry
+// (R_MixedGeometryInstancing)
 static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int* chains, bool stencilShadowVolumes,
-		bool anyMaterial = false )
+		bool anyMaterial = false, bool mixedGeometry = false )
 {
 	if( numDrawSurfs <= 0 )
 	{
@@ -1258,9 +1296,18 @@ static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int nu
 			continue;
 		}
 
-		uint64 hash = ( stencilShadowVolumes ? surf->shadowCache : surf->ambientCache ) * 0x9E3779B97F4A7C15ULL;
-		hash ^= ( surf->indexCache + 0x632BE59BD9B4E019ULL ) + ( hash << 6 ) + ( hash >> 2 );
-		hash ^= ( uint64 )( uint32 )surf->numIndexes * 0xC2B2AE3D27D4EB4FULL;
+		uint64 hash;
+		if( mixedGeometry && !stencilShadowVolumes )
+		{
+			hash = ( uint64 )( ( surf->ambientCache & VERTCACHE_STATIC ) * 2 + ( surf->indexCache & VERTCACHE_STATIC ) + 4 * R_InstanceVertexPhase( surf ) + 1 )
+				   * 0x9E3779B97F4A7C15ULL;
+		}
+		else
+		{
+			hash = ( stencilShadowVolumes ? surf->shadowCache : surf->ambientCache ) * 0x9E3779B97F4A7C15ULL;
+			hash ^= ( surf->indexCache + 0x632BE59BD9B4E019ULL ) + ( hash << 6 ) + ( hash >> 2 );
+			hash ^= ( uint64 )( uint32 )surf->numIndexes * 0xC2B2AE3D27D4EB4FULL;
+		}
 		if( !stencilShadowVolumes && !anyMaterial )
 		{
 			hash ^= ( uint64 )( uintptr_t )surf->material * 0x165667B19E3779F9ULL;
@@ -1275,7 +1322,7 @@ static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int nu
 				table[slot] = i;
 				break;
 			}
-			if( R_SameGPUInstanceGeometry( surf, drawSurfs[other], stencilShadowVolumes, anyMaterial ) )
+			if( R_SameGPUInstanceGeometry( surf, drawSurfs[other], stencilShadowVolumes, anyMaterial, mixedGeometry ) )
 			{
 				chains[i] = other;
 				table[slot] = i;
@@ -1285,7 +1332,7 @@ static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int nu
 	}
 }
 
-static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int firstIndex, const idVec3& viewOrigin, bool* consumed, const int* chains, gpuInstanceData_t* instances, bool allowPerforated = false, const drawSurf_t** instanceSurfs = NULL, bool depthPass = false, bool scissorUnused = false )
+static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int firstIndex, const idVec3& viewOrigin, bool* consumed, const int* chains, gpuInstanceData_t* instances, bool allowPerforated = false, const drawSurf_t** instanceSurfs = NULL, bool depthPass = false, bool scissorUnused = false, bool mixedGeometry = false )
 {
 	if( !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs ) return 1;
 	const drawSurf_t* first = drawSurfs[firstIndex];
@@ -1307,7 +1354,7 @@ static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numD
 		{
 			continue;
 		}
-		if( !R_CanBatchGPUInstances( first, candidate, true, allowPerforated, depthPass, scissorUnused ) )
+		if( !R_CanBatchGPUInstances( first, candidate, true, allowPerforated, depthPass, scissorUnused, mixedGeometry ) )
 		{
 			continue;
 		}
@@ -2536,8 +2583,10 @@ void idRenderBackend::FillDepthBufferFast( drawSurf_t** drawSurfs, int numDrawSu
 	bool* gpuInstanceConsumed = (bool*)_alloca( numDrawSurfs * sizeof(bool) );
 	memset( gpuInstanceConsumed, 0, numDrawSurfs * sizeof(bool) );
 	int* gpuInstanceChains = (int*)_alloca( ( numDrawSurfs > 0 ? numDrawSurfs : 1 ) * sizeof( int ) );
-	// the depth program draws an opaque surface whatever its material: one chain a geometry
-	R_BuildGPUInstanceChains( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, gpuInstanceChains, false, true );
+	// the depth program draws an opaque surface whatever its material: one chain a geometry, or with multi draws of base
+	// instances one chain for the opaque surfaces of the same buffers whatever their geometry
+	const bool gpuMixedGeometry = R_MixedGeometryInstancing();
+	R_BuildGPUInstanceChains( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, gpuInstanceChains, false, true, gpuMixedGeometry );
 	int gpuInstanceBatchCount = 0;
 	int gpuInstanceDrawCallsSaved = 0;
 #endif
@@ -2619,13 +2668,15 @@ void idRenderBackend::FillDepthBufferFast( drawSurf_t** drawSurfs, int numDrawSu
 			continue;
 		}
 		
-		// Batch only identical static opaque meshes.
+		// Batch only identical static opaque meshes (and, with multi draws of base instances, any opaque surfaces of the
+		// same buffers: a command each)
 #if defined(ANDROID) && !defined(USE_VULKAN)
 		gpuInstanceData_t gpuInstances[MAX_GPU_INSTANCES_PER_DRAW];
+		const drawSurf_t* gpuInstanceSurfs[MAX_GPU_INSTANCES_PER_DRAW];
 		const gpuInstanceData_t* gpuInstanceData = NULL;
 		int gpuInstanceCount = 1;
 		{
-			gpuInstanceCount = R_BuildGPUInstanceBatch( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, surfNum, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, false, NULL, true );
+			gpuInstanceCount = R_BuildGPUInstanceBatch( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, surfNum, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, false, gpuInstanceSurfs, true, false, gpuMixedGeometry );
 			if( gpuInstanceCount > 1 )
 			{
 				gpuInstanceData = gpuInstances;
@@ -2663,7 +2714,9 @@ void idRenderBackend::FillDepthBufferFast( drawSurf_t** drawSurfs, int numDrawSu
 		assert( ( GL_GetCurrentState() & GLS_DEPTHFUNC_BITS ) == GLS_DEPTHFUNC_LESS );
 		// draw it solid
 #if defined(ANDROID) && !defined(USE_VULKAN)
+		batchInstanceSurfs = ( gpuInstanceCount > 1 && gpuMixedGeometry && !R_InstancesShareGeometry( gpuInstanceSurfs, gpuInstanceCount ) ) ? gpuInstanceSurfs : NULL;
 		DrawElementsWithCounters( surf, gpuInstanceData, gpuInstanceCount );
+		batchInstanceSurfs = NULL;
 #else
 		DrawElementsWithCounters( surf );
 #endif
@@ -2980,7 +3033,9 @@ void idRenderBackend::RenderInteractions( const drawSurf_t* surfList, const view
 		gpuInteractionSurfs[i] = allSurfaces[i];
 	}
 	int* gpuInteractionChains = (int*)_alloca( MAX_INTERACTIONS_PER_LIGHT * sizeof( int ) );
-	R_BuildGPUInstanceChains( gpuInteractionSurfs, gpuInteractionSurfaceCount, gpuInteractionChains, false );
+	// (with multi draws of base instances a chain holds a material's surfaces of the same buffers, whatever their geometry)
+	const bool gpuInteractionMixedGeometry = R_MixedGeometryInstancing();
+	R_BuildGPUInstanceChains( gpuInteractionSurfs, gpuInteractionSurfaceCount, gpuInteractionChains, false, false, gpuInteractionMixedGeometry );
 	int gpuInteractionBatchCount = 0;
 	int gpuInteractionDrawCallsSaved = 0;
 #endif
@@ -3200,6 +3255,7 @@ void idRenderBackend::RenderInteractions( const drawSurf_t* surfList, const view
 
 			// a merged world surface draws all of its material group this light reaches
 			worldMergeSurf = NULL;
+			batchInstanceSurfs = NULL;
 			if( R_WorldMergeSkip( allSurfaces[ sortedSurfNum ] ) )
 			{
 				continue;
@@ -3224,9 +3280,15 @@ void idRenderBackend::RenderInteractions( const drawSurf_t* surfList, const view
 			{
 				gpuInteractionInstanceCount = R_BuildGPUInstanceBatch( gpuInteractionSurfs,
 						gpuInteractionSurfaceCount, sortedSurfNum, viewDef->renderView.vieworg,
-						gpuInteractionConsumed, gpuInteractionChains, gpuInteractionInstances, true, gpuInteractionInstanceSurfs );
+						gpuInteractionConsumed, gpuInteractionChains, gpuInteractionInstances, true, gpuInteractionInstanceSurfs,
+						false, false, gpuInteractionMixedGeometry );
 				if( gpuInteractionInstanceCount > 1 )
 				{
+					// several geometries: the draws of this surface are a multi draw, a command an instance
+					if( gpuInteractionMixedGeometry && !R_InstancesShareGeometry( gpuInteractionInstanceSurfs, gpuInteractionInstanceCount ) )
+					{
+						batchInstanceSurfs = gpuInteractionInstanceSurfs;
+					}
 					gpuShadowInteractionInstanced = useShadowMapInteraction;
 					for( int instanceIndex = 0; instanceIndex < gpuInteractionInstanceCount; ++instanceIndex )
 					{
@@ -3622,6 +3684,9 @@ void idRenderBackend::RenderInteractions( const drawSurf_t* surfList, const view
 		}
 	}
 	
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	batchInstanceSurfs = NULL;
+#endif
 	if( useLightDepthBounds && lightDepthBoundsDisabled )
 	{
 		GL_DepthBoundsTest( vLight->scissorRect.zmin, vLight->scissorRect.zmax );
@@ -3686,7 +3751,9 @@ void idRenderBackend::AmbientPass( const drawSurf_t* const* drawSurfs, int numDr
 	bool* gpuInstanceConsumed = (bool*)_alloca( numDrawSurfs * sizeof(bool) );
 	memset( gpuInstanceConsumed, 0, numDrawSurfs * sizeof(bool) );
 	int* gpuInstanceChains = (int*)_alloca( ( numDrawSurfs > 0 ? numDrawSurfs : 1 ) * sizeof( int ) );
-	R_BuildGPUInstanceChains( drawSurfs, numDrawSurfs, gpuInstanceChains, false );
+	// (with multi draws of base instances a chain holds a material's surfaces of the same buffers, whatever their geometry)
+	const bool gpuAmbientMixedGeometry = R_MixedGeometryInstancing();
+	R_BuildGPUInstanceChains( drawSurfs, numDrawSurfs, gpuInstanceChains, false, false, gpuAmbientMixedGeometry );
 	int gpuInstanceBatchCount = 0;
 	int gpuInstanceDrawCallsSaved = 0;
 
@@ -3812,14 +3879,21 @@ void idRenderBackend::AmbientPass( const drawSurf_t* const* drawSurfs, int numDr
 		int gpuInstanceCount = 1;
 #if defined(ANDROID) && !defined(USE_VULKAN)
 		gpuInstanceData_t gpuInstances[MAX_GPU_INSTANCES_PER_DRAW];
+		const drawSurf_t* gpuInstanceSurfs[MAX_GPU_INSTANCES_PER_DRAW];
+		batchInstanceSurfs = NULL;
 		{
 			// the ambient pass sets no scissor of a surface: the entities of other portal areas batch too
-			gpuInstanceCount = R_BuildGPUInstanceBatch( drawSurfs, numDrawSurfs, i, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, surfaceMaterial->Coverage() == MC_PERFORATED, NULL, false, true );
+			gpuInstanceCount = R_BuildGPUInstanceBatch( drawSurfs, numDrawSurfs, i, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, surfaceMaterial->Coverage() == MC_PERFORATED, gpuInstanceSurfs, false, true, gpuAmbientMixedGeometry );
 			if( gpuInstanceCount > 1 )
 			{
 				gpuInstanceData = gpuInstances;
 				++gpuInstanceBatchCount;
 				gpuInstanceDrawCallsSaved += gpuInstanceCount - 1;
+				// several geometries: the draws of this surface are a multi draw, a command an instance
+				if( gpuAmbientMixedGeometry && !R_InstancesShareGeometry( gpuInstanceSurfs, gpuInstanceCount ) )
+				{
+					batchInstanceSurfs = gpuInstanceSurfs;
+				}
 			}
 		}
 #endif
@@ -4137,6 +4211,9 @@ void idRenderBackend::AmbientPass( const drawSurf_t* const* drawSurfs, int numDr
 		
 		renderLog.CloseBlock();
 	}
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	batchInstanceSurfs = NULL;
+#endif
 	
 	SetFragmentParm( RENDERPARM_ALPHA_TEST, vec4_zero.ToFloatPtr() );
 	
@@ -9247,7 +9324,9 @@ int idRenderBackend::DrawShaderPasses( const drawSurf_t* const* const drawSurfs,
 	bool* gpuShaderPassConsumed = (bool*)_alloca( numDrawSurfs * sizeof( bool ) );
 	memset( gpuShaderPassConsumed, 0, numDrawSurfs * sizeof( bool ) );
 	int* gpuShaderPassChains = (int*)_alloca( ( numDrawSurfs > 0 ? numDrawSurfs : 1 ) * sizeof( int ) );
-	R_BuildGPUInstanceChains( drawSurfs, numDrawSurfs, gpuShaderPassChains, false );
+	// (with multi draws of base instances a chain holds a material's surfaces of the same buffers, whatever their geometry)
+	const bool gpuShaderPassMixedGeometry = R_MixedGeometryInstancing();
+	R_BuildGPUInstanceChains( drawSurfs, numDrawSurfs, gpuShaderPassChains, false, false, gpuShaderPassMixedGeometry );
 	int gpuShaderPassBatchCount = 0;
 	int gpuShaderPassDrawCallsSaved = 0;
 #endif
@@ -9261,8 +9340,10 @@ int idRenderBackend::DrawShaderPasses( const drawSurf_t* const* const drawSurfs,
 			continue;
 		}
 		gpuInstanceData_t gpuShaderPassInstances[MAX_GPU_INSTANCES_PER_DRAW];
+		const drawSurf_t* gpuShaderPassInstanceSurfs[MAX_GPU_INSTANCES_PER_DRAW];
 		const gpuInstanceData_t* gpuShaderPassInstanceData = NULL;
 		int gpuShaderPassInstanceCount = 1;
+		batchInstanceSurfs = NULL;
 #endif
 		const drawSurf_t* surf = drawSurfs[i];
 		const idMaterial* shader = surf->material;
@@ -9319,12 +9400,17 @@ int idRenderBackend::DrawShaderPasses( const drawSurf_t* const* const drawSurfs,
 		{
 			gpuShaderPassInstanceCount = R_BuildGPUInstanceBatch( drawSurfs, numDrawSurfs, i,
 					viewDef->renderView.vieworg, gpuShaderPassConsumed, gpuShaderPassChains, gpuShaderPassInstances,
-					shader->Coverage() == MC_PERFORATED );
+					shader->Coverage() == MC_PERFORATED, gpuShaderPassInstanceSurfs, false, false, gpuShaderPassMixedGeometry );
 			if( gpuShaderPassInstanceCount > 1 )
 			{
 				gpuShaderPassInstanceData = gpuShaderPassInstances;
 				++gpuShaderPassBatchCount;
 				gpuShaderPassDrawCallsSaved += gpuShaderPassInstanceCount - 1;
+				// several geometries: the stages of this surface are multi draws, a command an instance
+				if( gpuShaderPassMixedGeometry && !R_InstancesShareGeometry( gpuShaderPassInstanceSurfs, gpuShaderPassInstanceCount ) )
+				{
+					batchInstanceSurfs = gpuShaderPassInstanceSurfs;
+				}
 			}
 		}
 #endif
@@ -9684,6 +9770,9 @@ int idRenderBackend::DrawShaderPasses( const drawSurf_t* const* const drawSurfs,
 		
 		renderLog.CloseBlock();
 	}
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	batchInstanceSurfs = NULL;
+#endif
 	
 	GL_Color( 1.0f, 1.0f, 1.0f );
 	

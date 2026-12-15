@@ -78,6 +78,10 @@ struct backEndCounters_t
 	// r_showRenderStats: what the frame cost, by what it was drawn for (draw calls, see drawCategory_t)
 	int		c_drawsByCategory[4];
 	int		c_indexesByCategory[4];
+	int		c_instancedDraws;		// draws of several instances (counted once in the draws above)
+	int		c_instances;			// the instances they drew
+	int		c_multiDraws;			// glMultiDrawElementsIndirectEXT calls (queued draws and batches of several geometries)
+	int		c_multiDrawCommands;	// the queued draws they took (counted one by one in the draws above)
 	int		c_framebufferBinds;
 	int		c_programBinds;
 
@@ -185,6 +189,10 @@ struct shadowTile_t
 };
 
 void RB_SetMVP( const idRenderMatrix& mvp );
+#if defined(ANDROID) && !defined(USE_VULKAN)
+// several geometries of one material as the commands of one multi draw, each reading its own instance (RenderBackend_GL.cpp)
+bool R_MultiDrawBaseInstancesUsable();
+#endif
 void RB_SetVertexColorParms( stageVertexColor_t svc );
 //void RB_GetShaderTextureMatrix( const float* shaderRegisters, const textureStage_t* texture, float matrix[16] );
 //void RB_LoadShaderTextureMatrix( const float* shaderRegisters, const textureStage_t* texture );
@@ -543,6 +551,11 @@ private:
 
 	// while set, DrawElementsWithCounters draws the merged group of worldMergeSurf in place of worldMergeSurf
 	const drawSurf_t*	worldMergeSurf;
+	// the surfaces of the instances of the instanced draws while a pass draws a batch of several geometries (one
+	// material and state, the same buffers and vertex phase, R_BuildGPUInstanceBatch): DrawElementsWithCounters draws
+	// them as the commands of one multi draw, each reading its own instance (GL_EXT_base_instance). NULL: a batch of one
+	// geometry, one instanced draw
+	const drawSurf_t* const*	batchInstanceSurfs = NULL;
 	int					worldMergeFirstIndex;
 	int					worldMergeNumIndexes;
 	unsigned int		worldMergeIndexBuffer;		// this frame's 32 bit indexes into the static vertex buffer

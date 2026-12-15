@@ -724,6 +724,16 @@ public:
 	//GK: End
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
+	// r_useGPUInstancing: every draw of many things in one call at once - the instanced surfaces of a same geometry
+	// (GPUInstancingShadersReady), the multi light instances, the tile casters, the shadow cache copies, the stencil
+	// volume batches. 0 draws each of them alone (comparisons). The world merge (r_mergeWorldSurfaces), the multi light
+	// draws (r_lightBatching) and the multi draws indirect (r_useMultiDrawIndirect) have switches of their own.
+	static bool InstancingOn()
+	{
+		extern idCVar r_useGPUInstancing;
+		return r_useGPUInstancing.GetBool();
+	}
+
 	// GLSL ES programs of the engine, see EngineShaders_GL.h
 	// multi light interactions, see FORWARD MULTI LIGHT INTERACTIONS in RenderBackend.cpp
 	void	BindShader_ForwardLights( bool skinned, bool shadows )
@@ -739,7 +749,7 @@ public:
 	}
 	bool	ForwardLightsInstancedShadersReady( bool shadows ) const
 	{
-		return EngineProgramReady( shadows ? BUILTIN_FORWARD_LIGHTS_SHADOWS_INSTANCED : BUILTIN_FORWARD_LIGHTS_INSTANCED );
+		return InstancingOn() && EngineProgramReady( shadows ? BUILTIN_FORWARD_LIGHTS_SHADOWS_INSTANCED : BUILTIN_FORWARD_LIGHTS_INSTANCED );
 	}
 
 	void	BindShader_ShadowCacheCopy()
@@ -764,7 +774,7 @@ public:
 	}
 	bool	ShadowCacheCopyInstancedShaderReady() const
 	{
-		return EngineProgramReady( BUILTIN_SHADOW_CACHE_COPY_INSTANCED );
+		return InstancingOn() && EngineProgramReady( BUILTIN_SHADOW_CACHE_COPY_INSTANCED );
 	}
 	// the shadow casters of every light and side in one instanced draw, see idRenderBackend::DrawTileCasters
 	void	BindShader_TileCasters( bool alphaTest )
@@ -773,7 +783,7 @@ public:
 	}
 	bool	TileCastersShadersReady() const
 	{
-		return EngineProgramReady( BUILTIN_TILE_CASTERS ) && EngineProgramReady( BUILTIN_TILE_CASTERS_ALPHATEST );
+		return InstancingOn() && EngineProgramReady( BUILTIN_TILE_CASTERS ) && EngineProgramReady( BUILTIN_TILE_CASTERS_ALPHATEST );
 	}
 	// many stencil volumes of a light in one draw, see idRenderBackend::DrawStencilShadowBatch
 	void	BindShader_ShadowBatch()
@@ -782,7 +792,7 @@ public:
 	}
 	bool	ShadowBatchShaderReady() const
 	{
-		return EngineProgramReady( BUILTIN_SHADOW_BATCH );
+		return InstancingOn() && EngineProgramReady( BUILTIN_SHADOW_BATCH );
 	}
 	// the tile SSAO, see idRenderBackend::TileSSAOPrepass
 	void	BindShader_TileSSAO()
@@ -847,11 +857,10 @@ public:
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	// False when the renderprogs on the device predate USE_GPU_INSTANCING. The "_instanced"
 	// programs are plain ones then and would draw every instance of a batch on the first one.
-	// r_useGPUInstancing 0 turns the instanced draws off (a comparison).
+	// r_useGPUInstancing 0 turns the instanced draws off (a comparison, InstancingOn).
 	bool		GPUInstancingShadersReady() const
 	{
-		extern idCVar r_useGPUInstancing;
-		return gpuInstancingShadersReady && r_useGPUInstancing.GetBool();
+		return gpuInstancingShadersReady && InstancingOn();
 	}
 #endif
 

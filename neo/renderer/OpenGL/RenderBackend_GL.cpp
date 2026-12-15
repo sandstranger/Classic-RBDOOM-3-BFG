@@ -111,6 +111,9 @@ static void R_MDI_TestDriver();
 static void R_MDI_Discard();
 static void R_MDI_EndFrame();
 static bool R_MDI_Queue( GLuint elementBuffer, GLsizei numIndexes, GLintptr indexOffset, GLint baseVertex );
+struct mdiCommand_t;
+static void R_MDI_Flush();
+static void R_MDI_DrawCommands( const mdiCommand_t* commands, int numCommands, GLuint elementBuffer );
 #endif
 
 glContext_t glcontext;
@@ -923,6 +926,8 @@ static GLsizeiptr		s_mdiUsed = 0;
 static int				s_mdiCalls = 0;				// the frame's multi draws
 static int				s_mdiDraws = 0;				// and the draws they drew
 static GLuint			s_mdiElementBuffer = 0;		// the index buffer the queued draws read
+static bool				s_mdiBaseInstances = false;	// GL_EXT_base_instance listed and its test drawn right: commands with
+													// their own instance (several geometries of one material, one call)
 
 /*
 =============
@@ -948,6 +953,20 @@ static void R_MDI_Flush()
 			( const void* )( ( uintptr_t )c.firstIndex * sizeof( triIndex_t ) ), c.baseVertex );
 		return;
 	}
+	R_MDI_DrawCommands( s_mdiCommands, numCommands, s_mdiElementBuffer );
+}
+
+/*
+=============
+R_MDI_DrawCommands
+
+Commands of the bound index and vertex buffers in one glMultiDrawElementsIndirectEXT, appended to the command
+stream (unsynchronized: no earlier draw reads where they go) or the stream orphaned when full. The queue is
+empty: the GL calls below go through the wrappers.
+=============
+*/
+static void R_MDI_DrawCommands( const mdiCommand_t* commands, int numCommands, GLuint elementBuffer )
+{
 	const GLsizeiptr bytes = ( GLsizeiptr )( numCommands * sizeof( mdiCommand_t ) );
 	if( s_mdiBuffer == 0 )
 	{
@@ -970,17 +989,19 @@ static void R_MDI_Flush()
 	void* mapped = glMapBufferRange( GL_DRAW_INDIRECT_BUFFER, offset, bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT );
 	if( mapped != NULL )
 	{
-		memcpy( mapped, s_mdiCommands, ( size_t )bytes );
+		memcpy( mapped, commands, ( size_t )bytes );
 		glUnmapBuffer( GL_DRAW_INDIRECT_BUFFER );
 	}
 	else
 	{
-		glBufferSubData( GL_DRAW_INDIRECT_BUFFER, offset, bytes, s_mdiCommands );
+		glBufferSubData( GL_DRAW_INDIRECT_BUFFER, offset, bytes, commands );
 	}
 	s_mdiUsed = offset + bytes;
 	glMultiDrawElementsIndirectEXT( GL_TRIANGLES, GL_INDEX_TYPE, ( const void* )( uintptr_t )offset, numCommands, sizeof( mdiCommand_t ) );
 	s_mdiCalls++;
 	s_mdiDraws += numCommands;
+	tr.backend.pc.c_multiDraws++;
+	tr.backend.pc.c_multiDrawCommands += numCommands;
 
 	// ANGLE (2.1.29500, ContextVk::multiDrawElementsIndirectHelper) binds the index buffer at offset 0 for
 	// the indirect draw but keeps the byte offset of the last direct draw (mLastIndexBufferOffset): the next
@@ -990,7 +1011,7 @@ static void R_MDI_Flush()
 	// forget that offset (VertexArrayVk::syncState -> onIndexBufferChange): the same buffer bound again
 	// through 0, no state asked for
 	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
-	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, s_mdiElementBuffer );
+	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, elementBuffer );
 }
 
 // a GL call with draws queued (the wrappers): they are drawn first, on the context's thread
@@ -1218,6 +1239,164 @@ static const char* R_MDI_RunTest()
 
 /*
 =============
+R_MDI_RunBaseInstanceTest
+
+Two commands of one glMultiDrawElementsIndirectEXT into a 6 x 1 target, quads over columns 0 and 2 with base
+instances 1 and 2 of an attribute with divisor 1 holding blue, red, green: column 0 red, column 2 green, the others
+black, no GL error: NULL; else what went wrong (a driver that ignores the base instance draws both blue).
+=============
+*/
+static const char* R_MDI_RunBaseInstanceTest()
+{
+	static char failure[128];
+	static const int WIDTH = 6;
+	static const char* const vsSource = "#version 320 es\nlayout(location = 0) in vec4 a_position;\nlayout(location = 1) in vec4 a_color;\n"
+		"out vec4 v_color;\nvoid main() { gl_Position = a_position; v_color = a_color; }\n";
+	static const char* const fsSource = "#version 320 es\nprecision mediump float;\nin vec4 v_color;\nlayout(location = 0) out vec4 fragColor;\n"
+		"void main() { fragColor = v_color; }\n";
+
+	const GLuint vs = R_MDI_TestShader( GL_VERTEX_SHADER, vsSource );
+	const GLuint fs = R_MDI_TestShader( GL_FRAGMENT_SHADER, fsSource );
+	GLuint program = 0;
+	if( vs != 0 && fs != 0 )
+	{
+		program = glCreateProgram();
+		glAttachShader( program, vs );
+		glAttachShader( program, fs );
+		glLinkProgram( program );
+		GLint linked = GL_FALSE;
+		glGetProgramiv( program, GL_LINK_STATUS, &linked );
+		if( linked != GL_TRUE )
+		{
+			glDeleteProgram( program );
+			program = 0;
+		}
+	}
+	if( vs != 0 )
+	{
+		glDeleteShader( vs );
+	}
+	if( fs != 0 )
+	{
+		glDeleteShader( fs );
+	}
+	if( program == 0 )
+	{
+		return "its test program did not build";
+	}
+
+	float verts[8][4];
+	static const int columns[2] = { 0, 2 };
+	for( int q = 0; q < 2; q++ )
+	{
+		const float x0 = -1.0f + columns[q] * ( 2.0f / WIDTH );
+		const float x1 = x0 + 2.0f / WIDTH;
+		const float corners[4][2] = { { x0, -1.0f }, { x1, -1.0f }, { x1, 1.0f }, { x0, 1.0f } };
+		for( int c = 0; c < 4; c++ )
+		{
+			verts[q * 4 + c][0] = corners[c][0];
+			verts[q * 4 + c][1] = corners[c][1];
+			verts[q * 4 + c][2] = 0.0f;
+			verts[q * 4 + c][3] = 1.0f;
+		}
+	}
+	static const float colors[3][4] = { { 0.0f, 0.0f, 1.0f, 1.0f }, { 1.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } };
+	static const triIndex_t indexes[12] = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+	static const mdiCommand_t commands[2] = { { 6, 1, 0, 0, 1 }, { 6, 1, 6, 0, 2 } };
+
+	GLuint vao = 0;
+	GLuint buffers[4] = { 0, 0, 0, 0 };
+	GLuint renderbuffer = 0;
+	GLuint framebuffer = 0;
+	glGenVertexArrays( 1, &vao );
+	glBindVertexArray( vao );
+	glGenBuffers( 4, buffers );
+	glBindBuffer( GL_ARRAY_BUFFER, buffers[0] );
+	glBufferData( GL_ARRAY_BUFFER, sizeof( verts ), verts, GL_STATIC_DRAW );
+	glVertexAttribPointer( 0, 4, GL_FLOAT, GL_FALSE, 0, NULL );
+	glEnableVertexAttribArray( 0 );
+	glBindBuffer( GL_ARRAY_BUFFER, buffers[3] );
+	glBufferData( GL_ARRAY_BUFFER, sizeof( colors ), colors, GL_STATIC_DRAW );
+	glVertexAttribPointer( 1, 4, GL_FLOAT, GL_FALSE, 0, NULL );
+	glVertexAttribDivisor( 1, 1 );
+	glEnableVertexAttribArray( 1 );
+	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, buffers[1] );
+	glBufferData( GL_ELEMENT_ARRAY_BUFFER, sizeof( indexes ), indexes, GL_STATIC_DRAW );
+	glBindBuffer( GL_DRAW_INDIRECT_BUFFER, buffers[2] );
+	glBufferData( GL_DRAW_INDIRECT_BUFFER, sizeof( commands ), commands, GL_STATIC_DRAW );
+	glGenRenderbuffers( 1, &renderbuffer );
+	glBindRenderbuffer( GL_RENDERBUFFER, renderbuffer );
+	glRenderbufferStorage( GL_RENDERBUFFER, GL_RGBA8, WIDTH, 1 );
+	glGenFramebuffers( 1, &framebuffer );
+	glBindFramebuffer( GL_FRAMEBUFFER, framebuffer );
+	glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer );
+
+	const char* result = NULL;
+	if( glCheckFramebufferStatus( GL_FRAMEBUFFER ) != GL_FRAMEBUFFER_COMPLETE )
+	{
+		result = "its test target was incomplete";
+	}
+	else
+	{
+		glViewport( 0, 0, WIDTH, 1 );
+		glDisable( GL_SCISSOR_TEST );
+		glDisable( GL_DEPTH_TEST );
+		glDisable( GL_STENCIL_TEST );
+		glDisable( GL_BLEND );
+		glDisable( GL_CULL_FACE );
+		glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
+		glClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+		glClear( GL_COLOR_BUFFER_BIT );
+		glUseProgram( program );
+		for( int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++ )
+		{
+		}
+		glMultiDrawElementsIndirectEXT( GL_TRIANGLES, GL_INDEX_TYPE, NULL, 2, sizeof( mdiCommand_t ) );
+		const GLenum error = glGetError();
+		byte pixels[WIDTH * 4];
+		memset( pixels, 0x7f, sizeof( pixels ) );
+		glReadPixels( 0, 0, WIDTH, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels );
+		static const int wanted[WIDTH][3] = { { 255, 0, 0 }, { 0, 0, 0 }, { 0, 255, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+		if( error != GL_NO_ERROR )
+		{
+			idStr::snPrintf( failure, sizeof( failure ), "its test draw raised GL error 0x%04x", error );
+			result = failure;
+		}
+		else
+		{
+			for( int x = 0; x < WIDTH && result == NULL; x++ )
+			{
+				for( int c = 0; c < 3; c++ )
+				{
+					if( abs( pixels[x * 4 + c] - wanted[x][c] ) > 16 )
+					{
+						idStr::snPrintf( failure, sizeof( failure ), "its test drew column %d wrong (%d %d %d)", x,
+							pixels[x * 4 + 0], pixels[x * 4 + 1], pixels[x * 4 + 2] );
+						result = failure;
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	glUseProgram( 0 );
+	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	glDeleteFramebuffers( 1, &framebuffer );
+	glBindRenderbuffer( GL_RENDERBUFFER, 0 );
+	glDeleteRenderbuffers( 1, &renderbuffer );
+	glBindBuffer( GL_DRAW_INDIRECT_BUFFER, 0 );
+	glBindBuffer( GL_ARRAY_BUFFER, 0 );
+	glVertexAttribDivisor( 1, 0 );
+	glBindVertexArray( 0 );
+	glDeleteVertexArrays( 1, &vao );
+	glDeleteBuffers( 4, buffers );
+	glDeleteProgram( program );
+	return result;
+}
+
+/*
+=============
 R_MDI_TestDriver
 
 With every context (idRenderBackend::Init, before GL_SetDefaultState sets the caches): whether draws
@@ -1251,6 +1430,30 @@ static void R_MDI_TestDriver()
 		R_MDI_InstallFlushWrappers();
 	}
 	common->Printf( "GL_EXT_multi_draw_indirect %s%s\n", s_mdiAvailable ? "used" : "not used: ", failure != NULL ? failure : "" );
+
+	// a command's own instance (its base instance): the multi draws of several geometries of one material
+	s_mdiBaseInstances = false;
+	if( s_mdiAvailable )
+	{
+		const char* baseFailure = NULL;
+		if( !R_MDI_ContextListsExtension( "GL_EXT_base_instance" ) )
+		{
+			baseFailure = "not listed by the driver";
+		}
+		else
+		{
+			baseFailure = R_MDI_RunBaseInstanceTest();
+		}
+		s_mdiBaseInstances = baseFailure == NULL;
+		common->Printf( "GL_EXT_base_instance %s%s\n", s_mdiBaseInstances ? "used" : "not used: ", baseFailure != NULL ? baseFailure : "" );
+	}
+}
+
+// several geometries of one material as the commands of one multi draw, each reading its own instance: this context
+// drew the base instance test right, multi draws are on (r_useMultiDrawIndirect) and this is the context's thread
+bool R_MultiDrawBaseInstancesUsable()
+{
+	return s_mdiAvailable && s_mdiBaseInstances && r_useMultiDrawIndirect.GetBool() && pthread_equal( pthread_self(), s_mdiThread );
 }
 
 // the queue dropped and the multi draws off until the next context's test (the context is going away)
@@ -1258,6 +1461,7 @@ static void R_MDI_Discard()
 {
 	s_mdiNumCommands = 0;
 	s_mdiAvailable = false;
+	s_mdiBaseInstances = false;
 }
 
 // the frame's queued draws drawn (the swap is no GL call), its stats printed
@@ -1832,6 +2036,8 @@ void idRenderBackend::DrawInstancedQuads( const gpuInstanceData_t* instances, in
 	R_InstanceAttrib( instanceLocalLightOriginAttrib );
 
 	glDrawArraysInstanced( GL_TRIANGLES, 0, 6, instanceCount );
+	pc.c_instancedDraws++;
+	pc.c_instances += instanceCount;
 
 	for( int row = 0; row < 4; ++row )
 	{
@@ -1900,6 +2106,57 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 	SetVertexAttribs( LAYOUT_DRAW_VERT, ( unsigned int )vertexBuffer->GetAPIObject(), vertOffset );
 
 	const GLsizei numIndexes = r_singleTriangle.GetBool() ? 3 : surf->numIndexes;
+	if( useInstancing && batchInstanceSurfs != NULL && instanceCount > 1 && instanceCount <= MDI_MAX_COMMANDS
+			&& !surf->jointCache && R_MultiDrawBaseInstancesUsable() )
+	{
+		// Several geometries of one material, in these buffers at this vertex phase (R_BuildGPUInstanceBatch): a command
+		// each, its instance the base instance, in one multi draw
+		static mdiCommand_t commands[MDI_MAX_COMMANDS];
+		int numDrawn = 0;
+		for( int i = 0; i < instanceCount; i++ )
+		{
+			const drawSurf_t* s = batchInstanceSurfs[i];
+			const uintptr_t vo = ( uintptr_t )( ( s->ambientCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK );
+			const uintptr_t io = ( uintptr_t )( ( s->indexCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK );
+			mdiCommand_t& c = commands[i];
+			c.count = r_singleTriangle.GetBool() ? 3 : ( GLuint )s->numIndexes;
+			c.instanceCount = 1;
+			c.firstIndex = ( GLuint )( io / sizeof( triIndex_t ) );
+			c.baseVertex = ( GLint )( vo / sizeof( idDrawVert ) );
+			c.reservedMustBeZero = ( GLuint )i;
+			numDrawn += s->numIndexes;
+		}
+
+		// (the queued draws first: they come before these)
+		R_MDI_Flush();
+		GLuint instanceBuffer = 0;
+		GLintptr instanceOffset = 0;
+		R_UploadInstances( instances, instanceCount, gpuInstanceBuffer, instanceBuffer, instanceOffset );
+		R_BindInstances( instanceBuffer, instanceOffset );
+		for( int row = 0; row < 4; ++row )
+		{
+			R_InstanceAttrib( instanceMVPAttribs[row] );
+			R_InstanceAttrib( instanceModelViewAttribs[row] );
+		}
+		R_InstanceAttrib( instanceLocalViewOriginAttrib );
+		R_InstanceAttrib( instanceLocalLightOriginAttrib );
+
+		R_MDI_DrawCommands( commands, instanceCount, ( GLuint )indexBuffer->GetAPIObject() );
+
+		for( int row = 0; row < 4; ++row )
+		{
+			R_InstanceAttribOff( instanceMVPAttribs[row] );
+			R_InstanceAttribOff( instanceModelViewAttribs[row] );
+		}
+		R_InstanceAttribOff( instanceLocalViewOriginAttrib );
+		R_InstanceAttribOff( instanceLocalLightOriginAttrib );
+
+		pc.c_drawElements += instanceCount;
+		pc.c_drawIndexes += numDrawn;
+		pc.c_drawsByCategory[drawCategory] += instanceCount;
+		pc.c_indexesByCategory[drawCategory] += numDrawn;
+		return;
+	}
 	if( useInstancing )
 	{
 		GLuint instanceBuffer = 0;
@@ -1915,6 +2172,8 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 		R_InstanceAttrib( instanceLocalLightOriginAttrib );
 
 		glDrawElementsInstancedBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount, currentBaseVertex );
+		pc.c_instancedDraws++;
+		pc.c_instances += instanceCount;
 
 		// off again: the next program reads nothing at these locations, so no draw reads instances of a ring since reused
 		for( int row = 0; row < 4; ++row )
@@ -3110,6 +3369,8 @@ void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const b
 		if( useInstancing )
 		{
 			glDrawElementsInstancedBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount, currentBaseVertex );
+			pc.c_instancedDraws++;
+			pc.c_instances += instanceCount;
 		}
 		else if( !R_MDI_Queue( currentIndexBuffer, numIndexes, indexOffset, currentBaseVertex ) )
 		{

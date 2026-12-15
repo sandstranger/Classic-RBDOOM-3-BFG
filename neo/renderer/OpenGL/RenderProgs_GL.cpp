@@ -794,7 +794,7 @@ bool idRenderProgManager::EngineProgramReady( int builtin ) const
 }
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
-idCVar r_useGPUInstancing( "r_useGPUInstancing", "1", CVAR_RENDERER | CVAR_BOOL, "draw the surfaces of a same geometry in one instanced draw (0: one draw each, for comparisons)" );
+idCVar r_useGPUInstancing( "r_useGPUInstancing", "1", CVAR_RENDERER | CVAR_BOOL, "every draw of many things in one call: the surfaces of a same geometry, the multi light instances, the shadow tile casters, the shadow cache copies, the stencil volume batches (0: each alone, for comparisons)" );
 #endif
 
 /*

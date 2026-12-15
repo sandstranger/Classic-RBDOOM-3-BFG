@@ -823,7 +823,14 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 		}
 		if( surfaceDirectlyVisible && vEntity->surfaceCulling && model->NumSurfaces() > 1 && shader->Deform() == DFRM_NONE && tri->staticModelWithJoints == NULL )
 		{
-			if( !vEntity->surfacesInside && r_useScreenRectCulling.GetBool() )
+			// seen through none of the portal chains its model is seen through (a part of an area behind the portal it
+			// is seen through, outside the portal's opening): the rect of the chains that see it is where it can be
+			if( vEntity->portalVolumeCulling && !R_BoundsInPortalVolumes( vEntity, tri->bounds, surfaceRect ) )
+			{
+				surfaceDirectlyVisible = false;
+				tr.pc.c_cullSurfacesPortal++;
+			}
+			if( surfaceDirectlyVisible && !vEntity->surfacesInside && r_useScreenRectCulling.GetBool() )
 			{
 				idScreenRect rect;
 				if( R_ScreenRectForBounds( vEntity->mvp, tri->bounds, rect ) )
@@ -1116,6 +1123,18 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 						// The multi light draws of the back end test the facing per pixel with this.
 						lightDrawSurf->lightBackFaces = ( surfInter == NULL ) || surfInter->lightTrisBackFaces;
 						lightDrawSurf->lightTrisBits = ( surfInter != NULL ) ? surfInter->lightTrisBits : NULL;
+
+						// the point light shadow map sides the lit surface is outside of: the side a pixel reads is the
+						// one its direction from the light is in (taken before the normal offset), so a side none of
+						// the visible lit surfaces is in is never read (R_OptimizeViewLightsList). Skinned and deformed
+						// surfaces take the bounds of their entity.
+						lightDrawSurf->shadowMapCulledSides = 0;
+						if( vLight->pointLight && !vLight->parallel && r_useShadowMapping.GetBool() )
+						{
+							const bool ownBounds = ( shader->Deform() == DFRM_NONE && tri->staticModelWithJoints == NULL && !tri->bounds.IsCleared() );
+							lightDrawSurf->shadowMapCulledSides = R_PointLightShadowCulledSides( ownBounds ? tri->bounds : entityDef->localReferenceBounds,
+																   vEntity->modelMatrix, lightDef->globalLightOrigin );
+						}
 						
 						R_SetupDrawSurfJoints( lightDrawSurf, tri, shader );
 						

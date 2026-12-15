@@ -1287,7 +1287,7 @@ static void R_BuildGPUInstanceChains( const drawSurf_t* const* drawSurfs, int nu
 
 static int R_BuildGPUInstanceBatch( const drawSurf_t* const* drawSurfs, int numDrawSurfs, int firstIndex, const idVec3& viewOrigin, bool* consumed, const int* chains, gpuInstanceData_t* instances, bool allowPerforated = false, const drawSurf_t** instanceSurfs = NULL, bool depthPass = false, bool scissorUnused = false )
 {
-	if( glConfig.glVersion < 3.2f || !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs ) return 1;
+	if( !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs ) return 1;
 	const drawSurf_t* first = drawSurfs[firstIndex];
 	if( chains[firstIndex] < 0 || !R_GPUInstanceable( first, allowPerforated ) ) return 1;
 	R_FillGPUInstanceData( instances[0], first, viewOrigin );
@@ -1350,7 +1350,7 @@ static int R_BuildShadowGPUInstanceBatch( const drawSurf_t* const* drawSurfs, in
 		const idRenderMatrix& lightViewRenderMatrix, const idRenderMatrix& lightProjectionRenderMatrix,
 		const viewLight_t* vLight, int side )
 {
-	if( glConfig.glVersion < 3.2f || !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs )
+	if( !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs )
 	{
 		return 1;
 	}
@@ -1403,7 +1403,7 @@ static int R_BuildStencilShadowGPUInstanceBatch( const drawSurf_t* const* drawSu
 		int firstIndex, const idVec3& viewOrigin, const idVec3& globalLightOrigin,
 		bool* consumed, const int* chains, gpuInstanceData_t* instances )
 {
-	if( glConfig.glVersion < 3.2f || !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs ) return 1;
+	if( !renderProgManager.GPUInstancingShadersReady() || firstIndex < 0 || firstIndex >= numDrawSurfs ) return 1;
 	const drawSurf_t* first = drawSurfs[firstIndex];
 	if( chains[firstIndex] < 0 ) return 1;	// no other volume with its shadow geometry: the usual case
 	if( first == NULL || first->space == NULL || first->jointCache != 0 || first->shadowCache == 0
@@ -2276,7 +2276,7 @@ void idRenderBackend::FillDepthBufferGeneric( const drawSurf_t* const* drawSurfs
 			BeginWorldMergeGroup( drawSurf );
 		}
 
-		if( glConfig.glVersion >= 3.2f && shader->Coverage() == MC_PERFORATED )
+		if( shader->Coverage() == MC_PERFORATED )
 		{
 			// the depth pass sets no scissor or sort of a surface: the same material state is all an alpha tested batch needs
 			gpuGenericInstanceCount = R_BuildGPUInstanceBatch( drawSurfs, numDrawSurfs, i,
@@ -2624,7 +2624,6 @@ void idRenderBackend::FillDepthBufferFast( drawSurf_t** drawSurfs, int numDrawSu
 		gpuInstanceData_t gpuInstances[MAX_GPU_INSTANCES_PER_DRAW];
 		const gpuInstanceData_t* gpuInstanceData = NULL;
 		int gpuInstanceCount = 1;
-		if( glConfig.glVersion >= 3.2f )
 		{
 			gpuInstanceCount = R_BuildGPUInstanceBatch( (const drawSurf_t* const*)drawSurfs, numDrawSurfs, surfNum, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, false, NULL, true );
 			if( gpuInstanceCount > 1 )
@@ -3221,7 +3220,7 @@ void idRenderBackend::RenderInteractions( const drawSurf_t* surfList, const view
 #if defined(ANDROID) && !defined(USE_VULKAN)
 			const bool useShadowMapInteraction = !lightShader->IsAmbientLight()
 					&& r_useShadowMapping.GetBool() && vLight->globalShadows != NULL;
-			if( glConfig.glVersion >= 3.2f && !surf->jointCache )
+			if( !surf->jointCache )
 			{
 				gpuInteractionInstanceCount = R_BuildGPUInstanceBatch( gpuInteractionSurfs,
 						gpuInteractionSurfaceCount, sortedSurfNum, viewDef->renderView.vieworg,
@@ -3813,7 +3812,6 @@ void idRenderBackend::AmbientPass( const drawSurf_t* const* drawSurfs, int numDr
 		int gpuInstanceCount = 1;
 #if defined(ANDROID) && !defined(USE_VULKAN)
 		gpuInstanceData_t gpuInstances[MAX_GPU_INSTANCES_PER_DRAW];
-		if( glConfig.glVersion >= 3.2f )
 		{
 			// the ambient pass sets no scissor of a surface: the entities of other portal areas batch too
 			gpuInstanceCount = R_BuildGPUInstanceBatch( drawSurfs, numDrawSurfs, i, viewDef->renderView.vieworg, gpuInstanceConsumed, gpuInstanceChains, gpuInstances, surfaceMaterial->Coverage() == MC_PERFORATED, NULL, false, true );
@@ -4440,7 +4438,7 @@ void idRenderBackend::StencilShadowPass( const drawSurf_t* drawSurfs, const view
 		gpuInstanceData_t stencilShadowInstances[MAX_GPU_INSTANCES_PER_DRAW];
 		const gpuInstanceData_t* stencilShadowInstanceData = NULL;
 		int stencilShadowInstanceCount = 1;
-		if( glConfig.glVersion >= 3.2f && r_showShadows.GetInteger() == 0 && !drawSurf->jointCache )
+		if( r_showShadows.GetInteger() == 0 && !drawSurf->jointCache )
 		{
 			stencilShadowInstanceCount = R_BuildStencilShadowGPUInstanceBatch( stencilShadowSurfs,
 					numStencilShadowSurfs, stencilShadowIndex, viewDef->renderView.vieworg,
@@ -5327,8 +5325,7 @@ static int				s_numTileCasters = 0;
 
 static bool R_TileCastersOn()
 {
-	return r_shadowTileInstancing.GetBool() && glConfig.clipCullDistanceAvailable && renderProgManager.TileCastersShadersReady()
-		   && glConfig.glVersion >= 3.2f;
+	return r_shadowTileInstancing.GetBool() && glConfig.clipCullDistanceAvailable && renderProgManager.TileCastersShadersReady();
 }
 
 // a caster the tile casters can draw: no skinning, no polygon offset, its alpha tested stages plain
@@ -5726,7 +5723,6 @@ void idRenderBackend::DrawShadowMapCasters( const drawSurf_t* drawSurfs, const v
 		gpuInstanceData_t gpuShadowInstances[MAX_GPU_INSTANCES_PER_DRAW];
 		const gpuInstanceData_t* gpuShadowInstanceData = NULL;
 		int gpuShadowInstanceCount = 1;
-		if( glConfig.glVersion >= 3.2f )
 		{
 			gpuShadowInstanceCount = R_BuildShadowGPUInstanceBatch( shadowDrawSurfs, numShadowDrawSurfs,
 					shadowIndex, viewDef->renderView.vieworg, gpuShadowConsumed, gpuShadowChains, gpuShadowInstances,
@@ -6084,6 +6080,7 @@ const idRenderBackend::shadowAtlasLight_t* idRenderBackend::FindShadowAtlasLight
 #if defined(ANDROID)
 idCVar r_shadowCacheSize( "r_shadowCacheSize", "2048", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "GLES: size of the depth atlas that keeps the shadow maps of the static casters of stationary lights between frames: a light without moving casters renders no shadow map at all, one with moving casters copies its cached depth and draws only those. 0 renders all casters every frame", 0, 8192 );
 idCVar r_showShadowCache( "r_showShadowCache", "0", CVAR_RENDERER | CVAR_BOOL, "print every frame what the shadow cache and the shadow atlas did" );
+idCVar r_shadowMapReceiverSides( "r_shadowMapReceiverSides", "1", CVAR_RENDERER | CVAR_BOOL, "a point light draws only the sides of its frame shadow map a visible lit surface is in: no pixel reads the others (its shadow cache entry keeps all of them)" );
 idCVar r_shadowCacheRebuildFrames( "r_shadowCacheRebuildFrames", "30", CVAR_RENDERER | CVAR_INTEGER, "frames in a row a light draws static casters its shadow cache entry misses on top of it, before the entry is drawn again with them", 0, 10000 );
 
 /*
@@ -6402,7 +6399,7 @@ void idRenderBackend::DrawShadowCacheCopies( const shadowCacheCopy_t* copies, in
 	{
 		return;
 	}
-	if( numCopies == 1 || !renderProgManager.ShadowCacheCopyInstancedShaderReady() || glConfig.glVersion < 3.2f )
+	if( numCopies == 1 || !renderProgManager.ShadowCacheCopyInstancedShaderReady() )
 	{
 		for( int i = 0; i < numCopies; i++ )
 		{
@@ -6545,6 +6542,8 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		int					lodSize;		// the side resolution of the light's LOD
 		int					size;			// the side resolution of its frame atlas tiles, lodSize or smaller
 		int					numSides;
+		int					sideMask;		// the sides it gets frame atlas tiles for
+		int					numTiles;		// as many as sideMask has bits
 		float				priority;
 		int					cacheEntry;		// shadowCacheEntries index, -1 = the light isn't cached
 		bool				cacheDirect;	// no dynamic casters: sampled from the cache, no frame tiles
@@ -6603,6 +6602,17 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 			else
 			{
 				request.numSides = 1;
+			}
+			// a point light's sides that no visible lit surface is in are never read: no tiles, nothing drawn
+			request.sideMask = ( 1 << request.numSides ) - 1;
+			if( vLight->pointLight && !vLight->parallel && vLight->shadowReceiverSides != 0 && r_shadowMapReceiverSides.GetBool() )
+			{
+				request.sideMask = vLight->shadowReceiverSides & request.sideMask;
+			}
+			request.numTiles = 0;
+			for( int side = 0; side < request.numSides; side++ )
+			{
+				request.numTiles += ( request.sideMask >> side ) & 1;
 			}
 			// parallel lights have their own priority: the sun is placed first
 			request.priority = vLight->parallel ? 1e30f : ( vLight->shadowPriority > 0.0f ? vLight->shadowPriority : ( float )vLight->scissorRect.GetArea() / viewArea );
@@ -6763,7 +6773,8 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		wanted[i] = !request.cacheDirect && request.size > SHADOW_ATLAS_TILE_BORDER * 2;
 		if( wanted[i] )
 		{
-			neededCells += sideCells( request.size ) * request.numSides;
+			neededCells += sideCells( request.size ) * request.numTiles;
+			pc.c_shadowMapSidesUnseen += request.numSides - request.numTiles;
 		}
 	}
 	// a tile goes at most one step below the resolution of the light's LOD: further down thin
@@ -6787,9 +6798,9 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		if( victim != -1 )
 		{
 			atlasRequest_t& request = requests[victim];
-			neededCells -= ( sideCells( request.size ) - sideCells( request.size / 2 ) ) * request.numSides;
+			neededCells -= ( sideCells( request.size ) - sideCells( request.size / 2 ) ) * request.numTiles;
 			request.size /= 2;
-			pc.c_shadowAtlasDowngrades += request.numSides;
+			pc.c_shadowAtlasDowngrades += request.numTiles;
 			continue;
 		}
 
@@ -6801,7 +6812,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 			if( wanted[i] )
 			{
 				wanted[i] = false;
-				neededCells -= sideCells( requests[i].size ) * requests[i].numSides;
+				neededCells -= sideCells( requests[i].size ) * requests[i].numTiles;
 				pc.c_shadowAtlasOverflow++;
 				dropped = true;
 			}
@@ -6819,14 +6830,14 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		const int fullSize = Min( request.lodSize, atlasSize );
 		while( wanted[order[k]] && request.size < fullSize )
 		{
-			const int extraCells = ( sideCells( request.size * 2 ) - sideCells( request.size ) ) * request.numSides;
+			const int extraCells = ( sideCells( request.size * 2 ) - sideCells( request.size ) ) * request.numTiles;
 			if( neededCells + extraCells > totalCells )
 			{
 				break;
 			}
 			neededCells += extraCells;
 			request.size *= 2;
-			pc.c_shadowAtlasDowngrades -= request.numSides;
+			pc.c_shadowAtlasDowngrades -= request.numTiles;
 		}
 	}
 
@@ -6882,25 +6893,35 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		atlasRequest_t& request = requests[r];
 		const int cellsPerSide = sideCells( request.size );
 		const int firstCell = ( ( nextCell + cellsPerSide - 1 ) / cellsPerSide ) * cellsPerSide;
-		if( firstCell + cellsPerSide * request.numSides > totalCells )
+		if( firstCell + cellsPerSide * request.numTiles > totalCells )
 		{
 			// can't happen after the fitting above, the light keeps its per light shadow maps
 			pc.c_shadowAtlasOverflow++;
 			continue;
 		}
-		nextCell = firstCell + cellsPerSide * request.numSides;
+		nextCell = firstCell + cellsPerSide * request.numTiles;
 		request.placed = true;
 
 		atlasLightOfRequest[r] = numShadowAtlasLights;
 		shadowAtlasLight_t& atlasLight = shadowAtlasLights[numShadowAtlasLights++];
 		atlasLight.vLight = request.vLight;
 		atlasLight.numSides = request.numSides;
+		atlasLight.sideMask = request.sideMask;
 		atlasLight.tileSize = request.size;
 		atlasLight.image = globalImages->shadowAtlasImage;
 		atlasLight.atlasSize = atlasSize;
+		// the sides without a tile point at one that has it (their matrices stay defined, nothing reads them)
+		int tile = 0;
 		for( int side = 0; side < request.numSides; side++ )
 		{
-			const int cell = firstCell + side * cellsPerSide;
+			if( !( request.sideMask & ( 1 << side ) ) )
+			{
+				atlasLight.tileX[side] = R_MortonCompactBits( firstCell ) * minTileSize;
+				atlasLight.tileY[side] = R_MortonCompactBits( firstCell >> 1 ) * minTileSize;
+				continue;
+			}
+			const int cell = firstCell + tile * cellsPerSide;
+			tile++;
 			atlasLight.tileX[side] = R_MortonCompactBits( cell ) * minTileSize;
 			atlasLight.tileY[side] = R_MortonCompactBits( cell >> 1 ) * minTileSize;
 			usedWidth = Max( usedWidth, atlasLight.tileX[side] + request.size );
@@ -6925,6 +6946,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		shadowAtlasLight_t& atlasLight = shadowAtlasLights[numShadowAtlasLights++];
 		atlasLight.vLight = request.vLight;
 		atlasLight.numSides = request.numSides;
+		atlasLight.sideMask = ( 1 << request.numSides ) - 1;
 		atlasLight.tileSize = entry.tileSize;
 		atlasLight.image = globalImages->shadowCacheImage;
 		atlasLight.atlasSize = shadowCacheSize;
@@ -7094,6 +7116,10 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 			const int innerSize = atlasLight.tileSize - SHADOW_ATLAS_TILE_BORDER * 2;
 			for( int s = 0; s < atlasLight.numSides && numCopies < MAX_SHADOW_ATLAS_LIGHTS * 6; s++ )
 			{
+				if( !( atlasLight.sideMask & ( 1 << s ) ) )
+				{
+					continue;
+				}
 				shadowCacheCopy_t& copy = copies[numCopies++];
 				copy.cacheX = entry.blockX[s] + SHADOW_ATLAS_TILE_BORDER;
 				copy.cacheY = entry.blockY[s] + SHADOW_ATLAS_TILE_BORDER;
@@ -7128,6 +7154,10 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 
 			for( int s = 0; s < atlasLight.numSides; s++ )
 			{
+				if( !( atlasLight.sideMask & ( 1 << s ) ) )
+				{
+					continue;
+				}
 				// projected lights have a single side that ShadowMapPass calls -1
 				const int side = ( vLight->parallel || vLight->pointLight ) ? s : -1;
 				const int innerX = atlasLight.tileX[s] + SHADOW_ATLAS_TILE_BORDER;
@@ -9016,6 +9046,13 @@ void idRenderBackend::DrawInteractions( const viewDef_t* _viewDef )
 
 				for( ; side < sideStop ; side++ )
 				{
+					// a point light's side no visible lit surface is in: nothing reads it
+					if( vLight->pointLight && !vLight->parallel && side >= 0 && vLight->shadowReceiverSides != 0 && r_shadowMapReceiverSides.GetBool()
+							&& r_shadowMapSingleSide.GetInteger() == -1 && !( vLight->shadowReceiverSides & ( 1 << side ) ) )
+					{
+						pc.c_shadowMapSidesUnseen++;
+						continue;
+					}
 					// Keep the shadow framebuffer bound while rendering all faces/splits for
 					// this light. Switching back to the main target after every face can
 					// force tile GPUs to flush and reload the main framebuffer repeatedly.
@@ -9276,7 +9313,7 @@ int idRenderBackend::DrawShaderPasses( const drawSurf_t* const* const drawSurfs,
 		}
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
-		if( glConfig.glVersion >= 3.2f && !viewDef->isXraySubview
+		if( !viewDef->isXraySubview
 			&& ( surf->extraGLState & ( GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS ) ) == 0
 			&& R_GPUShaderPassMaterialInstanceable( shader ) )
 		{
@@ -9738,7 +9775,7 @@ void idRenderBackend::T_BlendLight( const drawSurf_t* drawSurfs, const viewLight
 #endif
 		
 #if defined(ANDROID) && !defined(USE_VULKAN)
-		if( glConfig.glVersion >= 3.2f && !drawSurf->jointCache )
+		if( !drawSurf->jointCache )
 		{
 			blendInstanceCount = R_BuildGPUInstanceBatch( blendBatchSurfs, numBlendSurfs, blendIndex,
 					viewDef->renderView.vieworg, blendConsumed, blendChains, blendInstances, true, blendInstanceSurfs );
@@ -9958,7 +9995,7 @@ void idRenderBackend::T_BasicFog( const drawSurf_t* drawSurfs, const idPlane fog
 #endif
 		
 #if defined(ANDROID) && !defined(USE_VULKAN)
-		if( inverseBaseLightProject == NULL && glConfig.glVersion >= 3.2f && !drawSurf->jointCache )
+		if( inverseBaseLightProject == NULL && !drawSurf->jointCache )
 		{
 			fogInstanceCount = R_BuildGPUInstanceBatch( fogBatchSurfs, numFogSurfs, fogIndex,
 					viewDef->renderView.vieworg, fogConsumed, fogChains, fogInstances, true, fogInstanceSurfs );
@@ -12128,7 +12165,6 @@ void idRenderBackend::MotionBlur()
 		}
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
-		if( glConfig.glVersion >= 3.2f )
 		{
 			// the mask sets no scissor of a surface: the entities of other portal areas batch too
 			const int instanceCount = R_BuildGPUInstanceBatch( motionBlurBatchSurfs, numMotionBlurSurfs,

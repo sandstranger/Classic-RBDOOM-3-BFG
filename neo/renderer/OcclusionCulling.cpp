@@ -31,6 +31,7 @@ along with Doom 3 BFG Edition Source Code.  If not, see <http://www.gnu.org/lice
 
 idCVar r_useOcclusionCulling( "r_useOcclusionCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull entities, surfaces, lights and shadow casters hidden behind the opaque static world (CPU depth buffer of the primary view, conservative)" );
 idCVar r_useScreenRectCulling( "r_useScreenRectCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull entities and surfaces whose projected bounds miss the scissor rect of the portals they are seen through, give the interactions the rect of their surface (r_useShadowSurfaceScissor then shrinks the light scissor to them)" );
+idCVar r_usePortalVolumeCulling( "r_usePortalVolumeCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull the surfaces of the models seen through portals by the planes of the portal chains they are seen through, not just by the rect around them" );
 idCVar r_useShadowCasterCulling( "r_useShadowCasterCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull shadow casters whose shadow can't reach a visible pixel of the light: outside its scissor rect or hidden behind the static world" );
 idCVar r_showCulling( "r_showCulling", "0", CVAR_RENDERER | CVAR_BOOL, "print the culling counters of the primary view" );
 
@@ -1097,6 +1098,87 @@ static bool R_BoundsInsideFrustum( const idRenderMatrix& mvp, const idBounds& bo
 
 /*
 ==================
+R_PortalVolumeBox
+
+A box around local bounds in world space (center, half extents) for the plane tests of the portal chains.
+==================
+*/
+static void R_PortalVolumeBox( const float modelMatrix[16], bool identity, const idBounds& localBounds, idVec3& center, idVec3& extents )
+{
+	const idVec3 c = localBounds.GetCenter();
+	const idVec3 e = ( localBounds[1] - localBounds[0] ) * 0.5f;
+	if( identity )
+	{
+		center = c;
+		extents = e;
+		return;
+	}
+	const float* m = modelMatrix;
+	center.x = c.x * m[0] + c.y * m[4] + c.z * m[8] + m[12];
+	center.y = c.x * m[1] + c.y * m[5] + c.z * m[9] + m[13];
+	center.z = c.x * m[2] + c.y * m[6] + c.z * m[10] + m[14];
+	extents.x = e.x * idMath::Fabs( m[0] ) + e.y * idMath::Fabs( m[4] ) + e.z * idMath::Fabs( m[8] );
+	extents.y = e.x * idMath::Fabs( m[1] ) + e.y * idMath::Fabs( m[5] ) + e.z * idMath::Fabs( m[9] );
+	extents.z = e.x * idMath::Fabs( m[2] ) + e.y * idMath::Fabs( m[6] ) + e.z * idMath::Fabs( m[10] );
+}
+
+// a world unit of slack: geometry in a portal's plane (door frames, decals on it) stays
+static const float PORTAL_VOLUME_EPSILON = 1.0f;
+
+// -1 the box is outside a plane of the chain, 1 inside all of them, 0 crossing
+static int R_BoxToPortalVolume( const portalVolume_t* volume, const idVec3& center, const idVec3& extents )
+{
+	int inside = 1;
+	for( int i = 0; i < volume->numPlanes; i++ )
+	{
+		const idPlane& plane = volume->planes[i];
+		const float d = plane.Normal() * center + plane[3];
+		const float r = idMath::Fabs( plane[0] ) * extents.x + idMath::Fabs( plane[1] ) * extents.y + idMath::Fabs( plane[2] ) * extents.z;
+		if( d - r > PORTAL_VOLUME_EPSILON )
+		{
+			return -1;
+		}
+		if( d + r > -PORTAL_VOLUME_EPSILON )
+		{
+			inside = 0;
+		}
+	}
+	return inside;
+}
+
+/*
+==================
+R_BoundsInPortalVolumes
+==================
+*/
+bool R_BoundsInPortalVolumes( const viewEntity_t* vEnt, const idBounds& localBounds, idScreenRect& rect )
+{
+	idVec3 center, extents;
+	R_PortalVolumeBox( vEnt->modelMatrix, vEnt->staticWorldArea, localBounds, center, extents );
+	idScreenRect seen;
+	seen.Clear();
+	for( int i = 0; i < vEnt->numPortalVolumes; i++ )
+	{
+		const portalVolume_t* volume = vEnt->portalVolumes[i];
+		if( R_BoxToPortalVolume( volume, center, extents ) >= 0 )
+		{
+			seen.Union( volume->rect );
+		}
+	}
+	if( seen.IsEmpty() )
+	{
+		return false;
+	}
+	const float zmin = rect.zmin;
+	const float zmax = rect.zmax;
+	rect.Intersect( seen );
+	rect.zmin = zmin;
+	rect.zmax = zmax;
+	return !rect.IsEmpty();
+}
+
+/*
+==================
 R_CullViewEntities
 ==================
 */
@@ -1109,7 +1191,8 @@ void R_CullViewEntities()
 
 	const bool rectCulling = r_useScreenRectCulling.GetBool();
 	const bool occlusion = occlusionCulling.IsActive();
-	if( !rectCulling && !occlusion )
+	const bool portalCulling = r_usePortalVolumeCulling.GetBool();
+	if( !rectCulling && !occlusion && !portalCulling )
 	{
 		return;
 	}
@@ -1168,6 +1251,23 @@ void R_CullViewEntities()
 		}
 
 		vEnt->surfaceCulling = true;
+
+		// the surfaces are culled by the planes of the portal chains unless the whole model is inside one of them
+		vEnt->portalVolumeCulling = false;
+		if( portalCulling && vEnt->numPortalVolumes > 0 )
+		{
+			idVec3 center, extents;
+			R_PortalVolumeBox( def->modelMatrix, false, bounds, center, extents );
+			vEnt->portalVolumeCulling = true;
+			for( int i = 0; i < vEnt->numPortalVolumes; i++ )
+			{
+				if( R_BoxToPortalVolume( vEnt->portalVolumes[i], center, extents ) > 0 )
+				{
+					vEnt->portalVolumeCulling = false;
+					break;
+				}
+			}
+		}
 	}
 }
 

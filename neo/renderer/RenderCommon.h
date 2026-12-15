@@ -194,7 +194,8 @@ struct drawSurf_t
 	idScreenRect			scissorRect;		// for scissor clipping, local inside renderView viewport
 	int						renderZFail;
 	volatile shadowVolumeState_t shadowVolumeState;
-	int						shadowMapCulledSides;	// point light shadow map sides (bit per cube side) this caster can't reach, 0 = draw it on all of them
+	int						shadowMapCulledSides;	// point light shadow map sides (bit per cube side) this caster can't reach, 0 = draw it on all of them;
+													// of an interaction: the sides its lit surface is outside of (R_OptimizeViewLightsList)
 
 	// a CPU copy of the indexes behind indexCache for static world geometry, NULL otherwise;
 	// the back end merges the draws of these surfaces (see R_WorldMergePass)
@@ -457,10 +458,25 @@ struct viewLight_t
 	// space, not in the tangent space of each vertex), a light switching between the two as its casters come and go
 	// out of the view would change the look of the surfaces it lights
 	bool					shadowCastersCulled;
+
+	// point lights: the shadow map sides (bit per cube side) a visible lit surface is in, 0 = all of them
+	// (R_OptimizeViewLightsList): the frame atlas draws no other side, nothing reads them
+	int						shadowReceiverSides;
 	// R_OptimizeViewLightsList: the scissor rect area the lights are sorted by (before r_useShadowSurfaceScissor)
 	int						sortArea;
 	float					shadowPriority;
 };
+
+// one portal chain of the view's flood (FloodViewThroughArea_r): the planes bounding what is seen through it (the
+// positive side is outside: the view frustum's for the view's own area, then the edges of the clipped portal windings
+// and the last portal's plane) and its scissor rect
+struct portalVolume_t
+{
+	idScreenRect			rect;
+	int						numPlanes;
+	idPlane					planes[1];				// numPlanes of them
+};
+const int MAX_VIEW_ENTITY_PORTAL_VOLUMES = 8;
 
 // a viewEntity is created whenever a idRenderEntityLocal is considered for inclusion
 // in the current view, but it may still turn out to be culled.
@@ -501,6 +517,13 @@ struct viewEntity_t
 	bool					surfacesInside;
 	// R_CullViewEntities: the surfaces can be culled by their bounds (screen rect, occlusion): no unbounded deforms
 	bool					surfaceCulling;
+
+	// the portal chains of the flood the model is seen through (AddAreaViewEntities); -1: more of them than the array
+	// holds, the surfaces are not culled by their planes
+	const portalVolume_t*	portalVolumes[MAX_VIEW_ENTITY_PORTAL_VOLUMES];
+	int						numPortalVolumes;
+	// R_CullViewEntities: the surfaces are culled by the planes of those chains (the bounds are not inside one of them)
+	bool					portalVolumeCulling;
 
 	float					modelMatrix[16];		// local coords to global coords
 	float					modelViewMatrix[16];	// local coords to eye coords
@@ -808,6 +831,7 @@ struct performanceCounters_t
 	int		c_cullEntitiesHidden;	// behind the static world
 	int		c_cullSurfacesRect;
 	int		c_cullSurfacesHidden;
+	int		c_cullSurfacesPortal;	// outside the planes of every portal chain the model is seen through
 	int		c_cullInteractionsRect;	// visible surfaces outside the light's scissor rect
 	int		c_cullLightsRect;		// projected bounds outside the scissor rect of their portals
 	int		c_cullLightsHidden;

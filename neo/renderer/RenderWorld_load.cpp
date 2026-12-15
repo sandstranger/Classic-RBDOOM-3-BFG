@@ -72,8 +72,6 @@ void idRenderWorldLocal::FreeWorld()
 		R_StaticFree( portalAreas );
 		portalAreas = NULL;
 		numPortalAreas = 0;
-		R_StaticFree( areaScreenRect );
-		areaScreenRect = NULL;
 	}
 	
 	if( doublePortals )
@@ -449,7 +447,6 @@ void idRenderWorldLocal::ParseInterAreaPortals( idLexer* src, idFile* fileOut )
 	
 	
 	portalAreas = ( portalArea_t* )R_ClearedStaticAlloc( numPortalAreas * sizeof( portalAreas[0] ) );
-	areaScreenRect = ( idScreenRect* ) R_ClearedStaticAlloc( numPortalAreas * sizeof( idScreenRect ) );
 	
 	// set the doubly linked lists
 	SetupAreaRefs();
@@ -544,7 +541,6 @@ void idRenderWorldLocal::ReadBinaryAreaPortals( idFile* file )
 	file->ReadBig( numInterAreaPortals );
 	
 	portalAreas = ( portalArea_t* )R_ClearedStaticAlloc( numPortalAreas * sizeof( portalAreas[0] ) );
-	areaScreenRect = ( idScreenRect* ) R_ClearedStaticAlloc( numPortalAreas * sizeof( idScreenRect ) );
 	
 	// set the doubly linked lists
 	SetupAreaRefs();
@@ -730,7 +726,6 @@ void idRenderWorldLocal::ClearWorld()
 {
 	numPortalAreas = 1;
 	portalAreas = ( portalArea_t* )R_ClearedStaticAlloc( sizeof( portalAreas[0] ) );
-	areaScreenRect = ( idScreenRect* ) R_ClearedStaticAlloc( sizeof( idScreenRect ) );
 	
 	SetupAreaRefs();
 	

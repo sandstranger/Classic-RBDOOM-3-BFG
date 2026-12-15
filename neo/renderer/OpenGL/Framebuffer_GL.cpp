@@ -2017,18 +2017,9 @@ bool Framebuffer::InvalidateAttachments(const GLenum* attachments, GLsizei count
 
     // Call at the beginning of a pass that overwrites the complete attachment.
     // The target is already bound, so this does not add another FBO switch.
-    if (glInvalidateFramebuffer != nullptr)
-    {
-        glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments);
-        r_framebufferInvalidations += count;
-        return true;
-    }
-    if (GLAD_GL_EXT_discard_framebuffer && glDiscardFramebufferEXT != nullptr)
-    {
-        glDiscardFramebufferEXT(GL_FRAMEBUFFER, count, attachments);
-        r_framebufferInvalidations += count;
-        return true;
-    }
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments);
+    r_framebufferInvalidations += count;
+    return true;
 #else
     (void)attachments;
     (void)count;
@@ -2048,12 +2039,9 @@ bool Framebuffer::InvalidateDrawFramebufferAttachments(const GLenum* attachments
     // Used when READ_FRAMEBUFFER and DRAW_FRAMEBUFFER are bound separately
     // for a full-overwrite blit. Invalidate only the destination; rebinding
     // GL_FRAMEBUFFER here would also change the read target.
-    if (glInvalidateFramebuffer != nullptr)
-    {
-        glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, count, attachments);
-        r_framebufferInvalidations += count;
-        return true;
-    }
+    glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, count, attachments);
+    r_framebufferInvalidations += count;
+    return true;
 #else
     (void)attachments;
     (void)count;
@@ -2090,16 +2078,8 @@ void Framebuffer::InvalidateDefaultFramebufferAttachments()
     Unbind();
 
     const GLenum attachments[] = { GL_DEPTH, GL_STENCIL };
-    if (glInvalidateFramebuffer != nullptr)
-    {
-        glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments);
-        r_framebufferInvalidations += 2;
-    }
-    else if (GLAD_GL_EXT_discard_framebuffer && glDiscardFramebufferEXT != nullptr)
-    {
-        glDiscardFramebufferEXT(GL_FRAMEBUFFER, 2, attachments);
-        r_framebufferInvalidations += 2;
-    }
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments);
+    r_framebufferInvalidations += 2;
 #endif
 }
 
@@ -2115,16 +2095,8 @@ void Framebuffer::InvalidateDefaultFramebufferForOverwrite()
     // The next draw covers the whole back buffer, so a tile based GPU
     // must not read the old color, depth or stencil back into its tiles.
     const GLenum attachments[] = { GL_COLOR, GL_DEPTH, GL_STENCIL };
-    if (glInvalidateFramebuffer != nullptr)
-    {
-        glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, attachments);
-        r_framebufferInvalidations += 3;
-    }
-    else if (GLAD_GL_EXT_discard_framebuffer && glDiscardFramebufferEXT != nullptr)
-    {
-        glDiscardFramebufferEXT(GL_FRAMEBUFFER, 3, attachments);
-        r_framebufferInvalidations += 3;
-    }
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, attachments);
+    r_framebufferInvalidations += 3;
 #endif
 }
 

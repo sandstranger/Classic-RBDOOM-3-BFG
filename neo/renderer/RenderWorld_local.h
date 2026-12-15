@@ -170,7 +170,6 @@ public:
 	int						numPortalAreas;
 	int						connectedAreaNum;		// incremented every time a door portal state changes
 	
-	idScreenRect* 			areaScreenRect;
 	
 	doublePortal_t* 		doublePortals;
 	int						numInterAreaPortals;
@@ -226,7 +225,7 @@ public:
 	// RenderWorld_portals.cpp
 	
 	bool					CullEntityByPortals( const idRenderEntityLocal* entity, const portalStack_t* ps );
-	void					AddAreaViewEntities( int areaNum, const portalStack_t* ps );
+	void					AddAreaViewEntities( int areaNum, const portalStack_t* ps, const portalVolume_t* volume );
 	bool					CullLightByPortals( const idRenderLightLocal* light, const portalStack_t* ps );
 	void					AddAreaViewLights( int areaNum, const portalStack_t* ps );
 	void					AddAreaToView( int areaNum, const portalStack_t* ps );
@@ -247,10 +246,6 @@ public:
 	int						GetPortalState( qhandle_t portal );
 	bool					AreasAreConnected( int areaNum1, int areaNum2, portalConnection_t connection ) const;
 	void					FloodConnectedAreas( portalArea_t* area, int portalAttributeIndex );
-	idScreenRect& 			GetAreaScreenRect( int areaNum ) const
-	{
-		return areaScreenRect[areaNum];
-	}
 	
 	//--------------------------
 	// RenderWorld_demo.cpp

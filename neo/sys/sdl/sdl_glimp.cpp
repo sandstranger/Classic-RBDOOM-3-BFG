@@ -227,7 +227,6 @@ bool GLimp_Init( glimpParms_t parms )
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
-	glConfig.driverType = GLDRV_OPENGL_MESA;
 #endif
 	
 	for( int i = 0; i < 4; i++ )

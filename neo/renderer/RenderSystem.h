@@ -117,7 +117,33 @@ enum antiAliasingMode_t
 struct glconfig_t
 {
 	graphicsVendor_t	vendor;
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// Android runs one context, OpenGL ES 3.2 (GLimp_Init refuses anything else): what that context has is known at
+	// compile time, so every test of these folds away instead of being asked again at run time
+	static constexpr graphicsDriverType_t driverType = GLDRV_OPENGL_MESA;	// GLSL ES 3.20 shaders
+	static constexpr float glVersion = 3.2f;
+	static constexpr bool multitextureAvailable = true;
+	static constexpr bool directStateAccess = false;		// desktop GL 4.5
+	static constexpr bool astcTextureCompressionAvailable = true;	// core in ES 3.2
+	static constexpr bool textureLODBiasAvailable = false;	// no GL_TEXTURE_LOD_BIAS in ES
+	static constexpr bool seamlessCubeMapAvailable = false;	// ES cube maps are always seamless: nothing to enable
+	static constexpr bool sRGBFramebufferAvailable = false;	// the renderer's images and targets are linear
+	static constexpr bool vertexBufferObjectAvailable = true;
+	static constexpr bool mapBufferRangeAvailable = true;
+	static constexpr bool vertexArrayObjectAvailable = true;
+	static constexpr bool drawElementsBaseVertexAvailable = true;
+	static constexpr bool fragmentProgramAvailable = true;
+	static constexpr bool glslAvailable = true;
+	static constexpr bool uniformBufferAvailable = true;
+	static constexpr bool twoSidedStencilAvailable = true;
+	static constexpr bool depthBoundsTestAvailable = false;	// no depth bounds test in ES
+	static constexpr bool syncAvailable = true;
+	static constexpr bool framebufferObjectAvailable = true;
+	static constexpr bool framebufferBlitAvailable = true;
+	static constexpr bool gpuSkinningAvailable = true;
+#else
 	graphicsDriverType_t driverType;
+#endif
 	
 	const char* 		renderer_string;
 	const char* 		vendor_string;
@@ -126,7 +152,9 @@ struct glconfig_t
 	const char* 		wgl_extensions_string;
 	const char* 		shading_language_string;
 	
+#if !defined(ANDROID) || defined(USE_VULKAN)
 	float				glVersion;				// atof( version_string )
+#endif
 	
 	int					maxTextureSize;			// queried from GL
 	//int64				maxTextureCoords; //GK: Apparently OpenGL refuses to return this value except if it is 64-bit DEPRECATED
@@ -140,12 +168,13 @@ struct glconfig_t
 	int					depthBits;
 	int					stencilBits;
 	
-	bool				multitextureAvailable;
-	bool				directStateAccess;
 	bool				textureCompressionAvailable;
-	bool				astcTextureCompressionAvailable;	// ASTC LDR: core in OpenGL ES 3.2, else KHR_texture_compression_astc_ldr
 	bool				clipCullDistanceAvailable = false;	// GL_EXT_clip_cull_distance with four clip distances or more (Android)
 	bool				anisotropicFilterAvailable;
+#if !defined(ANDROID) || defined(USE_VULKAN)
+	bool				multitextureAvailable;
+	bool				directStateAccess;
+	bool				astcTextureCompressionAvailable;
 	bool				textureLODBiasAvailable;
 	bool				seamlessCubeMapAvailable;
 	bool				sRGBFramebufferAvailable;
@@ -159,6 +188,7 @@ struct glconfig_t
 	bool				twoSidedStencilAvailable;
 	bool				depthBoundsTestAvailable;
 	bool				syncAvailable;
+#endif
 	bool				timerQueryAvailable;
 	bool				occlusionQueryAvailable;
 	bool				debugOutputAvailable;
@@ -168,14 +198,16 @@ struct glconfig_t
 	bool				gremedyStringMarkerAvailable;
 	bool				vertexHalfFloatAvailable;
 	
-	bool				framebufferObjectAvailable;
 	int					maxRenderbufferSize;
 	int					maxColorAttachments;
 //	bool				framebufferPackedDepthStencilAvailable;
+#if !defined(ANDROID) || defined(USE_VULKAN)
+	bool				framebufferObjectAvailable;
 	bool				framebufferBlitAvailable;
 	
 	// only true with uniform buffer support and an OpenGL driver that supports GLSL >= 1.50
 	bool				gpuSkinningAvailable;
+#endif
 	// RB end
 	
 	stereo3DMode_t		stereo3Dmode;

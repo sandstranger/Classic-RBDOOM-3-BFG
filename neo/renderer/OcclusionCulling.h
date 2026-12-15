@@ -112,12 +112,18 @@ extern idOcclusionCulling	occlusionCulling;
 
 extern idCVar r_useOcclusionCulling;
 extern idCVar r_useScreenRectCulling;
+extern idCVar r_usePortalVolumeCulling;
 extern idCVar r_useShadowCasterCulling;
 extern idCVar r_showCulling;
 
 // R_RenderView, after the portal flood: tightens the scissor rect of each visible entity to its projected bounds,
 // culls the entities outside it or hidden behind the static world, prepares the per surface culling
 void R_CullViewEntities();
+
+// the surface bounds (local to vEnt) are seen through one of the portal chains its model is seen through
+// (vEnt->portalVolumes): false if they are outside the planes of every one of them; else rect is cut to the union of the
+// rects of the chains that see them
+bool R_BoundsInPortalVolumes( const viewEntity_t* vEnt, const idBounds& localBounds, idScreenRect& rect );
 
 // the screen rect of a box through mvp, inside the view frustum (fully clipped): false if the box is outside it
 bool R_ScreenRectForBounds( const idRenderMatrix& mvp, const idBounds& bounds, idScreenRect& rect );

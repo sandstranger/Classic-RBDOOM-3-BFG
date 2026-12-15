@@ -97,6 +97,7 @@ struct backEndCounters_t
 	int		c_shadowVolumeBatches;	// the batches
 	int		c_lightDepthBoundsQuads;// StencilClearLight's depth bound quads
 	int		c_shadowMapSides;		// shadow map sides rendered this frame
+	int		c_shadowMapSidesUnseen;	// point light sides the frame atlas left out: no visible lit surface is in them
 	int		c_shadowCasterDraws;	// caster draws into shadow maps
 	int		c_shadowCacheHits;		// lights sampled from the shadow cache, nothing rendered
 	int		c_shadowCacheCopies;	// lights whose cached static casters were copied under their dynamic casters
@@ -414,6 +415,8 @@ private:
 	{
 		const viewLight_t*	vLight;
 		int					numSides;
+		int					sideMask;			// the sides with tiles: a point light's in the frame atlas are the ones a
+												// visible lit surface is in (viewLight_t::shadowReceiverSides)
 		int					tileSize;			// texels of one side, including the guard border
 		int					tileX[6];
 		int					tileY[6];

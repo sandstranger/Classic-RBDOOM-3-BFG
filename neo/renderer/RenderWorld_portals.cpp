@@ -219,7 +219,7 @@ AddAreaViewEntities
 Any models that are visible through the current portalStack will have their scissor rect updated.
 ===================
 */
-void idRenderWorldLocal::AddAreaViewEntities( int areaNum, const portalStack_t* ps )
+void idRenderWorldLocal::AddAreaViewEntities( int areaNum, const portalStack_t* ps, const portalVolume_t* volume )
 {
 	portalArea_t* area = &portalAreas[ areaNum ];
 	
@@ -263,6 +263,23 @@ void idRenderWorldLocal::AddAreaViewEntities( int areaNum, const portalStack_t* 
 		
 		// possibly expand the scissor rect
 		vEnt->scissorRect.Union( ps->rect );
+		
+		// the chains it is seen through: its surfaces are culled by their planes (tr_frontend_addmodels.cpp)
+		if( volume == NULL )
+		{
+			vEnt->numPortalVolumes = -1;
+		}
+		else if( vEnt->numPortalVolumes >= 0 )
+		{
+			if( vEnt->numPortalVolumes < MAX_VIEW_ENTITY_PORTAL_VOLUMES )
+			{
+				vEnt->portalVolumes[vEnt->numPortalVolumes++] = volume;
+			}
+			else
+			{
+				vEnt->numPortalVolumes = -1;
+			}
+		}
 	}
 }
 
@@ -411,8 +428,22 @@ void idRenderWorldLocal::AddAreaToView( int areaNum, const portalStack_t* ps )
 	// mark the viewCount, so r_showPortals can display the considered portals
 	portalAreas[ areaNum ].viewCount = tr.viewCount;
 	
+	// the planes and the rect of this chain, kept for culling the surfaces of the models seen through it: the stack
+	// is gone once the flood is
+	portalVolume_t* volume = NULL;
+	if( r_usePortalVolumeCulling.GetBool() && portalAreas[ areaNum ].entityRefs.areaNext != &portalAreas[ areaNum ].entityRefs )
+	{
+		volume = ( portalVolume_t* )R_FrameAlloc( sizeof( portalVolume_t ) + ( ps->numPortalPlanes > 1 ? ps->numPortalPlanes - 1 : 0 ) * sizeof( idPlane ) );
+		volume->rect = ps->rect;
+		volume->numPlanes = ps->numPortalPlanes;
+		for( int i = 0; i < ps->numPortalPlanes; i++ )
+		{
+			volume->planes[i] = ps->portalPlanes[i];
+		}
+	}
+	
 	// add the models and lights, using more precise culling to the planes
-	AddAreaViewEntities( areaNum, ps );
+	AddAreaViewEntities( areaNum, ps, volume );
 	AddAreaViewLights( areaNum, ps );
 }
 
@@ -513,15 +544,6 @@ void idRenderWorldLocal::FloodViewThroughArea_r( const idVec3& origin, int areaN
 	
 	// cull models and lights to the current collection of planes
 	AddAreaToView( areaNum, ps );
-	
-	if( areaScreenRect[areaNum].IsEmpty() )
-	{
-		areaScreenRect[areaNum] = ps->rect;
-	}
-	else
-	{
-		areaScreenRect[areaNum].Union( ps->rect );
-	}
 	
 	// go through all the portals
 	for( const portal_t* p = area->portals; p != NULL; p = p->next )
@@ -671,7 +693,6 @@ void idRenderWorldLocal::FlowViewThroughPortals( const idVec3& origin, int numPl
 	{
 		for( int i = 0; i < numPortalAreas; i++ )
 		{
-			areaScreenRect[i] = tr.viewDef->scissor;
 			AddAreaToView( i, &ps );
 		}
 	}
@@ -759,13 +780,6 @@ void idRenderWorldLocal::FindViewLightsAndEntities()
 	// clear the visible lightDef and entityDef lists
 	tr.viewDef->viewLights = NULL;
 	tr.viewDef->viewEntitys = NULL;
-	
-	// all areas are initially not visible, but each portal
-	// chain that leads to them will expand the visible rectangle
-	for( int i = 0; i < numPortalAreas; i++ )
-	{
-		areaScreenRect[i].Clear();
-	}
 	
 	// find the area to start the portal flooding in
 	if( !r_usePortals.GetBool() )

@@ -342,12 +342,14 @@ R_CheckPortableExtensions
 // RB: replaced QGL with GLEW
 static void R_CheckPortableExtensions()
 {
+#ifndef ANDROID
 	glConfig.glVersion = atof( glConfig.version_string );
 	const char* badVideoCard = idLocalization::GetString( "#str_06780" );
 	if( glConfig.glVersion < 2.0f )
 	{
 		idLib::FatalError( "%s", badVideoCard );
 	}
+#endif
 	
 	if( idStr::Icmpn( glConfig.vendor_string, "ATI ", 4 ) == 0 || idStr::Icmpn( glConfig.vendor_string, "AMD ", 4 ) == 0 )
 	{
@@ -377,8 +379,6 @@ static void R_CheckPortableExtensions()
 			glConfig.driverType = GLDRV_OPENGL_MESA;
 		}
 	}
-#else
-    glConfig.driverType = GLDRV_OPENGL_MESA;
 #endif
 	// RB end
 #ifndef ANDROID
@@ -409,12 +409,8 @@ static void R_CheckPortableExtensions()
 	// multisampled render targets that resolve on the tile: GLES 3.0 has no multisample textures
 	glConfig.hasMSAAEXT = GLAD_GL_EXT_multisampled_render_to_texture != 0 && glFramebufferTexture2DMultisampleEXT != nullptr;
     glConfig.textureCompressionAvailable = g_enableDXTSupport && IsDXTBCSupported();
-    // ASTC LDR: the DXT images without S3TC and the forced compression of the RGBA ones (Image_GL.cpp)
-    glConfig.astcTextureCompressionAvailable = GLAD_GL_ES_VERSION_3_2 || GLAD_GL_KHR_texture_compression_astc_ldr;
-    common->Printf("ASTC LDR textures: %s; DXT: %s\n", glConfig.astcTextureCompressionAvailable ? "yes" : "no",
-                   glConfig.textureCompressionAvailable ? "in hardware" : (glConfig.astcTextureCompressionAvailable ?
-                   "transcoded to ASTC" : "decoded to RGBA8"));
-    glConfig.multitextureAvailable = true;
+    // ASTC LDR (core in ES 3.2): the DXT images without S3TC and the forced compression of the RGBA ones (Image_GL.cpp)
+    common->Printf("ASTC LDR textures: yes; DXT: %s\n", glConfig.textureCompressionAvailable ? "in hardware" : "transcoded to ASTC");
 	glConfig.anisotropicFilterAvailable = GLAD_GL_EXT_texture_filter_anisotropic;
 #endif
 	if( glConfig.anisotropicFilterAvailable )
@@ -435,37 +431,23 @@ static void R_CheckPortableExtensions()
 	//GK: Use the core direct State Access intead (what purpose the EXT has?)
 #ifndef ANDROID
 	glConfig.directStateAccess = (r_useOpenGLDSA.GetInteger() < 0) ? GLEW_ARB_direct_state_access != 0 && glConfig.glVersion >= 4.5 : r_useOpenGLDSA.GetBool();
-#else
-	glConfig.directStateAccess = false;
-#endif
 	R_PrintExtensionStatus(glConfig.directStateAccess, "GL_ARB_direct_state_access");
+#endif
 	
 	// GL_EXT_texture_lod_bias
 	// The actual extension is broken as specificed, storing the state in the texture unit instead
 	// of the texture object.  The behavior in GL 1.4 is the behavior we use.
 #ifndef ANDROID
 	glConfig.textureLODBiasAvailable = ( glConfig.glVersion >= 1.4 || GLEW_EXT_texture_lod_bias != 0 );
-#else
-	glConfig.textureLODBiasAvailable = false;
-#endif
 	R_PrintExtensionStatus(glConfig.textureLODBiasAvailable, "GL_EXT_texture_lod_bias");
+#endif
 
-#ifdef ANDROID //karin: force setup glConfig's extension support
-	// all of these are core GLES 3.2
-    glConfig.vertexBufferObjectAvailable = true;
-    glConfig.mapBufferRangeAvailable = true;
-    glConfig.vertexArrayObjectAvailable = true;
-    // base vertex draws (GLES 3.2), see SetVertexAttribs
-    glConfig.drawElementsBaseVertexAvailable = true;
-    glConfig.uniformBufferAvailable = true;
-    glConfig.gpuSkinningAvailable = true;
-    glConfig.fragmentProgramAvailable = true;
-
-	// optional extensions on top of GLES 3.2, every one of them has a core fallback
+#ifdef ANDROID
+	// what is core in GLES 3.2 is a compile time constant of glconfig_t (RenderSystem.h); the optional extensions on
+	// top of it, every one of them with a core fallback
 	R_PrintExtensionStatus( glConfig.hasMSAAEXT, "GL_EXT_multisampled_render_to_texture" );
 	R_PrintExtensionStatus( glConfig.hasMSAAEXT && GLAD_GL_EXT_multisampled_render_to_texture2 != 0, "GL_EXT_multisampled_render_to_texture2" );
 	R_PrintExtensionStatus( GLAD_GL_EXT_buffer_storage != 0, "GL_EXT_buffer_storage" );
-	R_PrintExtensionStatus( GLAD_GL_EXT_discard_framebuffer != 0, "GL_EXT_discard_framebuffer" );
 	// the shadow casters of every light and side of a shadow atlas pass in one instanced draw, each clipped to its tile
 	glConfig.clipCullDistanceAvailable = false;
 	if( GLAD_GL_EXT_clip_cull_distance != 0 )
@@ -480,19 +462,13 @@ static void R_CheckPortableExtensions()
 	// GL_ARB_seamless_cube_map
 #ifndef ANDROID
 	glConfig.seamlessCubeMapAvailable = GLEW_ARB_seamless_cube_map != 0;
-#else
-	glConfig.seamlessCubeMapAvailable = false;
-#endif
 	R_PrintExtensionStatus(glConfig.seamlessCubeMapAvailable, "GL_ARB_seamless_cube_map");
 	r_useSeamlessCubeMap.SetModified();		// the CheckCvars() next frame will enable / disable it
 	
 	// GL_ARB_framebuffer_sRGB
-#ifndef ANDROID
 	glConfig.sRGBFramebufferAvailable = GLEW_ARB_framebuffer_sRGB != 0;
-#else
-	glConfig.sRGBFramebufferAvailable = false;
-#endif
 	r_useSRGB.SetModified();		// the CheckCvars() next frame will enable / disable it
+#endif
 
 #ifndef ANDROID
 	// GL_ARB_vertex_buffer_object
@@ -541,8 +517,10 @@ static void R_CheckPortableExtensions()
 		glGetIntegerv( GL_MAX_TEXTURE_IMAGE_UNITS, ( GLint* )&glConfig.maxTextureImageUnits );
 //	}
 
+#ifndef ANDROID
     // GLSL, core in OpenGL > 2.0
 	glConfig.glslAvailable = ( glConfig.glVersion >= 2.0f );
+#endif
 	
 	// GL_ARB_uniform_buffer_object
 #ifndef ANDROID
@@ -565,9 +543,6 @@ static void R_CheckPortableExtensions()
 	glConfig.twoSidedStencilAvailable = ( glConfig.glVersion >= 2.0f ) || GLEW_ATI_separate_stencil != 0;
 	// GL_EXT_depth_bounds_test
 	glConfig.depthBoundsTestAvailable = GLEW_EXT_depth_bounds_test != 0;
-#else
-	glConfig.twoSidedStencilAvailable = false;
-	glConfig.depthBoundsTestAvailable = false;
 #endif
 
 	// GL_ARB_sync
@@ -595,25 +570,19 @@ static void R_CheckPortableExtensions()
 	// GL_ARB_framebuffer_object
 #ifndef ANDROID
 	glConfig.framebufferObjectAvailable = GLEW_ARB_framebuffer_object != 0;
-#else
-    glConfig.framebufferObjectAvailable = true;
-    glConfig.syncAvailable = true;
-#endif
-
 	R_PrintExtensionStatus(glConfig.framebufferObjectAvailable, "GL_ARB_framebuffer_object");
+#endif
 	if( glConfig.framebufferObjectAvailable )
 	{
 		glGetIntegerv( GL_MAX_RENDERBUFFER_SIZE, &glConfig.maxRenderbufferSize );
 		glGetIntegerv( GL_MAX_COLOR_ATTACHMENTS, &glConfig.maxColorAttachments );
 	}
 	
-	// GL_EXT_framebuffer_blit
 #ifndef ANDROID
+	// GL_EXT_framebuffer_blit
 	glConfig.framebufferBlitAvailable = GLEW_EXT_framebuffer_blit != 0;
-#else
-	glConfig.framebufferBlitAvailable = true;
-#endif
 	R_PrintExtensionStatus(glConfig.framebufferBlitAvailable, "GL_EXT_framebuffer_blit");
+#endif
 	
 	// GL_ARB_debug_output
 #ifndef ANDROID
@@ -759,10 +728,6 @@ void idRenderBackend::Init()
 	// the renderer and its shaders are GLES 3.2 / GLSL ES 3.20 on every device (GLimp_Init refuses less)
 	idLib::Printf( "GLES driver      : %s, GLSL %s\n", glConfig.version_string != NULL ? glConfig.version_string : "?",
 				   glConfig.shading_language_string != NULL ? glConfig.shading_language_string : "?" );
-	if( !GLAD_GL_ES_VERSION_3_2 )
-	{
-		idLib::FatalError( "System doesn't support OpenGL ES 3.2" );
-	}
 	glConfig.version_string = "320 es";
 	glConfig.shading_language_string = "320";
 	// before R_CheckPortableExtensions makes the global vertex array object: the test leaves 0 bound
@@ -800,6 +765,7 @@ void idRenderBackend::Init()
 		}
 		idLib::Printf("\n");
 	}
+#ifndef ANDROID	// GLSL ES 3.20 and its own shader cache (glsles-3_20) on Android
 	if (glslVersion < 1.5f) { //GK: GLSL Version HACK. After GLSL 1.50 (GL 3.2) GLSL and GL Versions come in sync so there is no GLSL 3.00 but there is 3.00 es
 		idLib::FatalError("System doesn't support minimum required OpenGL Version 3.2 or OpenGL ES 3.0");
 	}
@@ -810,6 +776,7 @@ void idRenderBackend::Init()
 		}
 	}
 	r_oldGLSLVersion.SetFloat(glslVersion);
+#endif
 	// OpenGL driver constants
 	GLint temp;
 	glGetIntegerv( GL_MAX_TEXTURE_SIZE, &temp );
@@ -1266,11 +1233,7 @@ static void R_MDI_TestDriver()
 	s_mdiAvailable = false;
 	s_mdiThread = pthread_self();
 	const char* failure = NULL;
-	if( !GLAD_GL_ES_VERSION_3_1 )
-	{
-		failure = "the context is below OpenGL ES 3.1";
-	}
-	else if( !R_MDI_ContextListsExtension( "GL_EXT_multi_draw_indirect" ) )
+	if( !R_MDI_ContextListsExtension( "GL_EXT_multi_draw_indirect" ) )
 	{
 		failure = "not listed by the driver";
 	}

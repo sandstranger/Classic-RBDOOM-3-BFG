@@ -951,6 +951,8 @@ void R_OptimizeViewLightsList()
 	// which holds each of them. Shadows left without a rect can't touch a lit pixel.
 	for( viewLight_t* vLight = tr.viewDef->viewLights; vLight != NULL; vLight = vLight->next )
 	{
+		// a point light's shadow map sides a visible lit surface is in (each interaction has the sides it is outside of)
+		int receiverSides = 0;
 		drawSurf_t* const chains[3] = { vLight->globalInteractions, vLight->localInteractions, vLight->translucentInteractions };
 		for( int i = 0; i < 3; i++ )
 		{
@@ -961,8 +963,10 @@ void R_OptimizeViewLightsList()
 				surf->scissorRect.y1 = vLight->scissorRect.y1;
 				surf->scissorRect.x2 = vLight->scissorRect.x2;
 				surf->scissorRect.y2 = vLight->scissorRect.y2;
+				receiverSides |= ~surf->shadowMapCulledSides & 63;
 			}
 		}
+		vLight->shadowReceiverSides = ( vLight->pointLight && !vLight->parallel && receiverSides != 0 ) ? receiverSides : 0;
 		// (the shadow volume jobs may still write zmin / zmax of these, never x / y or the chain)
 		drawSurf_t** const shadowChains[2] = { &vLight->localShadows, &vLight->globalShadows };
 		for( int i = 0; i < 2; i++ )

@@ -3066,7 +3066,7 @@ void idRenderBackend::RenderInteractions( const drawSurf_t* surfList, const view
 		jitterTexScale[0] = r_shadowMapJitterScale.GetFloat() * jitterSampleScale;	// TODO shadow buffer size fraction shadowMapSize / maxShadowMapSize
 		jitterTexScale[1] = r_shadowMapJitterScale.GetFloat() * jitterSampleScale;
 		jitterTexScale[2] = -r_shadowMapBiasScale.GetFloat();
-		jitterTexScale[3] = 0.0f;
+		jitterTexScale[3] = r_shadowMapNormalOffset.GetFloat();	// texels of the normal offset (interactionSM)
 		SetFragmentParm( RENDERPARM_JITTERTEXSCALE, jitterTexScale ); // rpJitterTexScale
 		
 		float jitterTexOffset[4];
@@ -6529,7 +6529,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 	{
 		atlasSize = Min( atlasSize, glConfig.maxTextureSize );
 	}
-	if( atlasSize < shadowMapResolutions[MAX_SHADOWMAP_RESOLUTIONS - 1] )
+	if( atlasSize < SHADOW_ATLAS_MIN_TILE )
 	{
 		return;
 	}
@@ -6554,7 +6554,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 	};
 	atlasRequest_t requests[MAX_SHADOW_ATLAS_LIGHTS];
 	int numRequests = 0;
-	const int minTileSize = shadowMapResolutions[MAX_SHADOWMAP_RESOLUTIONS - 1];
+	const int minTileSize = SHADOW_ATLAS_MIN_TILE;
 
 	for( const emptyCommand_t* cmd = cmds; cmd != NULL && numRequests < MAX_SHADOW_ATLAS_LIGHTS; cmd = ( const emptyCommand_t* )cmd->next )
 	{
@@ -7662,7 +7662,7 @@ void idRenderBackend::LightBatchSetGlobals()
 	const float screenCorrectionParm[4] = { 1.0f / ( JITTER_SIZE * shadowMapSamples ), 1.0f / JITTER_SIZE, 0.0f, 0.0f };
 	SetFragmentParm( RENDERPARM_SCREENCORRECTIONFACTOR, screenCorrectionParm );
 
-	const float jitterTexScale[4] = { r_shadowMapJitterScale.GetFloat(), r_shadowMapJitterScale.GetFloat(), -r_shadowMapBiasScale.GetFloat(), 0.0f };
+	const float jitterTexScale[4] = { r_shadowMapJitterScale.GetFloat(), r_shadowMapJitterScale.GetFloat(), -r_shadowMapBiasScale.GetFloat(), r_shadowMapNormalOffset.GetFloat() };
 	SetFragmentParm( RENDERPARM_JITTERTEXSCALE, jitterTexScale );
 
 	float jitterTexOffset[4] = { 0.0f, 0.0f, 0.0f, 0.0f };

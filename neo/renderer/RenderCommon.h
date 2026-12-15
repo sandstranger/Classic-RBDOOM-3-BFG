@@ -1180,6 +1180,7 @@ extern idCVar r_shadowMapFrustumFOV;
 extern idCVar r_shadowMapSingleSide;
 extern idCVar r_shadowMapImageSize;
 extern idCVar r_shadowMapJitterScale;
+extern idCVar r_shadowMapNormalOffset;
 extern idCVar r_shadowMapBiasScale;
 extern idCVar r_shadowMapRandomizeJitter;
 extern idCVar r_shadowMapSamples;

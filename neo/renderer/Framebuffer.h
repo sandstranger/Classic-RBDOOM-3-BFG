@@ -42,6 +42,9 @@ constexpr int MAX_COLOR_ATTACHMENTS = 16;
 
 
 extern const int shadowMapResolutions[MAX_SHADOWMAP_RESOLUTIONS];
+// the shadow atlas's cell: its smallest tile, so a crowded frame can still halve the least important lights' tiles
+// below the smallest LOD (ShadowAtlasPass) instead of sending them to per light shadow maps
+constexpr int SHADOW_ATLAS_MIN_TILE = 128;
 
 
 class idImage;

@@ -249,13 +249,17 @@ idCVar r_useVirtualScreenResolution( "r_useVirtualScreenResolution", "1", CVAR_R
 
 // RB: shadow mapping parameters
 idCVar r_useShadowMapping( "r_useShadowMapping", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "use shadow mapping instead of stencil shadows" );
-idCVar r_shadowMapDepth16( "r_shadowMapDepth16", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "GLES: 16 bit instead of 24 bit depth for the shadow atlas, the shadow cache and the shadow map arrays, half their storage and bandwidth. The polygon offset scales with the format, the depth steps stay below a unit up to about 600 units from the light; check large lights for acne before turning it on" );
+// 16 bit by default: against the stencil shadows of the same views the 16 bit atlas lost nothing with the normal offset
+// (643 thousand pixels more than 16 levels off, 1.44 levels mean; 645 thousand and 1.44 with 24 bit), half the atlas's and
+// the cache's storage and the bandwidth of every pass that writes or reads them
+idCVar r_shadowMapDepth16( "r_shadowMapDepth16", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "GLES: 16 bit instead of 24 bit depth for the shadow atlas, the shadow cache and the shadow map arrays, half their storage and bandwidth. The polygon offset scales with the format, the depth steps stay below a unit up to about 600 units from the light; check large lights for acne before turning it on" );
 // not archived and not called r_maxShadowedLights any more: configs saved that one as 8
 idCVar r_shadowedLightBudget( "r_shadowedLightBudget", "0", CVAR_RENDERER | CVAR_INTEGER, "0 = every light keeps its shadows. Otherwise the most lights of a view that render shadows, stencil or shadow maps: the ones covering the most of the screen with the brightest light. The other lights still light the view, without shadows: a light that gets smaller on screen as the camera moves away loses them, they pop on and off. Parallel lights are always shadowed and don't count", 0, 256 );
 idCVar r_shadowMapFrustumFOV( "r_shadowMapFrustumFOV", "92", CVAR_RENDERER | CVAR_FLOAT, "oversize FOV for point light side matching" );
 idCVar r_shadowMapSingleSide( "r_shadowMapSingleSide", "-1", CVAR_RENDERER | CVAR_INTEGER, "only draw a single side (0-5) of point lights" );
 idCVar r_shadowMapImageSize( "r_shadowMapImageSize", "256", CVAR_RENDERER | CVAR_INTEGER, "", 128, 2048 );
 idCVar r_shadowMapJitterScale( "r_shadowMapJitterScale", "3", CVAR_RENDERER | CVAR_FLOAT, "scale factor for jitter offset" );
+idCVar r_shadowMapNormalOffset( "r_shadowMapNormalOffset", "1.5", CVAR_RENDERER | CVAR_FLOAT, "texels of a light's shadow map the shadow lookup moves off the surface along its normal (interactionSM, the multi light slots): the surface clears its own depth by as much as the map is coarse there", 0.0f, 8.0f );
 idCVar r_shadowMapBiasScale( "r_shadowMapBiasScale", "0.0001", CVAR_RENDERER | CVAR_FLOAT, "scale factor for jitter bias" );
 idCVar r_shadowMapRandomizeJitter( "r_shadowMapRandomizeJitter", "0", CVAR_RENDERER | CVAR_BOOL, "randomly offset jitter texture each draw" );
 idCVar r_shadowMapSamples( "r_shadowMapSamples", "1", CVAR_RENDERER | CVAR_INTEGER, "0, 1, 4, or 16" );
@@ -263,10 +267,16 @@ idCVar r_shadowMapSplits( "r_shadowMapSplits", "1", CVAR_RENDERER | CVAR_INTEGER
 idCVar r_shadowMapSplitWeight( "r_shadowMapSplitWeight", "0.9", CVAR_RENDERER | CVAR_FLOAT, "" );
 idCVar r_shadowMapLodScale( "r_shadowMapLodScale", "0.4", CVAR_ARCHIVE|CVAR_RENDERER | CVAR_FLOAT, "",0.0f, 2.0f ); //GK: Lowered to 0.4 for performance
 idCVar r_shadowMapLodBias( "r_shadowMapLodBias", "0", CVAR_RENDERER | CVAR_INTEGER, "" );
-idCVar r_shadowMapPolygonFactor( "r_shadowMapPolygonFactor", "1.5", CVAR_RENDERER | CVAR_FLOAT, "polygonOffset factor for drawing shadow buffer" );
-idCVar r_shadowMapPolygonOffset( "r_shadowMapPolygonOffset", "32", CVAR_RENDERER | CVAR_FLOAT, "polygonOffset units for drawing shadow buffer" );
+// With the receivers' normal offset (r_shadowMapNormalOffset) the casters need only a small offset: the 1.5 / 32 they
+// had (and the depth scale below) detached the shadows from what cast them far from the light. Against the stencil
+// shadows of the same views on the Linux stand (six maps, 24 views) the normal offset of 1.5 texels with 1 / 8 and no
+// depth scale left 645 thousand pixels more than 16 levels off and a mean of 1.44 levels, 697 thousand and 1.59 with the
+// old biases (the noisy four tap kernel, its twelfth of light in every shadow and the 64 / 128 texel sides: 1.04
+// million and 3.21).
+idCVar r_shadowMapPolygonFactor( "r_shadowMapPolygonFactor", "1", CVAR_RENDERER | CVAR_FLOAT, "polygonOffset factor for drawing shadow buffer" );
+idCVar r_shadowMapPolygonOffset( "r_shadowMapPolygonOffset", "8", CVAR_RENDERER | CVAR_FLOAT, "polygonOffset units for drawing shadow buffer" );
 idCVar r_shadowMapOccluderFacing( "r_shadowMapOccluderFacing", "2", CVAR_RENDERER | CVAR_INTEGER, "0 = front faces, 1 = back faces, 2 = twosided" );
-idCVar r_shadowMapRegularDepthBiasScale( "r_shadowMapRegularDepthBiasScale", "0.99971", CVAR_RENDERER | CVAR_FLOAT, "shadowmap bias to fight shadow acne for point and spot lights" );
+idCVar r_shadowMapRegularDepthBiasScale( "r_shadowMapRegularDepthBiasScale", "1", CVAR_RENDERER | CVAR_FLOAT, "shadowmap bias to fight shadow acne for point and spot lights (a scale of the perspective depth: its bias grows with the square of the distance; r_shadowMapNormalOffset does it now)" );
 idCVar r_shadowMapSunDepthBiasScale( "r_shadowMapSunDepthBiasScale", "0.999991", CVAR_RENDERER | CVAR_FLOAT, "shadowmap bias to fight shadow acne for cascaded shadow mapping with parallel lights" );
 
 // RB: HDR parameters
@@ -2439,8 +2449,23 @@ srfTriangles_t* R_MakeTestImageTriangles()
 idRenderSystemLocal::Init
 ===============
 */
+#if defined(ANDROID) && !defined(USE_VULKAN)
+static idCVar r_shadowMapDepth16Defaulted( "r_shadowMapDepth16Defaulted", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+	"set once r_shadowMapDepth16 has been turned on, its default since the configs saved it as 0" );
+#endif
+
 void idRenderSystemLocal::Init()
 {
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// a config saved before the 16 bit default kept the 24 bit shadow depth: turned on once (the atlas is made later, on
+	// the first shadow mapped frame); a player who turns it off again keeps it off
+	if( !r_shadowMapDepth16Defaulted.GetBool() )
+	{
+		r_shadowMapDepth16.SetBool( true );
+		r_shadowMapDepth16Defaulted.SetBool( true );
+	}
+#endif
+
 	common->Printf( "------- Initializing renderSystem --------\n" );
 	
 	// clear all our internal state

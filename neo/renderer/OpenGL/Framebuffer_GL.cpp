@@ -92,7 +92,12 @@ static idCVar r_useTileBasedOptimizations("r_useTileBasedOptimizations", "1",
 static idCVar r_renderTargetIdleFrames( "r_renderTargetIdleFrames", "600", CVAR_RENDERER | CVAR_INTEGER,
         "frames a per light shadow map array or a shadow atlas keeps its storage after its last use", 1, 100000 );
 
-const int shadowMapResolutions[MAX_SHADOWMAP_RESOLUTIONS] = { 512, 256, 256, 128, 64 };
+// Side resolution of the shadow maps by LOD (vLight->shadowLOD; point and projected lights use 1 and up, LOD 0 is the
+// sun's). r_shadowMapLodScale 0.4 puts nearly every light at LOD 3 or 4: 128 or 64 texels for a 92 degree cube side
+// were blocks of a hand's width on the floor next to the light, and the polygon offset the casters needed at that size
+// detached the shadows from what cast them. 256 at the least now, 512 for a light that fills the screen; the atlas
+// still halves the least important lights' tiles down to SHADOW_ATLAS_MIN_TILE when a frame has too many.
+const int shadowMapResolutions[MAX_SHADOWMAP_RESOLUTIONS] = { 1024, 512, 512, 256, 256 };
 
 idList<Framebuffer*> Framebuffer::framebuffers;
 RenderTargetPool Framebuffer::renderTargetPool;

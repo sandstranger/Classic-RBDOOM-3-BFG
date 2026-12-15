@@ -838,9 +838,11 @@ public:
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	// False when the renderprogs on the device predate USE_GPU_INSTANCING. The "_instanced"
 	// programs are plain ones then and would draw every instance of a batch on the first one.
+	// r_useGPUInstancing 0 turns the instanced draws off (a comparison).
 	bool		GPUInstancingShadersReady() const
 	{
-		return gpuInstancingShadersReady;
+		extern idCVar r_useGPUInstancing;
+		return gpuInstancingShadersReady && r_useGPUInstancing.GetBool();
 	}
 #endif
 

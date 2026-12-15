@@ -839,12 +839,19 @@ const char* fragmentInsert =
 };
 
 // GLSL ES 3.20: the renderer draws with an ES 3.2 context and nothing below it, see idRenderBackend::Init
+// vertex programs converted before the invariant position are regenerated: RenderProgs_GL.cpp looks for this. The markers
+// are #define lines, the conversion drops the comments: comment markers were never in the cache, every start
+// converted all the renderprogs again
+#define GLSL_ES_VERTEX_MARKER "INVARIANT_POSITION"
+// invariant gl_Position: the passes of a surface (depth, interactions, multi light draws, instanced or not) test each
+// other's depth for equality; without it a compiler may fuse the position's dot products differently per program
 const char* vertexInsert_GLSL_ES_3_00 =
         {
                 "#version 320 es\n"
                 "#define PC\n"
-                "// TBR_MOBILE_SHADER_PATH\n"
+                "#define " GLSL_ES_VERTEX_MARKER "\n"
                 "precision highp float;\n"
+                "invariant gl_Position;\n"
                 "\n"
                 "float saturate( float v ) { return clamp( v, 0.0, 1.0 ); }\n"
                 "vec2 saturate( vec2 v ) { return clamp( v, 0.0, 1.0 ); }\n"
@@ -879,8 +886,7 @@ const char* fragmentInsert_GLSL_ES_3_00 =
         {
                 "#version 320 es\n"
                 "#define PC\n"
-                "// TBR_MOBILE_SHADER_PATH\n"
-                "// " GLSL_ES_FRAGMENT_MARKER "\n"
+                "#define " GLSL_ES_FRAGMENT_MARKER "\n"
                 "precision highp float;\n"
                 "precision mediump sampler2D;\n"
                 "precision mediump sampler2DShadow;\n"

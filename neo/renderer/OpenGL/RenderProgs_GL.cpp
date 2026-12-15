@@ -189,9 +189,10 @@ void idRenderProgManager::LoadShader( shader_t& shader )
 		void* cachedGLSL = NULL;
 		if( fileSystem->ReadFile( outFileGLSL.c_str(), &cachedGLSL ) > 0 && cachedGLSL != NULL )
 		{
-			// fragment programs: also those converted before texture_color's alpha test variants (no discard otherwise)
+			// fragment programs: also those converted before texture_color's alpha test variants (no discard otherwise),
+			// vertex programs: also those converted before the invariant position (GLSL_ES_VERTEX_MARKER)
 			missingTbrMobileShaderPath = strstr( ( const char* )cachedGLSL,
-				shader.stage == SHADER_STAGE_FRAGMENT ? "TBDR_ALPHA_TEST_VARIANTS" : "TBR_MOBILE_SHADER_PATH" ) == NULL;
+				shader.stage == SHADER_STAGE_FRAGMENT ? "TBDR_ALPHA_TEST_VARIANTS" : "INVARIANT_POSITION" ) == NULL;
 		}
 		if( cachedGLSL != NULL )
 		{
@@ -791,6 +792,10 @@ bool idRenderProgManager::EngineProgramReady( int builtin ) const
 	return builtin >= 0 && builtin < MAX_BUILTINS && builtinShaders[builtin] == builtin && builtin < renderProgs.Num()
 		   && renderProgs[builtin].progId != INVALID_PROGID;
 }
+
+#if defined(ANDROID) && !defined(USE_VULKAN)
+idCVar r_useGPUInstancing( "r_useGPUInstancing", "1", CVAR_RENDERER | CVAR_BOOL, "draw the surfaces of a same geometry in one instanced draw (0: one draw each, for comparisons)" );
+#endif
 
 /*
 ================================================================================================

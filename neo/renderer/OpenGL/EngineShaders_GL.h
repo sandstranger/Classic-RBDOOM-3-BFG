@@ -76,9 +76,9 @@ The slots are in lightbatch_ubo (binding 1), LB_VEC4S vec4 per slot, in view spa
 	1..4	the volume, view space to the 0..1 cube of the light
 	5..8	projection s t q and falloff s, with the texture matrix of the stage
 	9		light color rgb, the specular is twice it like the interactions
-	10		x shadow atlas texel size, y depth bias scale, z 1 when the cache atlas holds the maps,
-			w 1 when the triangles facing away from the light stay dark, as the light tris of
-			the interaction leave them out
+	10		x shadow atlas texel size, y depth bias scale, z 1 when the cache atlas holds the maps
+			(the triangles facing away from a light: a draw only has the triangles of the slots
+			rpUser0 turns on, those whose interactions' light tris hold them)
 	11		parallel light cascade distances
 	12..35	view space to shadow atlas, 4 rows per side
 An unused slot has a zero volume and adds nothing.
@@ -173,8 +173,10 @@ static const char* const forwardLightsCommon =
 	"#endif\n"
 	"\n"
 	// what the light stage of slot b adds to the pixel
+	// lightVectorT: the vector to the light in the tangent space of the vertexes, interpolated, as interaction.vs
+	// gives it (normal, viewVector in that space too), so the slot lights the pixel as its interaction would
 	"vec3 LB_Light( int b, mediump sampler2D falloffMap, mediump sampler2D projectionMap, vec4 position, vec3 normal, vec3 viewVector,\n"
-	"			   vec3 albedo, vec3 specular, float viewDepth, vec3 faceNormal )\n"
+	"			   vec3 lightVectorT, vec3 albedo, vec3 specular, float viewDepth )\n"
 	"{\n"
 	"	if( !LB_Inside( b, position ) )\n"
 	"	{\n"
@@ -184,12 +186,6 @@ static const char* const forwardLightsCommon =
 	"	vec4 origin = lightBatch[ b ];\n"
 	"	float type = origin.w;\n"
 	"	vec3 toLight = origin.xyz - position.xyz;\n"
-	"\n"
-	// the interaction left the triangles facing away from the light out, 10.w is 1 then
-	"	if( lightBatch[ b + 10 ].w > 0.5 && type != 1.0 && dot( faceNormal, toLight ) < 0.0 )\n"
-	"	{\n"
-	"		return vec3( 0.0 );\n"
-	"	}\n"
 	"\n"
 	"	vec3 lightProjection = vec3( dot( position, lightBatch[ b + 5 ] ), dot( position, lightBatch[ b + 6 ] ), dot( position, lightBatch[ b + 7 ] ) );\n"
 	"	float falloff = dot( position, lightBatch[ b + 8 ] );\n"
@@ -203,7 +199,7 @@ static const char* const forwardLightsCommon =
 	"		return albedo * sRGBToLinearRGB( lightColorParm ) * lightProj.rgb * lightFalloff.rgb;\n"
 	"	}\n"
 	"\n"
-	"	vec3 lightVector = normalize( toLight );\n"
+	"	vec3 lightVector = normalize( lightVectorT );\n"
 	"	float ldotN = clamp( dot( normal, lightVector ), 0.0, 1.0 );\n"
 	"#if defined( USE_HALF_LAMBERT )\n"
 	"	float halfLdotN = dot( normal, lightVector ) * 0.5 + 0.5;\n"
@@ -255,7 +251,10 @@ static const renderParm_t forwardLightsVertexParms[] =
 
 // the position the same way as the depth pass, the draws test depth equal against it
 static const char* const forwardLightsVertexShader =
-	"in vec4 in_Position;\n"
+	"in highp vec4 in_Position;\n"
+	// the position code is the renderprogs' word for word (with invariant gl_Position): the depth pass and these draws
+	// must give a vertex the same depth bit for bit, depth equal, and compilers only promise that for the same code
+	"float dot4( vec4 a, vec4 b ) { return dot( a, b ); }\n"
 	"in vec2 in_TexCoord;\n"
 	"in vec4 in_Normal;\n"
 	"in vec4 in_Tangent;\n"
@@ -291,11 +290,19 @@ static const char* const forwardLightsVertexShader =
 	"#define FORWARD_MV_Z rpModelViewMatrixZ\n"
 	"#endif\n"
 	"\n"
+	// the slots' origins in view space (lightBatch[ slot * 36 ].xyz), for the vectors to the lights below
+	"layout( std140 ) uniform lightbatch_ubo\n"
+	"{\n"
+	"	vec4 lightBatch[ 4 * 36 ];\n"
+	"};\n"
+	"\n"
 	"out highp vec4 vofi_TexCoordBumpDiffuse;\n"
 	"out highp vec2 vofi_TexCoordSpecular;\n"
-	"out mediump vec3 vofi_Tangent;\n"
-	"out mediump vec3 vofi_Bitangent;\n"
-	"out mediump vec3 vofi_Normal;\n"
+	"out highp vec3 vofi_ToLight0;\n"
+	"out highp vec3 vofi_ToLight1;\n"
+	"out highp vec3 vofi_ToLight2;\n"
+	"out highp vec3 vofi_ToLight3;\n"
+	"out highp vec3 vofi_ToView;\n"
 	"out highp vec3 vofi_ViewPosition;\n"
 	"out mediump vec4 vofi_Color;\n"
 	"\n"
@@ -335,7 +342,11 @@ static const char* const forwardLightsVertexShader =
 	"	vec3 normal = normalize( vec3( dot( matX.xyz, vNormal.xyz ), dot( matY.xyz, vNormal.xyz ), dot( matZ.xyz, vNormal.xyz ) ) );\n"
 	"	vec3 tangent = normalize( vec3( dot( matX.xyz, vTangent.xyz ), dot( matY.xyz, vTangent.xyz ), dot( matZ.xyz, vTangent.xyz ) ) );\n"
 	"	vec3 bitangent = normalize( vec3( dot( matX.xyz, vBitangent ), dot( matY.xyz, vBitangent ), dot( matZ.xyz, vBitangent ) ) );\n"
-	"	vec4 modelPosition = vec4( dot( matX, in_Position ), dot( matY, in_Position ), dot( matZ, in_Position ), 1.0 );\n"
+	"	vec4 modelPosition;\n"
+	"	modelPosition.x = dot4( matX, in_Position );\n"
+	"	modelPosition.y = dot4( matY, in_Position );\n"
+	"	modelPosition.z = dot4( matZ, in_Position );\n"
+	"	modelPosition.w = 1.0;\n"
 	"#else\n"
 	"	vec4 modelPosition = in_Position;\n"
 	"	vec3 normal = vNormal.xyz;\n"
@@ -343,17 +354,32 @@ static const char* const forwardLightsVertexShader =
 	"	vec3 bitangent = vBitangent;\n"
 	"#endif\n"
 	"\n"
-	"	gl_Position = vec4( dot( modelPosition, FORWARD_MVP_X ), dot( modelPosition, FORWARD_MVP_Y ), dot( modelPosition, FORWARD_MVP_Z ), dot( modelPosition, FORWARD_MVP_W ) );\n"
+	"	gl_Position.x = dot4( modelPosition, FORWARD_MVP_X );\n"
+	"	gl_Position.y = dot4( modelPosition, FORWARD_MVP_Y );\n"
+	"	gl_Position.z = dot4( modelPosition, FORWARD_MVP_Z );\n"
+	"	gl_Position.w = dot4( modelPosition, FORWARD_MVP_W );\n"
 	"\n"
 	"	vec4 texCoord = vec4( in_TexCoord.xy, 0.0, 1.0 );\n"
 	"	vofi_TexCoordBumpDiffuse = vec4( dot( texCoord, rpBumpMatrixS ), dot( texCoord, rpBumpMatrixT ), dot( texCoord, rpDiffuseMatrixS ), dot( texCoord, rpDiffuseMatrixT ) );\n"
 	"	vofi_TexCoordSpecular = vec2( dot( texCoord, rpSpecularMatrixS ), dot( texCoord, rpSpecularMatrixT ) );\n"
 	"\n"
-	// the tangent space and the position in view space, the lights are in view space
-	"	vofi_Tangent = vec3( dot( FORWARD_MV_X.xyz, tangent ), dot( FORWARD_MV_Y.xyz, tangent ), dot( FORWARD_MV_Z.xyz, tangent ) );\n"
-	"	vofi_Bitangent = vec3( dot( FORWARD_MV_X.xyz, bitangent ), dot( FORWARD_MV_Y.xyz, bitangent ), dot( FORWARD_MV_Z.xyz, bitangent ) );\n"
-	"	vofi_Normal = vec3( dot( FORWARD_MV_X.xyz, normal ), dot( FORWARD_MV_Y.xyz, normal ), dot( FORWARD_MV_Z.xyz, normal ) );\n"
+	// interaction.vs: the vectors to the light and to the eye in the tangent space of the vertex (the tangents as the
+	// vertex has them, the vector to the eye normalized first), here from view space: the view matrix keeps the dot
+	// products, a scaled model scales all three alike
+	"	vec3 viewTangent = vec3( dot( FORWARD_MV_X.xyz, tangent ), dot( FORWARD_MV_Y.xyz, tangent ), dot( FORWARD_MV_Z.xyz, tangent ) );\n"
+	"	vec3 viewBitangent = vec3( dot( FORWARD_MV_X.xyz, bitangent ), dot( FORWARD_MV_Y.xyz, bitangent ), dot( FORWARD_MV_Z.xyz, bitangent ) );\n"
+	"	vec3 viewNormal = vec3( dot( FORWARD_MV_X.xyz, normal ), dot( FORWARD_MV_Y.xyz, normal ), dot( FORWARD_MV_Z.xyz, normal ) );\n"
 	"	vofi_ViewPosition = vec3( dot( modelPosition, FORWARD_MV_X ), dot( modelPosition, FORWARD_MV_Y ), dot( modelPosition, FORWARD_MV_Z ) );\n"
+	"	vec3 toLight = lightBatch[ 0 * 36 ].xyz - vofi_ViewPosition;\n"
+	"	vofi_ToLight0 = vec3( dot( viewTangent, toLight ), dot( viewBitangent, toLight ), dot( viewNormal, toLight ) );\n"
+	"	toLight = lightBatch[ 1 * 36 ].xyz - vofi_ViewPosition;\n"
+	"	vofi_ToLight1 = vec3( dot( viewTangent, toLight ), dot( viewBitangent, toLight ), dot( viewNormal, toLight ) );\n"
+	"	toLight = lightBatch[ 2 * 36 ].xyz - vofi_ViewPosition;\n"
+	"	vofi_ToLight2 = vec3( dot( viewTangent, toLight ), dot( viewBitangent, toLight ), dot( viewNormal, toLight ) );\n"
+	"	toLight = lightBatch[ 3 * 36 ].xyz - vofi_ViewPosition;\n"
+	"	vofi_ToLight3 = vec3( dot( viewTangent, toLight ), dot( viewBitangent, toLight ), dot( viewNormal, toLight ) );\n"
+	"	vec3 toView = normalize( -vofi_ViewPosition );\n"
+	"	vofi_ToView = vec3( dot( viewTangent, toView ), dot( viewBitangent, toView ), dot( viewNormal, toView ) );\n"
 	"\n"
 	// interaction.vs: the skinned models have no vertex color
 	"#if defined( USE_GPU_SKINNING )\n"
@@ -373,6 +399,7 @@ static const renderParm_t forwardLightsFragmentParms[] =
 	RENDERPARM_MODELMATRIX_X,		// view space to world space
 	RENDERPARM_MODELMATRIX_Y,
 	RENDERPARM_MODELMATRIX_Z,
+	RENDERPARM_USER0,				// the slots the draw lights, 1 on (DrawForwardLightBatches)
 };
 
 static const char* const forwardLightsFragmentShader =
@@ -391,9 +418,11 @@ static const char* const forwardLightsFragmentShader =
 	"\n"
 	"in highp vec4 vofi_TexCoordBumpDiffuse;\n"
 	"in highp vec2 vofi_TexCoordSpecular;\n"
-	"in mediump vec3 vofi_Tangent;\n"
-	"in mediump vec3 vofi_Bitangent;\n"
-	"in mediump vec3 vofi_Normal;\n"
+	"in highp vec3 vofi_ToLight0;\n"
+	"in highp vec3 vofi_ToLight1;\n"
+	"in highp vec3 vofi_ToLight2;\n"
+	"in highp vec3 vofi_ToLight3;\n"
+	"in highp vec3 vofi_ToView;\n"
 	"in highp vec3 vofi_ViewPosition;\n"
 	"in mediump vec4 vofi_Color;\n"
 	"\n"
@@ -415,12 +444,7 @@ static const char* const forwardLightsFragmentShader =
 	"{\n"
 	"	vec4 position = vec4( vofi_ViewPosition, 1.0 );\n"
 	"\n"
-	// everything with implicit derivatives first, LB_Light returns early for some pixels.
-	// The triangle's plane, turned to the viewer: what the light tris culling of the
-	// interactions tests against the light origin.
-	"	vec3 faceNormal = cross( dFdx( vofi_ViewPosition ), dFdy( vofi_ViewPosition ) );\n"
-	"	faceNormal = ( dot( faceNormal, vofi_ViewPosition ) > 0.0 ) ? -faceNormal : faceNormal;\n"
-	"\n"
+	// everything with implicit derivatives first, LB_Light returns early for some pixels
 	"	mediump vec4 bumpMap = texture( samp0, vofi_TexCoordBumpDiffuse.xy, " TEXTURE_LOD_BIAS_UNIFORM_NAME " );\n"
 	"	mediump vec4 YCoCG = texture( samp2, vofi_TexCoordBumpDiffuse.zw, " TEXTURE_LOD_BIAS_UNIFORM_NAME " );\n"
 	"	mediump vec4 specMapSRGB = texture( samp1, vofi_TexCoordSpecular, " TEXTURE_LOD_BIAS_UNIFORM_NAME " );\n"
@@ -433,21 +457,34 @@ static const char* const forwardLightsFragmentShader =
 	"	localNormal.z = sqrt( abs( dot( localNormal.xy, localNormal.xy ) - 0.25 ) );\n"
 	"	localNormal = normalize( localNormal );\n"
 	"\n"
-	"	vec3 normal = localNormal.x * vofi_Tangent + localNormal.y * vofi_Bitangent + localNormal.z * vofi_Normal;\n"
-	"	float normalLengthSqr = dot( normal, normal );\n"
-	"	normal = ( normalLengthSqr > 1e-12 ) ? normal * inversesqrt( normalLengthSqr ) : vec3( 0.0, 0.0, 1.0 );\n"
+	// the lighting in tangent space, as interaction.ps
+	"	vec3 normal = localNormal;\n"
 	"\n"
 	// interaction.ps multiplies the sum with the vertex color, the same as both of them
 	"	vec3 albedo = diffuseMap * sRGBToLinearRGB( rpDiffuseModifier.rgb ) * vofi_Color.rgb;\n"
 	"	vec3 specular = specMap * sRGBToLinearRGB( rpSpecularModifier.rgb ) * vofi_Color.rgb;\n"
 	"\n"
-	"	vec3 viewVector = normalize( -position.xyz );\n"
+	"	vec3 viewVector = normalize( vofi_ToView );\n"
 	"	float viewDepth = -vofi_ViewPosition.z;\n"
 	"\n"
-	"	vec3 color = LB_Light( 0 * LB_VEC4S, samp6, samp7, position, normal, viewVector, albedo, specular, viewDepth, faceNormal );\n"
-	"	color += LB_Light( 1 * LB_VEC4S, samp8, samp9, position, normal, viewVector, albedo, specular, viewDepth, faceNormal );\n"
-	"	color += LB_Light( 2 * LB_VEC4S, samp10, samp11, position, normal, viewVector, albedo, specular, viewDepth, faceNormal );\n"
-	"	color += LB_Light( 3 * LB_VEC4S, samp12, samp13, position, normal, viewVector, albedo, specular, viewDepth, faceNormal );\n"
+	// the slots the draw's triangles get (rpUser0, DrawForwardLightBatches): those whose interactions draw them
+	"	vec3 color = vec3( 0.0 );\n"
+	"	if( rpUser0.x > 0.5 )\n"
+	"	{\n"
+	"		color += LB_Light( 0 * LB_VEC4S, samp6, samp7, position, normal, viewVector, vofi_ToLight0, albedo, specular, viewDepth );\n"
+	"	}\n"
+	"	if( rpUser0.y > 0.5 )\n"
+	"	{\n"
+	"		color += LB_Light( 1 * LB_VEC4S, samp8, samp9, position, normal, viewVector, vofi_ToLight1, albedo, specular, viewDepth );\n"
+	"	}\n"
+	"	if( rpUser0.z > 0.5 )\n"
+	"	{\n"
+	"		color += LB_Light( 2 * LB_VEC4S, samp10, samp11, position, normal, viewVector, vofi_ToLight2, albedo, specular, viewDepth );\n"
+	"	}\n"
+	"	if( rpUser0.w > 0.5 )\n"
+	"	{\n"
+	"		color += LB_Light( 3 * LB_VEC4S, samp12, samp13, position, normal, viewVector, vofi_ToLight3, albedo, specular, viewDepth );\n"
+	"	}\n"
 	"\n"
 	"	fo_Color = vec4( color, 1.0 );\n"
 	"}\n";
@@ -970,6 +1007,12 @@ static bool R_EngineShaderSource( const char* name, const char* suffix, rpStage_
 	}
 	glsl += defines;
 	glsl += engineShaderCommon;
+	if( stage == SHADER_STAGE_VERTEX )
+	{
+		// the position bit for bit as the renderprogs compute it (they declare it invariant too): the multi light draws
+		// test the depth of the depth pass for equality, a compiler fusing the dot products another way breaks that
+		glsl += "invariant gl_Position;\n\n";
+	}
 
 	R_EngineUniforms( parms, numParms, stage, glsl, layout );
 

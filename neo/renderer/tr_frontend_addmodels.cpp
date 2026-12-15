@@ -1115,6 +1115,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 						// decided when the interaction was made: the cvars may have changed since.
 						// The multi light draws of the back end test the facing per pixel with this.
 						lightDrawSurf->lightBackFaces = ( surfInter == NULL ) || surfInter->lightTrisBackFaces;
+						lightDrawSurf->lightTrisBits = ( surfInter != NULL ) ? surfInter->lightTrisBits : NULL;
 						
 						R_SetupDrawSurfJoints( lightDrawSurf, tri, shader );
 						

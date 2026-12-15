@@ -6948,8 +6948,10 @@ allocated besides, the view stays one render pass.
   uniform buffer upload.
 - The slots of a surface are the batched lights that have an interaction with it, by light,
   LIGHT_BATCH_SLOTS per draw. A pixel only gets the light of a slot inside the light's volume,
-  and not on a triangle facing away from the light when the interaction culled those (light
-  tris), which the program tests with the plane of the triangle.
+  and a triangle only the slots whose interactions draw it: the triangles go by the set of slots
+  whose light tris hold them, a draw per set with those slots on (rpUser0). The triangles facing
+  away from a light are exactly as dark as its interaction leaves them (R_ForwardPairTriangles,
+  surfaceInteraction_t::lightTrisBits for model surfaces).
 - World surfaces of one material with the same slots are one draw: the triangles their lights
   lit, without duplicates, go into a per view index buffer (UploadLightBatchIndexes).
   WorldMergePass leaves the lights that can be batched out of its per light merging for this
@@ -6999,9 +7001,10 @@ static bool R_LightBatchCandidate( const viewLight_t* vLight )
 	{
 		return false;
 	}
-	// a light with shadows of which no caster reaches the view (R_CullShadowBoundsToView): its light tris left out
-	// the triangles facing away from it, the per light draws keep them dark exactly
-	if( vLight->shadowCastersCulled )
+	// stencil shadows: a light with shadows of which no caster reaches the view (R_CullShadowBoundsToView) stays a
+	// light with shadows, drawn per light whether its casters are in the view or not (shadow mapped lights are batched
+	// with or without casters)
+	if( vLight->shadowCastersCulled && !r_useShadowMapping.GetBool() )
 	{
 		return false;
 	}
@@ -7115,9 +7118,8 @@ bool idRenderBackend::LightBatchable( const viewLight_t* vLight ) const
 		return false;
 	}
 
-	// shadows of which no caster reaches the view (R_CullShadowBoundsToView): drawn per light like the lights whose
-	// shadows are there, as R_LightBatchCandidate says
-	if( vLight->shadowCastersCulled )
+	// stencil shadows of which no caster reaches the view (R_CullShadowBoundsToView): drawn per light, as R_LightBatchCandidate
+	if( vLight->shadowCastersCulled && !r_useShadowMapping.GetBool() )
 	{
 		return false;
 	}
@@ -7527,11 +7529,23 @@ int idRenderBackend::CollectSurfaceInteractions( const drawSurf_t* surf, bool am
 	return numInteractions;
 }
 
-// a triangle of a merged world draw, turned so its smallest index is first: the same triangle
-// of two lights' light tris compares equal, the winding stays
+// A triangle of a merged world draw. key: its indexes turned so the smallest is first, the same triangle of two
+// lights' light tris compares equal. v: as the surface has it, what is drawn: the rasterizer interpolates the depth
+// from the first vertex, a turned triangle gets other low bits of depth than the depth pass gave it and fails the
+// depth equal test in stripes. mask: the slots that light it.
 struct forwardTri_t
 {
+	uint32	key[3];
 	uint32	v[3];
+	uint32	mask;
+};
+
+// triangles of a draw that the same slots light: one draw with those slots on (rpUser0)
+struct forwardRange_t
+{
+	uint32	mask;
+	int		firstIndex;		// in the index upload
+	int		numIndexes;
 };
 
 static int R_CompareForwardTris( const void* a, const void* b )
@@ -7540,15 +7554,15 @@ static int R_CompareForwardTris( const void* a, const void* b )
 	const forwardTri_t* tb = ( const forwardTri_t* )b;
 	for( int i = 0; i < 3; i++ )
 	{
-		if( ta->v[i] != tb->v[i] )
+		if( ta->key[i] != tb->key[i] )
 		{
-			return ( ta->v[i] < tb->v[i] ) ? -1 : 1;
+			return ( ta->key[i] < tb->key[i] ) ? -1 : 1;
 		}
 	}
 	return 0;
 }
 
-static void R_AppendForwardTris( idList<forwardTri_t>& tris, const drawSurf_t* surf )
+static void R_AppendForwardTris( idList<forwardTri_t>& tris, const drawSurf_t* surf, uint32 mask )
 {
 	const uint32 baseVertex = ( uint32 )( ( ( surf->ambientCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK ) / sizeof( idDrawVert ) );
 	const triIndex_t* in = surf->staticIndexes;
@@ -7558,25 +7572,73 @@ static void R_AppendForwardTris( idList<forwardTri_t>& tris, const drawSurf_t* s
 		const uint32 b = baseVertex + in[j + 1];
 		const uint32 c = baseVertex + in[j + 2];
 		forwardTri_t& tri = tris.Alloc();
+		tri.mask = mask;
+		tri.v[0] = a;
+		tri.v[1] = b;
+		tri.v[2] = c;
 		if( a <= b && a <= c )
 		{
-			tri.v[0] = a;
-			tri.v[1] = b;
-			tri.v[2] = c;
+			tri.key[0] = a;
+			tri.key[1] = b;
+			tri.key[2] = c;
 		}
 		else if( b <= a && b <= c )
 		{
-			tri.v[0] = b;
-			tri.v[1] = c;
-			tri.v[2] = a;
+			tri.key[0] = b;
+			tri.key[1] = c;
+			tri.key[2] = a;
 		}
 		else
 		{
-			tri.v[0] = c;
-			tri.v[1] = a;
-			tri.v[2] = b;
+			tri.key[0] = c;
+			tri.key[1] = a;
+			tri.key[2] = b;
 		}
 	}
+}
+
+/*
+==================
+R_ForwardPairTriangles
+
+The triangles of a model surface the interaction of a pair draws, as a bit per triangle of the surface (tri): NULL
+for all of them (the interaction lights the back faces too, the triangles out of the light's volume get nothing,
+or the light tris hold all of them). False when that can't be told: the interactions keep the surface.
+==================
+*/
+static bool R_ForwardPairTriangles( const drawSurf_t* pairSurf, const srfTriangles_t* tri, idList<uint32>& scratch, const uint32*& bits )
+{
+	bits = NULL;
+	if( pairSurf->lightBackFaces || pairSurf->numIndexes >= tri->numIndexes )
+	{
+		return true;
+	}
+	if( pairSurf->lightTrisBits != NULL )
+	{
+		bits = pairSurf->lightTrisBits;
+		return true;
+	}
+	if( pairSurf->staticIndexes == NULL || tri->indexes == NULL )
+	{
+		return false;
+	}
+	// a world surface's light tris on the CPU: its triangles in order, R_LightTrisBits
+	const int numTris = tri->numIndexes / 3;
+	scratch.SetNum( ( numTris + 31 ) >> 5 );
+	memset( scratch.Ptr(), 0, scratch.Num() * sizeof( uint32 ) );
+	const triIndex_t* light = pairSurf->staticIndexes;
+	int l = 0;
+	for( int t = 0; t < numTris && l + 2 < pairSurf->numIndexes; t++ )
+	{
+		const triIndex_t* in = &tri->indexes[t * 3];
+		if( in[0] == light[l] && in[1] == light[l + 1] && in[2] == light[l + 2] )
+		{
+			scratch[t >> 5] |= 1u << ( t & 31 );
+			l += 3;
+		}
+	}
+	bits = scratch.Ptr();
+	return true;
 }
 
 /*
@@ -7626,6 +7688,8 @@ void idRenderBackend::DrawForwardLightBatches()
 		int				bucket;			// world: forwardBucket_t
 		int				nextInBucket;
 		int				dataBlock;		// in the uniform buffer upload, -1 none
+		int				firstRange;		// model: its triangles by the slots that light them, when not all of them light
+		int				numRanges;		// all triangles (0: the surface's own draw, instances allowed)
 	};
 	// world surfaces of one material with the same slots, one draw
 	struct forwardBucket_t
@@ -7635,6 +7699,8 @@ void idRenderBackend::DrawForwardLightBatches()
 		int				numChunks;
 		int				firstIndex;		// in the index upload
 		int				numIndexes;
+		int				firstRange;		// its triangles by the slots that light them
+		int				numRanges;
 	};
 
 	// heap objects: nothing here may run a destructor at exit()
@@ -7647,6 +7713,10 @@ void idRenderBackend::DrawForwardLightBatches()
 	static idList<float>* dataList = new idList<float>();
 	static idList<uint32>* indexList = new idList<uint32>();
 	static idList<forwardTri_t>* triList = new idList<forwardTri_t>();
+	static idList<forwardTri_t>* bucketTriList = new idList<forwardTri_t>();
+	static idList<forwardRange_t>* rangeList = new idList<forwardRange_t>();
+	static idList<uint32>* maskList = new idList<uint32>();
+	static idList<uint32>* bitsList = new idList<uint32>();
 	idList<forwardPair_t>& pairs = *pairList;
 	idList<forwardGroup_t>& groups = *groupList;
 	idList<forwardChunk_t>& chunks = *chunkList;
@@ -7656,6 +7726,10 @@ void idRenderBackend::DrawForwardLightBatches()
 	idList<float>& data = *dataList;
 	idList<uint32>& indexes = *indexList;
 	idList<forwardTri_t>& tris = *triList;
+	idList<forwardTri_t>& bucketTris = *bucketTriList;
+	idList<forwardRange_t>& ranges = *rangeList;
+	idList<uint32>& triMasks = *maskList;
+	idList<uint32>& bitsScratch = *bitsList;
 	static bool listsSized = false;
 	if( !listsSized )
 	{
@@ -7666,6 +7740,9 @@ void idRenderBackend::DrawForwardLightBatches()
 		data.SetGranularity( 16384 );
 		indexes.SetGranularity( 65536 );
 		tris.SetGranularity( 16384 );
+		bucketTris.SetGranularity( 16384 );
+		ranges.SetGranularity( 1024 );
+		triMasks.SetGranularity( 16384 );
 		listsSized = true;
 	}
 	pairs.SetNum( 0 );
@@ -7674,6 +7751,7 @@ void idRenderBackend::DrawForwardLightBatches()
 	buckets.SetNum( 0 );
 	data.SetNum( 0 );
 	indexes.SetNum( 0 );
+	ranges.SetNum( 0 );
 
 	auto hashOf = []( const viewEntity_t * space, const void* geo, const idMaterial * material ) -> uint32
 	{
@@ -7839,6 +7917,30 @@ void idRenderBackend::DrawForwardLightBatches()
 			continue;
 		}
 
+		// a model surface whose interactions left the triangles facing away from their light out: each slot lights
+		// exactly the triangles of its interaction, the surface is drawn by the slots that light its triangles (needs
+		// them on the CPU and its vertexes in the static buffer). What can't be told stays with the interactions.
+		if( !world )
+		{
+			const srfTriangles_t* tri = group.viewSurf->frontEndGeo;
+			bool exact = true;
+			for( int p = group.firstPair; p != -1 && exact; p = pairs[p].next )
+			{
+				const drawSurf_t* pairSurf = pairs[p].surf;
+				if( pairSurf->lightBackFaces || pairSurf->numIndexes >= tri->numIndexes )
+				{
+					continue;
+				}
+				const uint32* bits = NULL;
+				exact = ( tri->indexes != NULL && group.viewSurf->numIndexes == tri->numIndexes && group.viewSurf->jointCache == 0
+						  && vertexCache.CacheIsStatic( group.viewSurf->ambientCache ) && R_ForwardPairTriangles( pairSurf, tri, bitsScratch, bits ) );
+			}
+			if( !exact )
+			{
+				continue;
+			}
+		}
+
 		// by light, the same lights make the same slots on every surface
 		int sorted[MAX_LIGHT_BATCH_LIGHTS];
 		int numSorted = 0;
@@ -7961,35 +8063,41 @@ void idRenderBackend::DrawForwardLightBatches()
 		chunk.bucket = bucket;
 	}
 
-	// the triangles of a bucket: what the lights of each surface lit, once
+	// The triangles of a bucket: what the lights of each surface lit, once, each with the slots whose light tris hold it
+	// (a light of several stages has several slots). Drawn by those slots, a draw per set of slots: a slot lights exactly
+	// the triangles its interaction would, the ones facing away from it included or not, as the light tris have them.
 	for( int bi = 0; bi < buckets.Num(); bi++ )
 	{
 		forwardBucket_t& bucket = buckets[bi];
 		bucket.firstIndex = indexes.Num();
+		bucketTris.SetNum( 0 );
 		for( int ci = bucket.firstChunk; ci != -1; ci = chunks[ci].nextInBucket )
 		{
 			const forwardChunk_t& chunk = chunks[ci];
 
-			// the lights of the chunk, a light of several stages has several slots
 			int lightPairs[LIGHT_BATCH_SLOTS];
+			uint32 lightSlots[LIGHT_BATCH_SLOTS];
 			int numLightPairs = 0;
 			for( int s = 0; s < chunk.numSlots; s++ )
 			{
-				bool known = false;
-				for( int k = 0; k < numLightPairs && !known; k++ )
+				int k = 0;
+				while( k < numLightPairs && lightPairs[k] != chunk.pairs[s] )
 				{
-					known = ( lightPairs[k] == chunk.pairs[s] );
+					k++;
 				}
-				if( !known )
+				if( k == numLightPairs )
 				{
-					lightPairs[numLightPairs++] = chunk.pairs[s];
+					lightPairs[numLightPairs] = chunk.pairs[s];
+					lightSlots[numLightPairs] = 0;
+					numLightPairs++;
 				}
+				lightSlots[k] |= 1u << s;
 			}
 
 			tris.SetNum( 0 );
 			for( int k = 0; k < numLightPairs; k++ )
 			{
-				R_AppendForwardTris( tris, pairs[lightPairs[k]].surf );
+				R_AppendForwardTris( tris, pairs[lightPairs[k]].surf, lightSlots[k] );
 			}
 			if( numLightPairs > 1 && tris.Num() > 1 )
 			{
@@ -7999,14 +8107,114 @@ void idRenderBackend::DrawForwardLightBatches()
 			{
 				if( t > 0 && numLightPairs > 1 && R_CompareForwardTris( &tris[t], &tris[t - 1] ) == 0 )
 				{
+					bucketTris[bucketTris.Num() - 1].mask |= tris[t].mask;
 					continue;
 				}
-				indexes.Append( tris[t].v[0] );
-				indexes.Append( tris[t].v[1] );
-				indexes.Append( tris[t].v[2] );
+				bucketTris.Append( tris[t] );
 			}
 		}
+
+		// by slots: stable, the order of the triangles of a set stays
+		std::stable_sort( bucketTris.Ptr(), bucketTris.Ptr() + bucketTris.Num(), []( const forwardTri_t & a, const forwardTri_t & b )
+		{
+			return a.mask < b.mask;
+		} );
+		bucket.firstRange = ranges.Num();
+		for( int t = 0; t < bucketTris.Num(); t++ )
+		{
+			if( t == 0 || bucketTris[t].mask != bucketTris[t - 1].mask )
+			{
+				forwardRange_t& range = ranges.Alloc();
+				range.mask = bucketTris[t].mask;
+				range.firstIndex = indexes.Num();
+				range.numIndexes = 0;
+			}
+			indexes.Append( bucketTris[t].v[0] );
+			indexes.Append( bucketTris[t].v[1] );
+			indexes.Append( bucketTris[t].v[2] );
+			ranges[ranges.Num() - 1].numIndexes += 3;
+		}
+		bucket.numRanges = ranges.Num() - bucket.firstRange;
 		bucket.numIndexes = indexes.Num() - bucket.firstIndex;
+	}
+
+	// The model surfaces of which a slot doesn't light every triangle (R_ForwardPairTriangles): their triangles by the
+	// slots that light them, in the same upload. The others are drawn whole, instanced across entities.
+	for( int ci = 0; ci < chunks.Num(); ci++ )
+	{
+		forwardChunk_t& chunk = chunks[ci];
+		const forwardGroup_t& group = groups[chunk.group];
+		if( group.world )
+		{
+			continue;
+		}
+		const srfTriangles_t* tri = group.viewSurf->frontEndGeo;
+		const int numTris = tri->numIndexes / 3;
+		const uint32 allSlots = ( 1u << chunk.numSlots ) - 1;
+		bool split = false;
+		for( int s = 0; s < chunk.numSlots && !split; s++ )
+		{
+			const drawSurf_t* pairSurf = pairs[chunk.pairs[s]].surf;
+			split = !( pairSurf->lightBackFaces || pairSurf->numIndexes >= tri->numIndexes );
+		}
+		if( !split )
+		{
+			continue;
+		}
+		triMasks.SetNum( numTris );
+		for( int t = 0; t < numTris; t++ )
+		{
+			triMasks[t] = allSlots;
+		}
+		for( int s = 0; s < chunk.numSlots; s++ )
+		{
+			const uint32* bits = NULL;
+			if( !R_ForwardPairTriangles( pairs[chunk.pairs[s]].surf, tri, bitsScratch, bits ) || bits == NULL )
+			{
+				continue;	// (the group was only taken when it can be told: NULL is all of them)
+			}
+			for( int t = 0; t < numTris; t++ )
+			{
+				if( !( bits[t >> 5] & ( 1u << ( t & 31 ) ) ) )
+				{
+					triMasks[t] &= ~( 1u << s );
+				}
+			}
+		}
+		// absolute indexes into the static vertex buffer (DrawStaticIndexRange), by slots, a slotless triangle isn't lit
+		const uint32 baseVertex = ( uint32 )( ( ( group.viewSurf->ambientCache >> VERTCACHE_OFFSET_SHIFT ) & VERTCACHE_OFFSET_MASK ) / sizeof( idDrawVert ) );
+		chunk.firstRange = ranges.Num();
+		for( uint32 mask = 1; mask <= allSlots; mask++ )
+		{
+			int first = -1;
+			for( int t = 0; t < numTris; t++ )
+			{
+				if( triMasks[t] != mask )
+				{
+					continue;
+				}
+				if( first < 0 )
+				{
+					first = indexes.Num();
+				}
+				indexes.Append( baseVertex + tri->indexes[t * 3 + 0] );
+				indexes.Append( baseVertex + tri->indexes[t * 3 + 1] );
+				indexes.Append( baseVertex + tri->indexes[t * 3 + 2] );
+			}
+			if( first >= 0 )
+			{
+				forwardRange_t& range = ranges.Alloc();
+				range.mask = mask;
+				range.firstIndex = first;
+				range.numIndexes = indexes.Num() - first;
+			}
+		}
+		chunk.numRanges = ranges.Num() - chunk.firstRange;
+		if( chunk.numRanges == 0 )
+		{
+			// no slot lights any of its triangles: drawn as nothing, still lit (its interactions would draw nothing)
+			chunk.numRanges = -1;
+		}
 	}
 
 	//-------------------------------------------------
@@ -8043,7 +8251,6 @@ void idRenderBackend::DrawForwardLightBatches()
 		{
 			float* slotData = &data[chunk.dataBlock * blockFloats + s * LIGHT_BATCH_VEC4S * 4];
 			memcpy( slotData, lightBatchEntries[chunk.entries[s]].data, sizeof( lightBatchEntries[0].data ) );
-			slotData[10 * 4 + 3] = chunk.backFacesDark[s] ? 1.0f : 0.0f;
 		}
 	}
 
@@ -8058,7 +8265,7 @@ void idRenderBackend::DrawForwardLightBatches()
 		// what can't be drawn here the interactions light
 		for( int ci = 0; ci < chunks.Num(); ci++ )
 		{
-			if( !dataUploaded || chunks[ci].bucket >= 0 )
+			if( !dataUploaded || chunks[ci].bucket >= 0 || chunks[ci].numRanges != 0 )
 			{
 				for( int s = 0; s < chunks[ci].numSlots; s++ )
 				{
@@ -8145,9 +8352,16 @@ void idRenderBackend::DrawForwardLightBatches()
 		}
 	};
 
+	// the slots a draw lights (rpUser0, 1 = on): a range of triangles is lit by the slots whose light tris hold them
+	auto setSlotMask = [&]( uint32 mask )
+	{
+		const float enabled[4] = { ( mask & 1 ) ? 1.0f : 0.0f, ( mask & 2 ) ? 1.0f : 0.0f, ( mask & 4 ) ? 1.0f : 0.0f, ( mask & 8 ) ? 1.0f : 0.0f };
+		SetFragmentParm( RENDERPARM_USER0, enabled );
+	};
+
 	drawInteraction_t interactions[MAX_FORWARD_INTERACTIONS];
 
-	// the world: a draw per bucket and interaction of its material
+	// the world: a draw per bucket, interaction of its material and set of slots
 	for( int bi = 0; bi < buckets.Num(); bi++ )
 	{
 		const forwardBucket_t& bucket = buckets[bi];
@@ -8165,8 +8379,12 @@ void idRenderBackend::DrawForwardLightBatches()
 		for( int ii = 0; ii < numInteractions; ii++ )
 		{
 			setInteraction( interactions[ii] );
-			DrawStaticIndexRange( indexBuffer, indexOffset + bucket.firstIndex, bucket.numIndexes );
-			worldDraws++;
+			for( int ri = bucket.firstRange; ri < bucket.firstRange + bucket.numRanges; ri++ )
+			{
+				setSlotMask( ranges[ri].mask );
+				DrawStaticIndexRange( indexBuffer, indexOffset + ranges[ri].firstIndex, ranges[ri].numIndexes );
+				worldDraws++;
+			}
 		}
 		pc.c_forwardBatchPairs += chunk.numSlots * bucket.numChunks;
 	}
@@ -8231,6 +8449,15 @@ void idRenderBackend::DrawForwardLightBatches()
 		}
 		const forwardChunk_t& ca = chunks[a.chunk];
 		const forwardChunk_t& cb = chunks[b.chunk];
+		// drawn by the slots of its triangles: its own draws, no instances
+		if( ca.numRanges != 0 || cb.numRanges != 0 )
+		{
+			if( a.chunk != b.chunk )
+			{
+				return a.chunk < b.chunk ? -1 : 1;
+			}
+			return 0;
+		}
 		if( ca.numSlots != cb.numSlots )
 		{
 			return ca.numSlots < cb.numSlots ? -1 : 1;
@@ -8252,7 +8479,7 @@ void idRenderBackend::DrawForwardLightBatches()
 	auto modelDrawInstanceable = [&]( const forwardModelDraw_t & item ) -> bool
 	{
 		const drawSurf_t* viewSurf = groups[item.group].viewSurf;
-		return viewSurf->jointCache == 0 && viewSurf->ambientCache != 0 && viewSurf->indexCache != 0
+		return chunks[item.chunk].numRanges == 0 && viewSurf->jointCache == 0 && viewSurf->ambientCache != 0 && viewSurf->indexCache != 0
 			   && !viewSurf->space->weaponDepthHack && viewSurf->space->modelDepthHack == 0.0f && !viewSurf->space->isGuiSurface
 			   && renderProgManager.GPUInstancingShadersReady() && renderProgManager.ForwardLightsInstancedShadersReady( chunks[item.chunk].shadows );
 	};
@@ -8315,6 +8542,18 @@ void idRenderBackend::DrawForwardLightBatches()
 			for( int ii = 0; ii < numInteractions; ii++ )
 			{
 				setInteraction( interactions[ii] );
+				if( chunk.numRanges != 0 )
+				{
+					// by the slots that light its triangles
+					for( int ri = chunk.firstRange; ri < chunk.firstRange + chunk.numRanges; ri++ )
+					{
+						setSlotMask( ranges[ri].mask );
+						DrawStaticIndexRange( indexBuffer, indexOffset + ranges[ri].firstIndex, ranges[ri].numIndexes );
+						modelDraws++;
+					}
+					continue;
+				}
+				setSlotMask( 15 );
 				if( instanced )
 				{
 					DrawElementsWithCounters( &surf, forwardInstances, numInstances );

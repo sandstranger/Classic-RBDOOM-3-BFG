@@ -82,6 +82,10 @@ struct surfaceInteraction_t
 	// the multi light draws of the back end leave a back face dark exactly when the light tris left it out
 	bool					lightTrisBackFaces;
 
+	// model surfaces (no lightTrisIndexes) whose light tris left triangles facing away out: a bit per triangle of the
+	// surface, set for the ones in the light tris. The multi light draws light exactly those (R_LightTrisBits).
+	uint32*					lightTrisBits;
+
 	// shadow volume triangle surface
 	int						numShadowIndexes;
 	int						numShadowIndexesNoCaps;	// if the view is outside the shadow, this can be used
@@ -89,6 +93,9 @@ struct surfaceInteraction_t
 	vertCacheHandle_t		shadowIndexCache;
 };
 
+
+// the bits of surfaceInteraction_t::lightTrisBits (Mem_Free them)
+uint32* R_LightTrisBits( const srfTriangles_t* tri, const triIndex_t* lightIndexes, int numLightIndexes );
 
 class idRenderEntityLocal;
 class idRenderLightLocal;

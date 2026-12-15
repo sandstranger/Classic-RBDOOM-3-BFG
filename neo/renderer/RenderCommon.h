@@ -207,6 +207,9 @@ struct drawSurf_t
 
 	// light interaction surfaces: the interaction lights the triangles facing away from the light too
 	bool					lightBackFaces;
+	// a model surface's interaction whose light tris left triangles out: the ones in them, a bit per triangle of the
+	// surface (surfaceInteraction_t::lightTrisBits); NULL when all of them are in or staticIndexes holds them
+	const uint32*			lightTrisBits;
 
 	// set by the back end: a multi light draw lit this light interaction surface
 	bool					forwardBatched;
@@ -449,9 +452,10 @@ struct viewLight_t
 
 	// r_shadowedLightBudget: the light lights the view without shadows this frame
 	bool					shadowBudgetRejected;
-	// R_CullShadowBoundsToView took shadow casters of it (their shadows can't reach a visible pixel): it stays a light
-	// with shadows for the back end, the multi light draws (which leave the back faces dark per pixel, not by the
-	// light tris) don't take it
+	// R_CullShadowBoundsToView took shadow casters of it (their shadows can't reach a visible pixel). It stays a light
+	// with shadows for the back end: the multi light draws light a little differently than its interactions (in view
+	// space, not in the tangent space of each vertex), a light switching between the two as its casters come and go
+	// out of the view would change the look of the surfaces it lights
 	bool					shadowCastersCulled;
 	// R_OptimizeViewLightsList: the scissor rect area the lights are sorted by (before r_useShadowSurfaceScissor)
 	int						sortArea;

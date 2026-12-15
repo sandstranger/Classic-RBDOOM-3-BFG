@@ -1176,9 +1176,22 @@ void R_CullViewEntities()
 R_CullShadowBoundsToView
 ==================
 */
-bool R_CullShadowBoundsToView( const idBounds& shadowBounds, viewLight_t* vLight )
+bool R_CullShadowBoundsToView( const idBounds& geometricShadowBounds, viewLight_t* vLight )
 {
 	const idRenderMatrix& mvp = tr.viewDef->worldSpace.mvp;
+
+	// A shadow map lookup filters (r_shadowMapJitterScale texels of PCF taps and the compare's texel): the shadow
+	// reaches that far past the shadow volume. In world units at the far end of the light, on its smallest tile
+	// (the atlas may give a side shadowMapResolutions' last size, less its border), for a light as wide as its bounds.
+	idBounds shadowBounds = geometricShadowBounds;
+	if( r_useShadowMapping.GetBool() )
+	{
+		const idBounds& lightBounds = vLight->lightDef->globalLightBounds;
+		const float lightSize = Max( lightBounds[1].x - lightBounds[0].x, Max( lightBounds[1].y - lightBounds[0].y, lightBounds[1].z - lightBounds[0].z ) );
+		const float minInnerTile = ( float )Max( 8, shadowMapResolutions[MAX_SHADOWMAP_RESOLUTIONS - 1] - 8 );
+		const float filterTexels = r_shadowMapJitterScale.GetFloat() + 1.0f;
+		shadowBounds.ExpandSelf( filterTexels * 2.0f * lightSize / minInnerTile );
+	}
 	idScreenRect rect;
 	bool culled = false;
 	if( !R_ScreenRectForBounds( mvp, shadowBounds, rect ) )

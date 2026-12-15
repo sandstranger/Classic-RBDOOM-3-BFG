@@ -194,6 +194,31 @@ static bool R_InteractionLightsBackFaces( const idRenderEntityLocal* ent, const 
 		   || ( r_useHalfLambertLighting.GetInteger() && r_useShadowMapping.GetBool() );
 }
 
+/*
+====================
+R_LightTrisBits
+
+The triangles of the surface the light tris hold, a bit per triangle: the light tris are its triangles in order,
+those R_CreateInteractionLightTris kept.
+====================
+*/
+uint32* R_LightTrisBits( const srfTriangles_t* tri, const triIndex_t* lightIndexes, int numLightIndexes )
+{
+	const int numTris = tri->numIndexes / 3;
+	uint32* bits = ( uint32* )Mem_ClearedAlloc( ( ( numTris + 31 ) >> 5 ) * sizeof( uint32 ), TAG_RENDER_INTERACTION );
+	int l = 0;
+	for( int t = 0; t < numTris && l + 2 < numLightIndexes; t++ )
+	{
+		const triIndex_t* in = &tri->indexes[t * 3];
+		if( in[0] == lightIndexes[l] && in[1] == lightIndexes[l + 1] && in[2] == lightIndexes[l + 2] )
+		{
+			bits[t >> 5] |= 1u << ( t & 31 );
+			l += 3;
+		}
+	}
+	return bits;
+}
+
 static srfTriangles_t* R_CreateInteractionLightTris( const idRenderEntityLocal* ent,
 		const srfTriangles_t* tri, const idRenderLightLocal* light,
 		const idMaterial* shader )
@@ -698,6 +723,8 @@ void idInteraction::FreeSurfaces()
 			}
 			srf.lightTrisIndexes = NULL;
 			srf.ownsLightTrisIndexes = false;
+			Mem_Free( srf.lightTrisBits );
+			srf.lightTrisBits = NULL;
 		}
 		R_StaticFree( this->surfaces );
 		this->surfaces = NULL;
@@ -935,6 +962,10 @@ void idInteraction::CreateStaticInteraction()
 						sint->ownsLightTrisIndexes = true;
 						lightTris->indexes = NULL;
 					}
+				}
+				else if( !sint->lightTrisBackFaces && lightTris->indexes != NULL && lightTris->numIndexes < tri->numIndexes )
+				{
+					sint->lightTrisBits = R_LightTrisBits( tri, lightTris->indexes, lightTris->numIndexes );
 				}
 
 				interactionGenerated = true;

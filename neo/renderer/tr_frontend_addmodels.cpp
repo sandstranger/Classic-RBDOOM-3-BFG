@@ -1227,8 +1227,12 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 			}
 			
 			// No shadow if it can't reach a visible pixel of the light: the region it can fall into is outside the
-			// light's scissor rect or behind the static world (shadow volumes and shadow maps alike)
-			if( r_useShadowCasterCulling.GetBool() && !vLight->parallel && !renderEntity->weaponDepthHack && renderEntity->modelDepthHack == 0.0f )
+			// light's scissor rect or behind the static world (shadow volumes and shadow maps alike). A shadow volume
+			// is scissored to the part of the light's rect that region projects to (R_ShadowReachRect,
+			// r_useShadowSurfaceScissor, R_OptimizeViewLightsList keeps it where it cuts the light's rect enough).
+			idScreenRect shadowVolumeRect = vLight->scissorRect;
+			const bool shadowVolumeScissor = r_useShadowSurfaceScissor.GetBool() && !r_useShadowMapping.GetBool();
+			if( ( r_useShadowCasterCulling.GetBool() || shadowVolumeScissor ) && !vLight->parallel && !renderEntity->weaponDepthHack && renderEntity->modelDepthHack == 0.0f )
 			{
 				// skeletal models have difficult to compute bounds for surfaces, so use the whole entity
 				const idBounds& casterBounds = tri->staticModelWithJoints ? entityDef->localReferenceBounds : tri->bounds;
@@ -1236,9 +1240,13 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				globalCasterBounds.FromTransformedBounds( casterBounds, renderEntity->origin, renderEntity->axis );
 				idBounds shadowBounds;
 				R_ShadowBounds( globalCasterBounds, lightDef->globalLightBounds, lightDef->globalLightOrigin, shadowBounds );
-				if( R_CullShadowBoundsToView( shadowBounds, vLight ) )
+				if( r_useShadowCasterCulling.GetBool() && R_CullShadowBoundsToView( shadowBounds, vLight ) )
 				{
 					continue;
+				}
+				if( shadowVolumeScissor )
+				{
+					R_ShadowReachRect( shadowBounds, vLight, shadowVolumeRect );
 				}
 			}
 			
@@ -1375,7 +1383,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				shadowDrawSurf->numIndexes = 0;
 				shadowDrawSurf->indexCache = surfInter->shadowIndexCache;
 				shadowDrawSurf->shadowCache = tri->shadowCache;
-				shadowDrawSurf->scissorRect = vLight->scissorRect;		// default to the light scissor and light depth bounds
+				shadowDrawSurf->scissorRect = shadowVolumeRect;		// the light depth bounds, the rect the shadow can reach
 				shadowDrawSurf->shadowVolumeState = SHADOWVOLUME_DONE;	// assume the shadow volume is done in case r_skipStaticShadows is set
 				
 				if( !r_skipStaticShadows.GetBool() && !r_useShadowMapping.GetBool() )
@@ -1431,7 +1439,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				shadowDrawSurf->numIndexes = 0;
 				shadowDrawSurf->indexCache = vertexCache.AllocIndex( NULL, maxShadowVolumeIndexes );
 				shadowDrawSurf->shadowCache = tri->shadowCache;
-				shadowDrawSurf->scissorRect = vLight->scissorRect;		// default to the light scissor and light depth bounds
+				shadowDrawSurf->scissorRect = shadowVolumeRect;		// the light depth bounds, the rect the shadow can reach
 				shadowDrawSurf->shadowVolumeState = SHADOWVOLUME_DONE;	// assume the shadow volume is done in case the index cache allocation failed
 				
 				// if the index cache was successfully allocated then setup the parms to create a shadow volume in parallel

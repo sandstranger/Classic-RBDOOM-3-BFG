@@ -4194,12 +4194,19 @@ void idRenderBackend::StencilShadowPass( const drawSurf_t* drawSurfs, const view
 	// like a no-change-required
 	
 	// Two Sided Stencil reduces two draw calls to one for slightly faster shadows
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the pixels StencilClearLight left at 0 (outside the light's depth bounds) fail the stencil test before the depth
+	// test: the volumes leave them alone, as the depth bounds test did on the desktop (the counts never reach 0 from 128)
+	const uint64 stencilTest = ( r_showShadows.GetInteger() == 0 ) ? ( GLS_STENCIL_FUNC_NOTEQUAL | GLS_STENCIL_MAKE_REF( 0 ) ) : GLS_STENCIL_MAKE_REF( STENCIL_SHADOW_TEST_VALUE );
+#else
+	const uint64 stencilTest = GLS_STENCIL_MAKE_REF( STENCIL_SHADOW_TEST_VALUE );
+#endif
 	GL_State(
 		glState |
 		GLS_STENCIL_OP_FAIL_KEEP |
 		GLS_STENCIL_OP_ZFAIL_KEEP |
 		GLS_STENCIL_OP_PASS_INCR |
-		GLS_STENCIL_MAKE_REF( STENCIL_SHADOW_TEST_VALUE ) |
+		stencilTest |
 		GLS_STENCIL_MAKE_MASK( STENCIL_SHADOW_MASK_VALUE ) |
 		GLS_POLYGON_OFFSET |
 		GLS_CULL_TWOSIDED );
@@ -4219,6 +4226,42 @@ void idRenderBackend::StencilShadowPass( const drawSurf_t* drawSurfs, const view
 	bool* stencilShadowConsumed = (bool*)_alloca( stencilShadowAllocCount * sizeof( bool ) );
 	int stencilShadowArrayIndex = 0;
 	for( const drawSurf_t* scan = drawSurfs; scan != NULL; scan = scan->nextOnLight ) stencilShadowSurfs[stencilShadowArrayIndex++] = scan;
+
+	// All volumes finished first (their jobs ran during the front end), then drawn grouped by scissor rect, program and
+	// z-pass / z-fail: the state changes between them as rarely as possible and the multi draw indirect queue goes on.
+	// The stencil counts add up the same in any order (from 128 they never saturate).
+	{
+		const uint64 waitStart = Sys_Microseconds();
+		bool waited = false;
+		for( int i = 0; i < numStencilShadowSurfs; ++i )
+		{
+			while( stencilShadowSurfs[i]->shadowVolumeState == SHADOWVOLUME_UNFINISHED )
+			{
+				Sys_Yield();
+				waited = true;
+			}
+		}
+		if( waited )
+		{
+			pc.shadowMicroSec += Sys_Microseconds() - waitStart;
+		}
+		const bool forceZPass = r_forceZPassStencilShadows.GetBool();
+		std::stable_sort( stencilShadowSurfs, stencilShadowSurfs + numStencilShadowSurfs, [forceZPass]( const drawSurf_t* a, const drawSurf_t* b )
+		{
+			const idScreenRect& ra = a->scissorRect;
+			const idScreenRect& rb = b->scissorRect;
+			if( ra.x1 != rb.x1 ) return ra.x1 < rb.x1;
+			if( ra.y1 != rb.y1 ) return ra.y1 < rb.y1;
+			if( ra.x2 != rb.x2 ) return ra.x2 < rb.x2;
+			if( ra.y2 != rb.y2 ) return ra.y2 < rb.y2;
+			const bool skinnedA = a->jointCache != 0;
+			const bool skinnedB = b->jointCache != 0;
+			if( skinnedA != skinnedB ) return skinnedB;
+			const bool zFailA = !forceZPass && a->renderZFail != 0;
+			const bool zFailB = !forceZPass && b->renderZFail != 0;
+			return !zFailA && zFailB;
+		} );
+	}
 	memset( stencilShadowConsumed, 0, stencilShadowAllocCount * sizeof( bool ) );
 	int* stencilShadowChains = (int*)_alloca( stencilShadowAllocCount * sizeof( int ) );
 	R_BuildGPUInstanceChains( stencilShadowSurfs, numStencilShadowSurfs, stencilShadowChains, true );
@@ -4390,6 +4433,7 @@ void idRenderBackend::StencilShadowPass( const drawSurf_t* drawSurfs, const view
 #endif
 		
 #if defined(ANDROID) && !defined(USE_VULKAN)
+		pc.c_shadowVolumePixels += drawSurf->scissorRect.GetArea() * stencilShadowInstanceCount;
 		if( stencilShadowInstanceCount > 1 )
 		{
 			renderProgManager.BindShader_ShadowInstanced();
@@ -4499,6 +4543,91 @@ void idRenderBackend::StencilSelectLight( const viewLight_t* vLight )
 	
 	renderLog.CloseBlock();
 }
+
+#if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+==================
+idRenderBackend::StencilClearLight
+
+The stencil clear of a light with shadow volumes, in the scissor rect that is set. GLES has no depth bounds test
+(GL_DepthBoundsTest does nothing): the light's depth bounds go into the stencil buffer instead. Pixels whose depth is
+behind the light's volume or in front of it get 0, the others STENCIL_SHADOW_TEST_VALUE: the shadow volumes skip the
+0 pixels (StencilShadowPass) and so do the interactions (equal 128), in the early stencil test before their fragment
+programs run, as glDepthBoundsEXT did with r_useLightDepthBounds on the desktop. Two quads that only test the depth,
+at the light's zmax (the clear at once) and at its zmin; each only where its bound cuts something.
+==================
+*/
+void idRenderBackend::StencilClearLight( const viewLight_t* vLight )
+{
+	// a few steps of the 24 bit depth buffer outward: the bounds are rounded to it, they keep what the test kept
+	const float depthStep = 4.0f / 16777215.0f;
+	const float zmin = vLight->scissorRect.zmin - depthStep;
+	const float zmax = vLight->scissorRect.zmax + depthStep;
+	bool nearBound = r_useLightDepthBounds.GetBool() && zmin > 0.0f;
+	bool farBound = r_useLightDepthBounds.GetBool() && zmax < 1.0f;
+
+	// surfaces drawn with a depth hack (the view weapon) are in front of their real depth: the desktop turns the depth
+	// bounds off for them (RenderInteractions), so does this for their lights
+	const drawSurf_t* const chains[2] = { vLight->localInteractions, vLight->globalInteractions };
+	for( int i = 0; i < 2 && ( nearBound || farBound ); i++ )
+	{
+		for( const drawSurf_t* surf = chains[i]; surf != NULL; surf = surf->nextOnLight )
+		{
+			if( surf->space->weaponDepthHack || surf->space->modelDepthHack != 0.0f )
+			{
+				nearBound = farBound = false;
+				break;
+			}
+		}
+	}
+
+	if( !farBound )
+	{
+		GL_State( GLS_DEFAULT );	// make sure stencil mask passes for the clear
+		GL_Clear( false, false, true, STENCIL_SHADOW_TEST_VALUE, 0.0f, 0.0f, 0.0f, 0.0f, false );
+		if( !nearBound )
+		{
+			return;
+		}
+	}
+
+	// a quad over the viewport at a window depth, the scissor keeps it to the light's rect: the shadow volume program
+	// (no fragment outputs) with the light origin 0 draws the positions with the matrix
+	renderProgManager.BindShader_Shadow();
+	const idVec4 noLightOrigin( 0.0f, 0.0f, 0.0f, 0.0f );
+	SetVertexParm( RENDERPARM_LOCALLIGHTORIGIN, noLightOrigin.ToFloatPtr() );
+	auto setQuadDepth = []( float windowDepth )
+	{
+		idRenderMatrix quad;
+		quad.Identity();
+#if defined( CLIP_SPACE_D3D )
+		quad[2][3] = windowDepth;
+#else
+		quad[2][3] = windowDepth * 2.0f - 1.0f;
+#endif
+		quad[2][2] = 0.0f;
+		RB_SetMVP( quad );
+	};
+	const uint64 quadState = GLS_COLORMASK | GLS_ALPHAMASK | GLS_DEPTHMASK | GLS_CULL_TWOSIDED | GLS_STENCIL_FUNC_ALWAYS |
+							 GLS_STENCIL_MAKE_REF( STENCIL_SHADOW_TEST_VALUE ) | GLS_STENCIL_MAKE_MASK( STENCIL_SHADOW_MASK_VALUE );
+	if( farBound )
+	{
+		// every pixel of the rect: 0 where the depth is behind zmax, 128 elsewhere
+		setQuadDepth( zmax );
+		GL_State( quadState | GLS_DEPTHFUNC_LESS | GLS_STENCIL_OP_FAIL_KEEP | GLS_STENCIL_OP_ZFAIL_REPLACE | GLS_STENCIL_OP_PASS_ZERO );
+		DrawElementsWithCounters( &unitSquareSurface );
+	}
+	if( nearBound )
+	{
+		// 0 where the depth is in front of zmin
+		setQuadDepth( zmin );
+		GL_State( quadState | GLS_DEPTHFUNC_GREATER | GLS_STENCIL_OP_FAIL_KEEP | GLS_STENCIL_OP_ZFAIL_KEEP | GLS_STENCIL_OP_PASS_ZERO );
+		DrawElementsWithCounters( &unitSquareSurface );
+	}
+	currentSpace = NULL;
+	pc.c_lightDepthBoundsQuads += ( nearBound ? 1 : 0 ) + ( farBound ? 1 : 0 );
+}
+#endif
 
 /*
 ==============================================================================================
@@ -8776,8 +8905,12 @@ void idRenderBackend::DrawInteractions( const viewDef_t* _viewDef )
 									
 						currentScissor = rect;
 					}
+#if defined(ANDROID) && !defined(USE_VULKAN)
+					StencilClearLight( vLight );
+#else
 					GL_State( GLS_DEFAULT );	// make sure stencil mask passes for the clear
 					GL_Clear( false, false, true, STENCIL_SHADOW_TEST_VALUE, 0.0f, 0.0f, 0.0f, 0.0f, false );
+#endif
 				}
 			}
 			

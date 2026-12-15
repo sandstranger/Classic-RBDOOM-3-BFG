@@ -91,6 +91,8 @@ struct backEndCounters_t
 
 	// shadows
 	int		c_shadowedLights;		// lights drawn with shadows
+	int		c_shadowVolumePixels;	// the scissor areas of the shadow volumes drawn (an instance each)
+	int		c_lightDepthBoundsQuads;// StencilClearLight's depth bound quads
 	int		c_shadowMapSides;		// shadow map sides rendered this frame
 	int		c_shadowCasterDraws;	// caster draws into shadow maps
 	int		c_shadowCacheHits;		// lights sampled from the shadow cache, nothing rendered
@@ -544,6 +546,10 @@ private:
 
 	void				StencilShadowPass( const drawSurf_t* drawSurfs, const viewLight_t* vLight );
 	void				StencilSelectLight( const viewLight_t* vLight );
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the stencil clear of a light with shadow volumes, with its depth bounds (GLES has no depth bounds test)
+	void				StencilClearLight( const viewLight_t* vLight );
+#endif
 	
 	// RB: HDR stuff
 	

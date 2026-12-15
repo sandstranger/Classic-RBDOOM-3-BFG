@@ -569,6 +569,14 @@ static void R_AddSingleLight( viewLight_t* vLight )
 		shadowDrawSurf->scissorRect = vLight->scissorRect;		// default to the light scissor and light depth bounds
 		shadowDrawSurf->shadowVolumeState = SHADOWVOLUME_DONE;	// assume the shadow volume is done in case r_skipPrelightShadows is set
 		
+		// the rect the shadows of the world's occluders can reach (R_ShadowReachRect, as the entities' volumes get)
+		if( r_useShadowSurfaceScissor.GetBool() && !vLight->parallel )
+		{
+			idBounds shadowBounds;
+			R_ShadowBounds( tri->bounds, light->globalLightBounds, light->globalLightOrigin, shadowBounds );
+			R_ShadowReachRect( shadowBounds, vLight, shadowDrawSurf->scissorRect );
+		}
+		
 		if( !r_skipPrelightShadows.GetBool() )
 		{
 			preLightShadowVolumeParms_t* shadowParms = ( preLightShadowVolumeParms_t* )R_FrameAlloc( sizeof( shadowParms[0] ), FRAME_ALLOC_SHADOW_VOLUME_PARMS );
@@ -843,6 +851,33 @@ void R_AddLights()
 
 /*
 =====================
+R_ShareShadowVolumeRect
+
+A shadow volume scissored to the rect its shadow can reach (R_ShadowReachRect) is its own draw: the volumes of a light
+that keep the light's rect go out together (instanced, multi draw indirect, without a scissor change between them).
+Its own rect only where that leaves out a quarter of the light's.
+=====================
+*/
+static void R_ShareShadowVolumeRect( drawSurf_t* shadowSurf, const idScreenRect& lightRect, const idScreenRect& surfRect )
+{
+	if( shadowSurf->scissorRect.IsEmpty() )
+	{
+		return;
+	}
+	idScreenRect shared = lightRect;
+	shared.Intersect( surfRect );
+	if( shadowSurf->scissorRect.GetArea() * 4 > shared.GetArea() * 3 )
+	{
+		// (only x / y: the shadow volume jobs may still write zmin / zmax)
+		shadowSurf->scissorRect.x1 = shared.x1;
+		shadowSurf->scissorRect.y1 = shared.y1;
+		shadowSurf->scissorRect.x2 = shared.x2;
+		shadowSurf->scissorRect.y2 = shared.y2;
+	}
+}
+
+/*
+=====================
 R_OptimizeViewLightsList
 =====================
 */
@@ -889,6 +924,7 @@ void R_OptimizeViewLightsList()
 			for( surf = vLight->localShadows; surf != NULL; surf = surf->nextOnLight )
 			{
 				surf->scissorRect.Intersect( surfRect );
+				R_ShareShadowVolumeRect( surf, vLight->scissorRect, surfRect );
 			}
 			
 			for( surf = vLight->localInteractions; surf != NULL; surf = surf->nextOnLight )
@@ -898,6 +934,7 @@ void R_OptimizeViewLightsList()
 			for( surf = vLight->globalShadows; surf != NULL; surf = surf->nextOnLight )
 			{
 				surf->scissorRect.Intersect( surfRect );
+				R_ShareShadowVolumeRect( surf, vLight->scissorRect, surfRect );
 			}
 			
 			for( surf = vLight->translucentInteractions; surf != NULL; surf = surf->nextOnLight )

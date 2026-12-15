@@ -125,4 +125,8 @@ bool R_ScreenRectForBounds( const idRenderMatrix& mvp, const idBounds& bounds, i
 // a shadow region (R_ShadowBounds) can't change a pixel of the view: it is outside the light's scissor rect or hidden
 bool R_CullShadowBoundsToView( const idBounds& shadowBounds, viewLight_t* vLight );
 
+// the part of the light's scissor rect a shadow region (R_ShadowBounds) projects to, empty if none: the scissor of a
+// shadow volume (only x / y are set, zmin / zmax stay the light's)
+void R_ShadowReachRect( const idBounds& shadowBounds, const viewLight_t* vLight, idScreenRect& rect );
+
 #endif /* !__OCCLUSIONCULLING_H__ */

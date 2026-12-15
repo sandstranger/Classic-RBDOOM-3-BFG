@@ -1220,3 +1220,30 @@ bool R_CullShadowBoundsToView( const idBounds& geometricShadowBounds, viewLight_
 	}
 	return culled;
 }
+
+/*
+==================
+R_ShadowReachRect
+
+A shadow volume changes the stencil of the pixels whose surface is inside it: drawn with any scissor that holds the
+pixels of the light's rect inside its shadow region (the light's volume and the volume behind the caster), it counts
+the same for every lit pixel. Elsewhere the volumes cross a pixel as many times in as out (z-pass and z-fail alike),
+skipping all of them there changes nothing. On a tile GPU the scissor also keeps the long sides that run to infinity
+out of the tiles they would be binned into.
+==================
+*/
+void R_ShadowReachRect( const idBounds& shadowBounds, const viewLight_t* vLight, idScreenRect& rect )
+{
+	idScreenRect reach;
+	if( !R_ScreenRectForBounds( tr.viewDef->worldSpace.mvp, shadowBounds, reach ) )
+	{
+		rect.x1 = rect.y1 = 32000;
+		rect.x2 = rect.y2 = -32000;
+		return;
+	}
+	reach.Intersect( vLight->scissorRect );
+	rect.x1 = reach.x1;
+	rect.y1 = reach.y1;
+	rect.x2 = reach.x2;
+	rect.y2 = reach.y2;
+}

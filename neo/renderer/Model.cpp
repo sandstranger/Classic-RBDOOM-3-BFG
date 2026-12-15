@@ -59,7 +59,17 @@ static idCVar r_staticBatching( "r_staticBatching", "1", CVAR_BOOL | CVAR_RENDER
 // built shadow volumes on top of the prelight ones). Their surfaces leave the areas' models, and their entity
 // is referenced in the areas their triangles face into (idRenderWorldLocal::AddWorldModelEntities); being
 // static world with the identity transform, r_mergeWorldSurfaces merges them every frame as the areas'.
+// Off on Android: the world merge (r_mergeWorldSurfaces) already draws the visible area surfaces of a material in one
+// draw, each light's and each shadow map side's, and a batch is drawn whole wherever one of its areas is seen and cast
+// whole into every light. The Linux stand (four maps, 16 views, a process each): stencil shadows 3580 draws and 282172
+// triangles with the batches, 3025 and 117882 without; shadow maps 4874 draws and 463002 triangles against 4254 and
+// 265200, and the shadow maps nearer the stencil shadows without them (a door frame of comm1 they lit: 72 against 66,
+// the stencil shadows 63). Frames otherwise the same (single pixels, shadow acne patterns).
+#if defined(ANDROID) && !defined(USE_VULKAN)
+static idCVar r_staticBatchingWorld( "r_staticBatchingWorld", "0", CVAR_BOOL | CVAR_RENDERER, "at map load, merge the world surfaces of a material and a 2048 unit cell across BSP areas into static world models of their own" );
+#else
 static idCVar r_staticBatchingWorld( "r_staticBatchingWorld", "1", CVAR_BOOL | CVAR_RENDERER, "at map load, merge the world surfaces of a material and a 2048 unit cell across BSP areas into static world models of their own" );
+#endif
 static idCVar r_staticBatchingDebug( "r_staticBatchingDebug", "1", CVAR_BOOL | CVAR_RENDERER, "Log static batching cache statistics" );
 
 static const uint32_t STATIC_BATCH_CACHE_MAGIC = 0x53424348; // SBCH

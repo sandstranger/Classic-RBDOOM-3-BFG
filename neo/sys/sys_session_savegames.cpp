@@ -389,6 +389,18 @@ saveGameHandle_t idSessionLocal::LoadGameSync( const char* name, saveFileEntryLi
 		std::shared_ptr< idFile_SaveGame > gameDetailsFile( new( TAG_SAVEGAMES ) idFile_SaveGame( SAVEGAME_DETAILS_FILENAME, SAVEGAMEFILE_TEXT ) );
 		filesWithDetails.Append( gameDetailsFile.get() );
 		
+		// The processor keeps its list of files until the next load, the details file goes with this block: the list must
+		// not name it any more. Quitting after a load, ~idSaveLoadParms read the flags of the freed file and deleted it again
+		struct detailsFileGuard_t
+		{
+			~detailsFileGuard_t()
+			{
+				parms.files.Remove( file );
+			}
+			idSaveLoadParms& parms;
+			idFile_SaveGame* file;
+		} detailsFileGuard = { parms, gameDetailsFile.get() };
+		
 		// Check the cached save details from the enumeration and make sure we don't load a save from a newer version of the game!
 		const saveGameDetailsList_t details = GetSaveGameManager().GetEnumeratedSavegames();
 		for( int i = 0; i < details.Num(); ++i )

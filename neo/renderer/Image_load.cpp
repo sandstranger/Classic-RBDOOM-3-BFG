@@ -1060,7 +1060,7 @@ void idImage::GenerateShadowArray( int width, int height, textureFilter_t filter
 {
 	PurgeImage();
 
-	filter = TF_NEAREST;
+	filter = filterParm;	// TF_LINEAR: each compare of the shadow programs is the hardware's 2x2 filter (interactionSM.ps, LB_PCF)
 	repeat = repeatParm;
 	usage = usageParm;
 	cubeFiles = CF_2D_ARRAY;

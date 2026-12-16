@@ -166,7 +166,17 @@ idCVar r_offsetUnits( "r_offsetunits", "-600", CVAR_RENDERER | CVAR_FLOAT, "poly
 
 idCVar r_selfShadow("r_selfShadow", "0", CVAR_RENDERER | CVAR_FLOAT, "allows all materials to cast shadows on themselves");
 idCVar r_selfShadowAdjust("r_selfShadowAdjust", "0.01", CVAR_RENDERER | CVAR_FLOAT, "adjust shaders to work around self shadow popping artifacts");
+#if defined( ANDROID )
+// The faces of a shadow volume that lie in a lit surface's plane (a wall the light grazes, the caps) are told from it by
+// this many steps of the depth buffer. Their depths differ by the rounding of the two transforms, some thousand units of
+// map coordinates times the matrix's rows: tens of steps within a few hundred units of the eye. With one step the winner
+// changed from pixel to pixel and from frame to frame, the shadow flickered over the surface as the player walked
+// (Mars City's central access, Adreno 830: 411 blocks of the walls jumping a frame at 1, 264 at 16, 277 with shadow maps,
+// which have no volumes). Sixteen steps are a twentieth of a unit 400 units away: no shadow comes off what casts it.
+idCVar r_shadowPolygonOffset( "r_shadowPolygonOffset", "-16", CVAR_RENDERER | CVAR_FLOAT, "bias value added to depth test for stencil shadow drawing" );
+#else
 idCVar r_shadowPolygonOffset( "r_shadowPolygonOffset", "-1", CVAR_RENDERER | CVAR_FLOAT, "bias value added to depth test for stencil shadow drawing" );
+#endif
 idCVar r_shadowPolygonFactor( "r_shadowPolygonFactor", "0", CVAR_RENDERER | CVAR_FLOAT, "scale value for stencil shadow drawing" );
 idCVar r_subviewOnly( "r_subviewOnly", "0", CVAR_RENDERER | CVAR_BOOL, "1 = don't render main view, allowing subviews to be debugged" );
 idCVar r_testGamma( "r_testGamma", "0", CVAR_RENDERER | CVAR_FLOAT, "if > 0 draw a grid pattern to test gamma levels", 0, 195 );

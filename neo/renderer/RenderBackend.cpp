@@ -1095,17 +1095,27 @@ void idRenderBackend::ResetViewportAndScissorToDefaultCamera( const viewDef_t* _
 }
 // RB end
 
+#if defined(ANDROID) && !defined(USE_VULKAN)
+extern idCVar rs_enable;
+static idCVar r_postEffectTargets( "r_postEffectTargets", "1", CVAR_RENDERER | CVAR_BOOL, "motion blur, SMAA and the filmic effects read the frame as it was drawn, 0: copies of the back buffer" );
+#endif
+
 /*
 ==================
 idRenderBackend::UseSceneFramebuffer
 
 The 3D views draw into hdrFBO for HDR, the tonemap takes its color to the back buffer. Without
-HDR they draw straight into the back buffer.
+HDR they draw straight into the back buffer, unless motion blur, SMAA or the filmic effects read
+the finished frame (SetupPostChain).
 ==================
 */
 bool idRenderBackend::UseSceneFramebuffer() const
 {
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	return r_useHDR.GetBool() || postChain.sceneLDR;
+#else
 	return r_useHDR.GetBool();
+#endif
 }
 
 /*
@@ -10462,8 +10472,19 @@ void idRenderBackend::Tonemap( const viewDef_t* _viewDef )
 	//const idScreenRect& viewport = cmd->viewDef->viewport;
 	//globalImages->currentRenderImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
 
-	// the full screen quad below replaces every pixel of the back buffer
-	Framebuffer::InvalidateDefaultFramebufferForOverwrite();
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the first image of the effects after it, else the back buffer: the full screen quad below replaces every pixel
+	if( postChain.view == _viewDef )
+	{
+		BeginPostTarget( false );
+		postChain.source = postChain.target;
+	}
+	else
+#endif
+	{
+		// the full screen quad below replaces every pixel of the back buffer
+		Framebuffer::InvalidateDefaultFramebufferForOverwrite();
+	}
 
 	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
 	
@@ -10558,6 +10579,18 @@ void idRenderBackend::Bloom( const viewDef_t* _viewDef )
 	
 	const GLenum tileColorAttachment[] = { GL_COLOR_ATTACHMENT0 };
 	RENDERLOG_PRINTF( "---------- RB_Bloom( avg = %f, max = %f, key = %f ) ----------\n", hdrAverageLuminance, hdrMaxLuminance, hdrKey );
+
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// The scene is RGBA8 here: nothing in it is brighter than 1, and with the exposure of the stock cvars that is far
+	// below the threshold. The bright pass gives a black image then, no pass of the glare is worth drawing
+	{
+		const float threshold = r_hdrAutoExposure.GetBool() ? r_hdrContrastDynamicThreshold.GetFloat() : r_hdrContrastStaticThreshold.GetFloat();
+		if( hdrAverageLuminance > 0.0f && hdrKey / hdrAverageLuminance <= threshold )
+		{
+			return;
+		}
+	}
+#endif
 
 #if !defined(USE_VULKAN)
 	// the ping pong targets get their storage when HDR bloom runs
@@ -10720,11 +10753,21 @@ void idRenderBackend::BloomComposite( const viewDef_t* _viewDef )
 	}
 
 	// add filtered glare back to main context
-	Framebuffer::Unbind();
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	if( postChain.view == _viewDef )
+	{
+		globalFramebuffers.postFBO[postChain.source]->Bind();	// where Tonemap drew, its pass goes on
+	}
+	else
+#endif
+	{
+		Framebuffer::Unbind();
+	}
 
 	ResetViewportAndScissorToDefaultCamera( _viewDef );
 
-	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS );
+	// the alpha is the motion blur's mask
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_ALPHAMASK | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS );
 
 	renderProgManager.BindShader_Screen();
 
@@ -11386,6 +11429,57 @@ BACKEND COMMANDS
 
 
 /*
+==================
+R_ParseViewMaterials
+
+Loads the materials of a view that were purged. Before anything of the view is drawn, the second time does nothing
+==================
+*/
+static void R_ParseViewMaterials( const viewDef_t* _viewDef )
+{
+	drawSurf_t** drawSurfs = ( drawSurf_t** )&_viewDef->drawSurfs[0];
+	const int numDrawSurfs = _viewDef->numDrawSurfs;
+
+	// A material purged at a level load stays its default until it is parsed again, here. The front end built the
+	// surfaces of such a material on that default: its constant registers, which the parse below frees (a use after
+	// free in DrawShaderPasses - the console, any gui first shown after a level load), or registers evaluated for the
+	// default's count and stages. Those surfaces are not drawn this frame (numIndexes 0, which every pass skips, as
+	// for the deforms that disable themselves); from the next frame on they are built on the parsed material.
+	// Marked before any is parsed: two surfaces of one material, or its light interactions, all come too early.
+	for( int i = 0; i < numDrawSurfs; i++ )
+	{
+		drawSurf_t* ds = drawSurfs[ i ];
+		if( ds->material != NULL && ds->material->GetState() == DS_UNPARSED )
+		{
+			ds->numIndexes = 0;
+		}
+	}
+	for( const viewLight_t* vLight = _viewDef->viewLights; vLight != NULL; vLight = vLight->next )
+	{
+		drawSurf_t* const lists[] = { vLight->localInteractions, vLight->globalInteractions, vLight->translucentInteractions };
+		for( drawSurf_t* list : lists )
+		{
+			for( drawSurf_t* ds = list; ds != NULL; ds = ds->nextOnLight )
+			{
+				if( ds->material != NULL && ds->material->GetState() == DS_UNPARSED )
+				{
+					ds->numIndexes = 0;
+				}
+			}
+		}
+	}
+
+	for( int i = 0; i < numDrawSurfs; i++ )
+	{
+		const drawSurf_t* ds = _viewDef->drawSurfs[ i ];
+		if( ds->material != NULL )
+		{
+			const_cast<idMaterial*>( ds->material )->EnsureNotPurged();
+		}
+	}
+}
+
+/*
 ====================
 RB_ExecuteBackEndCommands
 
@@ -11413,6 +11507,12 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 #if defined(ANDROID) && !defined( USE_VULKAN )
 	// the scene color and depth of HDR get their storage when it is on, before anything binds hdrFBO
 	// (the stereo path too)
+	memset( &postChain, 0, sizeof( postChain ) );
+	tileSSAOView = NULL;
+	if( renderSystem->GetStereo3DMode() == STEREO3D_OFF )
+	{
+		SetupPostChain( cmds );
+	}
 	if( r_useHDR.GetBool() )
 	{
 		Framebuffer::EnsureSceneTargets();
@@ -11486,6 +11586,32 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 			}
 		}
 	}
+#if defined(ANDROID)
+	// so does the last effect after a frame without HDR
+	if( postChain.sceneLDR )
+	{
+		skipBackBufferClear = true;
+	}
+
+	// The SSAO's passes of the main view, before the back buffer is cleared: between that and the view they ended its
+	// render pass, the cleared back buffer was written out and read back in
+	for( const emptyCommand_t* cmd = cmds; r_useSSAO.GetBool() && !r_skipRender.GetBool() && cmd != NULL; cmd = ( const emptyCommand_t* )cmd->next )
+	{
+		if( cmd->commandId != RC_DRAW_VIEW_3D )
+		{
+			continue;
+		}
+		const viewDef_t* view = ( ( const drawSurfsCommand_t* )cmd )->viewDef;
+		if( view != NULL && view->numDrawSurfs > 0 && view->viewEntitys != NULL && !view->is2Dgui && !view->isSubview )
+		{
+			viewDef = view;
+			R_ParseViewMaterials( view );
+			TileSSAOPrepass( view, ( drawSurf_t** )&view->drawSurfs[0], view->numDrawSurfs );
+			Framebuffer::Unbind();		// SetBuffer clears what is bound
+			break;
+		}
+	}
+#endif
 #endif
 
 	for( ; cmds != NULL; cmds = ( const emptyCommand_t* )cmds->next )
@@ -11528,6 +11654,9 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 		}
 	}
 	
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	FinishPostChain();
+#endif
 	DrawFlickerBox();
 	Framebuffer::InvalidateDefaultFramebufferAttachments();
 	Framebuffer::EndFrame();
@@ -11564,7 +11693,7 @@ the whole scene at full size, six passes of hierarchical depth, the occlusion an
 composite into the scene after the lights, which ended the scene's render pass and made the tile GPU write the
 scene out and read it back in. This one is made for tiles:
 
-- before the view's render pass begins, while nothing of the view is in a tile: a depth pass at half the screen's
+- before anything of the frame is in a tile, the cleared back buffer included (ExecuteBackEndCommands): a depth pass at half the screen's
   size into a depth texture of its own (FillDepthBufferFast, the alpha tested holes of the perforated surfaces
   included), then the occlusion (EngineShaders_GL.h: SAO with eight taps on a spiral, the normal from the depth),
   a horizontal and a vertical blur that stops at depth edges, all at that size;
@@ -11593,7 +11722,6 @@ idRenderBackend::TileSSAOPrepass
 */
 void idRenderBackend::TileSSAOPrepass( const viewDef_t* _viewDef, drawSurf_t** drawSurfs, int numDrawSurfs )
 {
-	tileSSAOReady = false;
 	if( r_useSSAO.GetInteger() <= 0 || _viewDef->viewEntitys == NULL || _viewDef->is2Dgui || _viewDef->isSubview
 			|| numDrawSurfs == 0 || !renderProgManager.TileSSAOShadersReady() || !Framebuffer::EnsureTileSSAOTargets() )
 	{
@@ -11668,7 +11796,7 @@ void idRenderBackend::TileSSAOPrepass( const viewDef_t* _viewDef, drawSurf_t** d
 	renderProgManager.Unbind();
 	drawCategory = DRAW_CATEGORY_SCENE;
 	renderLog.CloseBlock();
-	tileSSAOReady = true;
+	tileSSAOView = _viewDef;
 }
 
 /*
@@ -11681,11 +11809,11 @@ In the view's render pass, after the lights: the scene multiplied by the occlusi
 */
 void idRenderBackend::TileSSAOApply( const viewDef_t* _viewDef )
 {
-	if( !tileSSAOReady )
+	if( tileSSAOView != _viewDef )
 	{
 		return;
 	}
-	tileSSAOReady = false;
+	tileSSAOView = NULL;
 
 	int x, y, w, h;
 	R_TileSSAORegion( _viewDef->viewport, x, y, w, h );
@@ -11745,48 +11873,14 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	//-------------------------------------------------
 	drawSurf_t** drawSurfs = ( drawSurf_t** )&_viewDef->drawSurfs[0];
 	const int numDrawSurfs = _viewDef->numDrawSurfs;
+	R_ParseViewMaterials( _viewDef );
 
-	// A material purged at a level load stays its default until it is parsed again, here. The front end built the
-	// surfaces of such a material on that default: its constant registers, which the parse below frees (a use after
-	// free in DrawShaderPasses - the console, any gui first shown after a level load), or registers evaluated for the
-	// default's count and stages. Those surfaces are not drawn this frame (numIndexes 0, which every pass skips, as
-	// for the deforms that disable themselves); from the next frame on they are built on the parsed material.
-	// Marked before any is parsed: two surfaces of one material, or its light interactions, all come too early.
-	for( int i = 0; i < numDrawSurfs; i++ )
-	{
-		drawSurf_t* ds = drawSurfs[ i ];
-		if( ds->material != NULL && ds->material->GetState() == DS_UNPARSED )
-		{
-			ds->numIndexes = 0;
-		}
-	}
-	for( const viewLight_t* vLight = _viewDef->viewLights; vLight != NULL; vLight = vLight->next )
-	{
-		drawSurf_t* const lists[] = { vLight->localInteractions, vLight->globalInteractions, vLight->translucentInteractions };
-		for( drawSurf_t* list : lists )
-		{
-			for( drawSurf_t* ds = list; ds != NULL; ds = ds->nextOnLight )
-			{
-				if( ds->material != NULL && ds->material->GetState() == DS_UNPARSED )
-				{
-					ds->numIndexes = 0;
-				}
-			}
-		}
-	}
-
-	for( int i = 0; i < numDrawSurfs; i++ )
-	{
-		const drawSurf_t* ds = _viewDef->drawSurfs[ i ];
-		if( ds->material != NULL )
-		{
-			const_cast<idMaterial*>( ds->material )->EnsureNotPurged();
-		}
-	}
-	
 #if defined(ANDROID) && !defined(USE_VULKAN)
-	// the SSAO's passes come before the view's render pass begins, see TILE SSAO
-	TileSSAOPrepass( _viewDef, drawSurfs, numDrawSurfs );
+	// the SSAO's passes come before the view's render pass begins, see TILE SSAO: those of the main view are made
+	if( tileSSAOView != _viewDef )
+	{
+		TileSSAOPrepass( _viewDef, drawSurfs, numDrawSurfs );
+	}
 #endif
 
 	//-------------------------------------------------
@@ -11822,8 +11916,8 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 		Framebuffer::Unbind();
 	}
 
-	// SSAO, SSGI and the motion blur read the depth of the view from _currentDepth: a single sampled HDR scene
-	// renders into it, the back buffer's depth is copied into it when one of them needs it (CopyBackBufferDepth)
+	// the motion blur reads the depth of the view from _currentDepth: a single sampled scene of hdrFBO renders into it,
+	// the back buffer's depth is copied into it (CopyBackBufferDepth)
 	viewDepthReady = useSceneFBO && globalFramebuffers.hdrFBO->GetSamples() == 0
 					 && globalFramebuffers.hdrFBO->GetDepthAttachment() == globalImages->currentDepthImage->texnum;
 
@@ -11906,27 +12000,9 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	// fill the geometric buffer with normals and roughness
 	//-------------------------------------------------
 #if defined(ANDROID) && !defined(USE_VULKAN)
-	// Its depth test is EQUAL against _currentDepth, which SSAO reads too. A view in the back buffer has no such
-	// texture: the depth pass runs again into the geometry buffer, single sampled, with the alpha tested holes of
-	// its perforated surfaces (the normals pass has no alpha test of its own, EQUAL keeps it out of the holes).
-	// A copy of the back buffer's depth does not do: under MSAA it is a sample's depth, off the pixel centre the
-	// normals are rasterized at, and EQUAL failed on every surface the view sees at a slant.
-	// (SSGI's alone: the tile SSAO has no normals pass)
-	if( r_useSSGI.GetBool() && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview
-			&& Framebuffer::EnsureGeometryBufferTargets() )
-	{
-		globalFramebuffers.geometryBufferFBO->Bind();
-		GL_State( GLS_DEFAULT, true );		// depth writes on for the clear
-		GL_Clear( false, true, true, STENCIL_SHADOW_TEST_VALUE, 0.0f, 0.0f, 0.0f, 0.0f, false );
-		FillDepthBufferFast( drawSurfs, numDrawSurfs );
-		Framebuffer::Unbind();
-		currentSpace = NULL;
-		viewDepthReady = true;
-	}
-	if( viewDepthReady && r_useSSGI.GetBool() )
-	{
-		AmbientPass( drawSurfs, numDrawSurfs, true );
-	}
+	// Nothing reads it: the tile SSAO has no normals pass and the SSGI it was for is computed nowhere (the calls of
+	// DrawScreenSpaceGlobalIllumination went with the linear lighting of RBDOOM-3-BFG). r_useSSGI drew a depth pass and
+	// the normals of the whole scene for nothing, in the middle of the view's render pass.
 #else
 	AmbientPass( drawSurfs, numDrawSurfs, true );
 #endif
@@ -11943,16 +12019,9 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 
 	//-------------------------------------------------
 	// capture the depth for the motion blur before rendering any post process surfaces that may contribute to the depth
+	// (Android: the depth of the finished view, see MotionBlur - a copy here splits the view's render pass)
 	//-------------------------------------------------
-#if defined(ANDROID) && !defined(USE_VULKAN)
-	// glCopyTexImage2D takes no depth in GLES: the back buffer's depth is blitted, unless SSGI's depth pass made it
-	// already (nothing after the depth pass wrote depth since)
-	if( r_motionBlur.GetInteger() > 0 && !viewDepthReady && !useSceneFBO && !_viewDef->isSubview && _viewDef->viewEntitys != NULL )
-	{
-		const idScreenRect& viewport = viewDef->viewport;
-		viewDepthReady = Framebuffer::CopyBackBufferDepth( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
-	}
-#else
+#if !defined(ANDROID) || defined(USE_VULKAN)
 	if( ( r_motionBlur.GetInteger() > 0 ||  r_useSSAO.GetBool() || r_useSSGI.GetBool() ) && !r_useHDR.GetBool() )
 	{
 		const idScreenRect& viewport = viewDef->viewport;
@@ -12061,6 +12130,24 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 #ifndef ANDROID
     DBG_RenderDebugTools( drawSurfs, numDrawSurfs );
 #endif
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// what the motion blur leaves alone, in the view's render pass: its depth is there
+	if( MotionBlurWanted() )
+	{
+		MotionBlurMask();
+	}
+
+	// a view of a frame without HDR that effects read: only the motion blur reads its depth
+	if( useSceneFBO && !useHDR )
+	{
+		globalFramebuffers.hdrFBO->Bind();
+		if( !MotionBlurWanted() )
+		{
+			const GLenum depthStencilAttachment[] = { GL_DEPTH_STENCIL_ATTACHMENT };
+			globalFramebuffers.hdrFBO->InvalidateAttachments( depthStencilAttachment, 1 );
+		}
+	}
+#endif
 #if !defined(USE_VULKAN)
 	// RB: convert back from HDR to LDR range
 	if( useHDR && Framebuffer::EnsureExposureTargets() )
@@ -12161,6 +12248,18 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	renderLog.CloseBlock();
 }
 
+#if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+==================
+idRenderBackend::MotionBlurWanted
+==================
+*/
+bool idRenderBackend::MotionBlurWanted() const
+{
+	return r_motionBlur.GetInteger() > 0 && viewDef->viewEntitys != NULL && !viewDef->isSubview;
+}
+#endif
+
 /*
 ==================
 RB_MotionBlur
@@ -12168,6 +12267,11 @@ RB_MotionBlur
 Experimental feature
 ==================
 */
+#if defined(ANDROID) && !defined(USE_VULKAN)
+void idRenderBackend::MotionBlurMask()
+{
+	ResetViewportAndScissorToDefaultCamera( viewDef );
+#else
 void idRenderBackend::MotionBlur()
 {
 	if( !viewDef->viewEntitys )
@@ -12183,12 +12287,6 @@ void idRenderBackend::MotionBlur()
 	{
 		return;
 	}
-#if defined(ANDROID) && !defined(USE_VULKAN)
-	// _currentDepth must hold the depth of this view, see DrawViewInternal
-	if( !viewDepthReady )
-	{
-		return;
-	}
 #endif
 	
 	//GL_CheckErrors();
@@ -12199,7 +12297,11 @@ void idRenderBackend::MotionBlur()
 	GL_State( GLS_COLORMASK | GLS_DEPTHMASK );
 	
 // FIXME
-#if !defined(USE_VULKAN)
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the alpha of the view alone: the mask tests the view's depth and the motion blur reads it
+	glClearColor( 0, 0, 0, 1 );
+	glClear( GL_COLOR_BUFFER_BIT );
+#elif !defined(USE_VULKAN)
 	glClearColor( 0, 0, 0, 1 );
 	glClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT );
 	
@@ -12313,12 +12415,53 @@ void idRenderBackend::MotionBlur()
 	}
 #endif
 	
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	currentSpace = NULL;
+	GL_State( GLS_DEFAULT );
+}
+
+/*
+==================
+idRenderBackend::MotionBlur
+
+After the view, whose last draws were the mask
+==================
+*/
+void idRenderBackend::MotionBlur()
+{
+	if( !MotionBlurWanted() )
+	{
+		return;
+	}
+	const bool chained = ( postChain.view == viewDef && postChain.motionBlur && postChain.source >= 0 );
+	idImage* color = globalImages->currentRenderImage;
+	if( chained )
+	{
+		color = globalImages->postImage[postChain.source];
+	}
+	else
+	{
+		// Both copies together, when the render pass of the view is over anyway
+		const idScreenRect& viewport = viewDef->viewport;
+		if( !viewDepthReady )
+		{
+			viewDepthReady = Framebuffer::CopyBackBufferDepth( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+			if( !viewDepthReady )
+			{
+				return;
+			}
+		}
+		Framebuffer::InvalidateDefaultFramebufferDepth();
+		color->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+	}
+#else
 	GL_State( GLS_DEPTHFUNC_ALWAYS );
 	
 	// copy off the color buffer and the depth buffer for the motion blur prog
 	// we use the viewport dimensions for copying the buffers in case resolution scaling is enabled.
 	const idScreenRect& viewport = viewDef->viewport;
 	globalImages->currentRenderImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+#endif
 	
 	// in stereo rendering, each eye needs to get a separate previous frame mvp
 	int mvpIndex = ( viewDef->renderView.viewEyeBuffer == 1 ) ? 1 : 0;
@@ -12332,9 +12475,24 @@ void idRenderBackend::MotionBlur()
 	
 	prevMVP[mvpIndex] = viewDef->worldSpace.mvp;
 	
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	if( chained )
+	{
+		BeginPostEffect();
+	}
+	else
+	{
+		const idScreenRect& viewport = viewDef->viewport;
+		if( viewport.x1 == 0 && viewport.y1 == 0 && viewport.GetWidth() >= renderSystem->GetWidth() && viewport.GetHeight() >= renderSystem->GetHeight() )
+		{
+			Framebuffer::InvalidateDefaultFramebufferForOverwrite();	// the quad below draws every pixel
+		}
+		ResetViewportAndScissorToDefaultCamera( viewDef );
+	}
+#endif
 	RB_SetMVP( motionMatrix );
 	
-	GL_State( GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+	GL_State( GLS_DEPTHFUNC_ALWAYS | GLS_DEPTHMASK | GLS_CULL_TWOSIDED );
 	
 	renderProgManager.BindShader_MotionBlur();
 	
@@ -12343,12 +12501,24 @@ void idRenderBackend::MotionBlur()
 	SetFragmentParm( RENDERPARM_OVERBRIGHT, samples.ToFloatPtr() );
 	
 	GL_SelectTexture( 0 );
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	color->Bind();
+#else
 	globalImages->currentRenderImage->Bind();
+#endif
 	GL_SelectTexture( 1 );
 	globalImages->currentDepthImage->Bind();
 	
 	DrawElementsWithCounters( &unitSquareSurface );
 	//GL_CheckErrors();
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	GL_SelectTexture( 0 );
+	currentSpace = NULL;
+	if( chained )
+	{
+		EndPostEffect();
+	}
+#endif
 }
 
 /*
@@ -12463,11 +12633,321 @@ void idRenderBackend::CopyRender( const void* data )
 
 /*
 ==================
+idRenderBackend::PostSMAA
+
+SMAA 1x of 'input' into the next target of the chain, or over the back buffer
+==================
+*/
+void idRenderBackend::PostSMAA( idImage* input, bool chained )
+{
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	/*
+	 * The shader has three passes, chained together as follows:
+	 *
+	 *                           |input|------------------+
+	 *                              v                     |
+	 *                    [ SMAA*EdgeDetection ]          |
+	 *                              v                     |
+	 *                          |edgesTex|                |
+	 *                              v                     |
+	 *              [ SMAABlendingWeightCalculation ]     |
+	 *                              v                     |
+	 *                          |blendTex|                |
+	 *                              v                     |
+	 *                [ SMAANeighborhoodBlending ] <------+
+	 *                              v
+	 *                           |output|
+	*/
+	const int screenWidth = renderSystem->GetWidth();
+	const int screenHeight = renderSystem->GetHeight();
+	const GLenum tileColorAttachment[] = { GL_COLOR_ATTACHMENT0 };
+
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+
+	// set SMAA_RT_METRICS = rpScreenCorrectionFactor
+	float screenCorrectionParm[4];
+	screenCorrectionParm[0] = 1.0f / screenWidth;
+	screenCorrectionParm[1] = 1.0f / screenHeight;
+	screenCorrectionParm[2] = screenWidth;
+	screenCorrectionParm[3] = screenHeight;
+	SetFragmentParm( RENDERPARM_SCREENCORRECTIONFACTOR, screenCorrectionParm ); // rpScreenCorrectionFactor
+
+	// The edge detection discards the pixels without an edge: the target has to be black there. Invalidating it left
+	// whatever the tile memory held - edges of another tile or pass. A clear costs a tile based GPU no more
+	globalFramebuffers.smaaEdgesFBO->Bind();
+	GL_Viewport( 0, 0, screenWidth, screenHeight );
+	GL_Scissor( 0, 0, screenWidth, screenHeight );
+	glClearColor( 0, 0, 0, 0 );
+	glClear( GL_COLOR_BUFFER_BIT );
+
+	GL_SelectTexture( 0 );
+	input->Bind();
+	renderProgManager.BindShader_SMAA_EdgeDetection();
+	DrawElementsWithCounters( &unitSquareSurface );
+
+	// every pixel is written
+	globalFramebuffers.smaaBlendFBO->Bind();
+	globalFramebuffers.smaaBlendFBO->InvalidateAttachments( tileColorAttachment, 1 );
+
+	GL_SelectTexture( 0 );
+	globalImages->smaaEdgesImage->Bind();
+	GL_SelectTexture( 1 );
+	globalImages->smaaAreaImage->Bind();
+	GL_SelectTexture( 2 );
+	globalImages->smaaSearchImage->Bind();
+	renderProgManager.BindShader_SMAA_BlendingWeightCalculation();
+	DrawElementsWithCounters( &unitSquareSurface );
+
+	// the neighborhood blending replaces every pixel of what it writes
+	if( chained )
+	{
+		BeginPostEffect();
+	}
+	else
+	{
+		Framebuffer::InvalidateDefaultFramebufferForOverwrite();
+	}
+	GL_SelectTexture( 0 );
+	input->Bind();
+	GL_SelectTexture( 1 );
+	globalImages->smaaBlendImage->Bind();
+	renderProgManager.BindShader_SMAA_NeighborhoodBlending();
+	DrawElementsWithCounters( &unitSquareSurface );
+	GL_SelectTexture( 0 );
+	if( chained )
+	{
+		EndPostEffect();
+	}
+#endif
+}
+
+/*
+==================
+idRenderBackend::PostFilmic
+
+Technicolor, vibrance and film grain of 'input' over what is bound
+==================
+*/
+void idRenderBackend::PostFilmic( idImage* input )
+{
+#if !defined(USE_VULKAN)
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+
+	GL_SelectTexture( 0 );
+	input->Bind();
+	
+	GL_SelectTexture( 1 );
+	globalImages->grainImage1->Bind();
+	
+	renderProgManager.BindShader_PostProcess();
+	
+	const static int GRAIN_SIZE = 128;
+	
+	// screen power of two correction factor
+	float screenCorrectionParm[4];
+	screenCorrectionParm[0] = 1.0f / GRAIN_SIZE;
+	screenCorrectionParm[1] = 1.0f / GRAIN_SIZE;
+	screenCorrectionParm[2] = 1.0f;
+	screenCorrectionParm[3] = 1.0f;
+	SetFragmentParm( RENDERPARM_SCREENCORRECTIONFACTOR, screenCorrectionParm ); // rpScreenCorrectionFactor
+	
+	float jitterTexOffset[4];
+	if( r_shadowMapRandomizeJitter.GetBool() )
+	{
+		jitterTexOffset[0] = ( rand() & 255 ) / 255.0;
+		jitterTexOffset[1] = ( rand() & 255 ) / 255.0;
+	}
+	else
+	{
+		jitterTexOffset[0] = 0;
+		jitterTexOffset[1] = 0;
+	}
+	jitterTexOffset[2] = 0.0f;
+	jitterTexOffset[3] = 0.0f;
+	SetFragmentParm( RENDERPARM_JITTERTEXOFFSET, jitterTexOffset ); // rpJitterTexOffset
+	
+	// Draw
+	DrawElementsWithCounters( &unitSquareSurface );
+#endif
+}
+
+#if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+================================================================================================
+
+THE FINISHED FRAME AND ITS EFFECTS
+
+Motion blur, SMAA and the filmic effects read the finished frame. Each copied the back buffer into a texture first:
+the render pass ended, the frame was written out of the tiles, read and written once more by the copy, and the effect
+drew over the back buffer. Three effects were three copies.
+
+Now every effect reads the texture the one before it was drawn into (_post0, _post1 in turn) and only the last one
+draws into the back buffer, which begins from nothing. The first image is the scene itself without HDR: the 3D views
+of such a frame draw into _post0, with _currentDepth for the motion blur (hdrFBO, as with HDR, see
+UseSceneFramebuffer); with HDR it is what the tonemap draws.
+
+A frame that doesn't fit - guis under the 3D view, a second 3D view, a viewport smaller than the screen, a multisampled
+window without HDR - takes the copies.
+
+================================================================================================
+*/
+
+/*
+==================
+idRenderBackend::SetupPostChain
+==================
+*/
+void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
+{
+	memset( &postChain, 0, sizeof( postChain ) );
+	postChain.source = postChain.target = -1;
+
+	const bool motionBlur = r_motionBlur.GetInteger() > 0;
+	const bool smaa = r_antiAliasing.GetInteger() == ANTI_ALIASING_SMAA_1X;
+	const bool filmic = r_useFilmicPostProcessEffects.GetBool();
+	if( !r_postEffectTargets.GetBool() || ( !motionBlur && !smaa && !filmic ) || rs_enable.GetInteger() != 0 || r_skipRender.GetBool()
+			|| r_ssaoDebug.GetInteger() > 0 || r_ssgiDebug.GetInteger() > 0
+			|| ( !r_useHDR.GetBool() && glConfig.multisamples > 1 ) )
+	{
+		return;
+	}
+
+	// the main view, its post process command right after it, nothing in the back buffer before it
+	const viewDef_t* mainView = NULL;
+	for( const emptyCommand_t* cmd = cmds; cmd != NULL; cmd = ( const emptyCommand_t* )cmd->next )
+	{
+		if( cmd->commandId != RC_DRAW_VIEW_3D && cmd->commandId != RC_DRAW_VIEW_GUI )
+		{
+			continue;
+		}
+		const viewDef_t* view = ( ( const drawSurfsCommand_t* )cmd )->viewDef;
+		if( view->numDrawSurfs == 0 )
+		{
+			continue;
+		}
+		if( cmd->commandId == RC_DRAW_VIEW_GUI || view->is2Dgui )
+		{
+			if( mainView == NULL )
+			{
+				return;
+			}
+			continue;
+		}
+		if( mainView != NULL )
+		{
+			return;
+		}
+		if( view->isSubview )
+		{
+			continue;
+		}
+		const emptyCommand_t* next = ( const emptyCommand_t* )cmd->next;
+		if( next == NULL || next->commandId != RC_POST_PROCESS || ( ( const postProcessCommand_t* )next )->viewDef != view )
+		{
+			return;
+		}
+		mainView = view;
+	}
+	if( mainView == NULL || mainView->viewport.x1 != 0 || mainView->viewport.y1 != 0
+			|| mainView->viewport.GetWidth() != renderSystem->GetWidth() || mainView->viewport.GetHeight() != renderSystem->GetHeight() )
+	{
+		return;
+	}
+
+	postChain.motionBlur = motionBlur && mainView->viewEntitys != NULL;
+	postChain.smaa = smaa && Framebuffer::EnsureSMAATargets();
+	postChain.filmic = filmic;
+	postChain.remaining = ( postChain.motionBlur ? 1 : 0 ) + ( postChain.smaa ? 1 : 0 ) + ( postChain.filmic ? 1 : 0 );
+	const bool sceneLDR = !r_useHDR.GetBool();
+	if( postChain.remaining == 0 || !Framebuffer::EnsurePostTargets( postChain.remaining > 1 )
+			|| ( sceneLDR && !Framebuffer::EnsureSceneTargets( true ) ) )
+	{
+		return;
+	}
+	postChain.sceneLDR = sceneLDR;
+	postChain.source = sceneLDR ? 0 : -1;
+	postChain.view = mainView;
+}
+
+/*
+==================
+idRenderBackend::BeginPostTarget
+
+The target of the next image, all of which is drawn: the back buffer for the last one
+==================
+*/
+void idRenderBackend::BeginPostTarget( bool lastOne )
+{
+	if( lastOne )
+	{
+		postChain.target = -1;
+		Framebuffer::InvalidateDefaultFramebufferForOverwrite();
+	}
+	else
+	{
+		const GLenum colorAttachment[] = { GL_COLOR_ATTACHMENT0 };
+		postChain.target = ( postChain.source == 0 ) ? 1 : 0;
+		globalFramebuffers.postFBO[postChain.target]->Bind();
+		globalFramebuffers.postFBO[postChain.target]->InvalidateAttachments( colorAttachment, 1 );
+	}
+	GL_Viewport( 0, 0, renderSystem->GetWidth(), renderSystem->GetHeight() );
+	GL_Scissor( 0, 0, renderSystem->GetWidth(), renderSystem->GetHeight() );
+}
+
+void idRenderBackend::BeginPostEffect()
+{
+	postChain.remaining--;
+	BeginPostTarget( postChain.remaining <= 0 );
+}
+
+void idRenderBackend::EndPostEffect()
+{
+	postChain.source = postChain.target;
+	if( postChain.source < 0 )
+	{
+		postChain.view = NULL;		// the back buffer has it
+	}
+}
+
+/*
+==================
+idRenderBackend::FinishPostChain
+
+The frame into the back buffer if no effect took it there
+==================
+*/
+void idRenderBackend::FinishPostChain()
+{
+	if( postChain.view == NULL )
+	{
+		return;
+	}
+	postChain.view = NULL;
+	if( postChain.source < 0 )
+	{
+		return;
+	}
+	Framebuffer::InvalidateDefaultFramebufferForOverwrite();
+	const int width = renderSystem->GetWidth();
+	const int height = renderSystem->GetHeight();
+	GL_Viewport( 0, 0, width, height );
+	GL_Scissor( 0, 0, width, height );
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+	renderProgManager.BindShader_Screen();
+	GL_SelectTexture( 0 );
+	globalImages->postImage[postChain.source]->Bind();
+	DrawElementsWithCounters( &unitSquareSurface );
+	renderProgManager.Unbind();
+	GL_State( GLS_DEFAULT );
+}
+#endif
+
+/*
+==================
 idRenderBackend::PostProcess
 
 ==================
 */
-extern idCVar rs_enable;
 void idRenderBackend::PostProcess( const void* data )
 {
 	// only do the post process step if resolution scaling is enabled. Prevents the unnecessary copying of the framebuffer and
@@ -12500,139 +12980,44 @@ void idRenderBackend::PostProcess( const void* data )
 	GL_Viewport( 0, 0, screenWidth, screenHeight );
 	GL_Scissor( 0, 0, screenWidth, screenHeight );
 	
-	// SMAA, its targets get their storage now
 	int aaMode = r_antiAliasing.GetInteger();
-	if( aaMode == ANTI_ALIASING_SMAA_1X && Framebuffer::EnsureSMAATargets() )
+#if defined(ANDROID)
+	if( postChain.view == cmd->viewDef && postChain.source >= 0 )
 	{
-		/*
-		 * The shader has three passes, chained together as follows:
-		 *
-		 *                           |input|------------------�
-		 *                              v                     |
-		 *                    [ SMAA*EdgeDetection ]          |
-		 *                              v                     |
-		 *                          |edgesTex|                |
-		 *                              v                     |
-		 *              [ SMAABlendingWeightCalculation ]     |
-		 *                              v                     |
-		 *                          |blendTex|                |
-		 *                              v                     |
-		 *                [ SMAANeighborhoodBlending ] <------�
-		 *                              v
-		 *                           |output|
-		*/
-		
-		globalImages->smaaInputImage->CopyFramebuffer( 0, 0, screenWidth, screenHeight );
-		
-		// set SMAA_RT_METRICS = rpScreenCorrectionFactor
-		float screenCorrectionParm[4];
-		screenCorrectionParm[0] = 1.0f / screenWidth;
-		screenCorrectionParm[1] = 1.0f / screenHeight;
-		screenCorrectionParm[2] = screenWidth;
-		screenCorrectionParm[3] = screenHeight;
-		SetFragmentParm( RENDERPARM_SCREENCORRECTIONFACTOR, screenCorrectionParm ); // rpScreenCorrectionFactor
-		
-		const GLenum tileColorAttachment[] = { GL_COLOR_ATTACHMENT0 };
-		globalFramebuffers.smaaEdgesFBO->Bind();
-		if (!globalFramebuffers.smaaEdgesFBO->InvalidateAttachments(tileColorAttachment, 1))
+		if( postChain.smaa )
 		{
-			glClearColor( 0, 0, 0, 0 );
-			glClear( GL_COLOR_BUFFER_BIT );
+			PostSMAA( globalImages->postImage[postChain.source], true );
 		}
-		
-		GL_SelectTexture( 0 );
-		globalImages->smaaInputImage->Bind();
-		
-		renderProgManager.BindShader_SMAA_EdgeDetection();
-		DrawElementsWithCounters( &unitSquareSurface );
-		
-#if 1
-		//globalImages->smaaEdgesImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
-		
-		globalFramebuffers.smaaBlendFBO->Bind();
-		//Framebuffer::Unbind();
-		if (!globalFramebuffers.smaaBlendFBO->InvalidateAttachments(tileColorAttachment, 1))
+		if( postChain.filmic )
 		{
-			glClear( GL_COLOR_BUFFER_BIT );
+			idImage* input = globalImages->postImage[postChain.source];
+			BeginPostEffect();
+			PostFilmic( input );
+			EndPostEffect();
 		}
-		
-		GL_SelectTexture( 0 );
-		globalImages->smaaEdgesImage->Bind();
-		
-		GL_SelectTexture( 1 );
-		globalImages->smaaAreaImage->Bind();
-		
-		GL_SelectTexture( 2 );
-		globalImages->smaaSearchImage->Bind();
-		
-		renderProgManager.BindShader_SMAA_BlendingWeightCalculation();
-		DrawElementsWithCounters( &unitSquareSurface );
-		
-		// back to the window, whose every pixel the neighborhood blending below replaces (ONE, ZERO over the whole
-		// screen): its color, depth and stencil, written out when the input was copied, are not loaded back
-		Framebuffer::InvalidateDefaultFramebufferForOverwrite();
-#endif
-		
-#if 1
-		//GL_SelectTexture( 0 );
-		//globalImages->smaaBlendImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
-		
-		GL_SelectTexture( 0 );
-		globalImages->smaaInputImage->Bind();
-		
-		GL_SelectTexture( 1 );
-		globalImages->smaaBlendImage->Bind();
-		
-		renderProgManager.BindShader_SMAA_NeighborhoodBlending();
-		DrawElementsWithCounters( &unitSquareSurface );
-#endif
+		FinishPostChain();
 	}
-	
-#if 1
-	if( r_useFilmicPostProcessEffects.GetBool() )
+	else
+#endif
 	{
-		globalImages->currentRenderImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
-		// the quad below replaces every pixel of the window (ONE, ZERO over the whole screen): what the copy made it
-		// write out is not loaded back
-		Framebuffer::InvalidateDefaultFramebufferForOverwrite();
-		
-		GL_SelectTexture( 0 );
-		globalImages->currentRenderImage->Bind();
-		
-		GL_SelectTexture( 1 );
-		globalImages->grainImage1->Bind();
-		
-		renderProgManager.BindShader_PostProcess();
-		
-		const static int GRAIN_SIZE = 128;
-		
-		// screen power of two correction factor
-		float screenCorrectionParm[4];
-		screenCorrectionParm[0] = 1.0f / GRAIN_SIZE;
-		screenCorrectionParm[1] = 1.0f / GRAIN_SIZE;
-		screenCorrectionParm[2] = 1.0f;
-		screenCorrectionParm[3] = 1.0f;
-		SetFragmentParm( RENDERPARM_SCREENCORRECTIONFACTOR, screenCorrectionParm ); // rpScreenCorrectionFactor
-		
-		float jitterTexOffset[4];
-		if( r_shadowMapRandomizeJitter.GetBool() )
-		{
-			jitterTexOffset[0] = ( rand() & 255 ) / 255.0;
-			jitterTexOffset[1] = ( rand() & 255 ) / 255.0;
-		}
-		else
-		{
-			jitterTexOffset[0] = 0;
-			jitterTexOffset[1] = 0;
-		}
-		jitterTexOffset[2] = 0.0f;
-		jitterTexOffset[3] = 0.0f;
-		SetFragmentParm( RENDERPARM_JITTERTEXOFFSET, jitterTexOffset ); // rpJitterTexOffset
-		
-		// Draw
-		DrawElementsWithCounters( &unitSquareSurface );
-	}
+		// Nothing reads the depth of the view any more, the copy does not make the tiles write it out
+#if defined(ANDROID)
+		Framebuffer::InvalidateDefaultFramebufferDepth();
 #endif
+		if( aaMode == ANTI_ALIASING_SMAA_1X && Framebuffer::EnsureSMAATargets() )
+		{
+			globalImages->smaaInputImage->CopyFramebuffer( 0, 0, screenWidth, screenHeight );
+			PostSMAA( globalImages->smaaInputImage, false );
+		}
+		if( r_useFilmicPostProcessEffects.GetBool() )
+		{
+			globalImages->currentRenderImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+			// the quad below replaces every pixel of the window (ONE, ZERO over the whole screen): what the copy made it
+			// write out is not loaded back
+			Framebuffer::InvalidateDefaultFramebufferForOverwrite();
+			PostFilmic( globalImages->currentRenderImage );
+		}
+	}
 	
 	GL_SelectTexture( 0 );
 	renderProgManager.Unbind();

@@ -240,6 +240,11 @@ static void R_TileSSAOImage( idImage* image )
 {
 	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() / 2 ), Max( 1, renderSystem->GetHeight() / 2 ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_MONO );
 }
+// the finished frame between the post process effects of Android: RGBA8 as the back buffer, filtered as the screen copies
+static void R_PostImage( idImage* image )
+{
+	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() ), Max( 1, renderSystem->GetHeight() ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_RGBA );
+}
 static void R_HierarchicalZBufferImage_ResNative( idImage* image )
 {
 	image->GenerateImage( NULL, renderSystem->GetWidth(), renderSystem->GetHeight(), TF_NEAREST_MIPMAP, TR_CLAMP, TD_R32F );
@@ -990,9 +995,12 @@ void idImageManager::CreateIntrinsicImages()
 	ssaoDepthImage = ( this->*RenderTargetFromFunction )( "_ssaoDepth", R_TileSSAODepthImage );
 	ssaoImage[0] = ( this->*RenderTargetFromFunction )( "_ssao0", R_TileSSAOImage );
 	ssaoImage[1] = ( this->*RenderTargetFromFunction )( "_ssao1", R_TileSSAOImage );
+	postImage[0] = ( this->*RenderTargetFromFunction )( "_post0", R_PostImage );
+	postImage[1] = ( this->*RenderTargetFromFunction )( "_post1", R_PostImage );
 #else
 	ssaoDepthImage = NULL;
 	ssaoImage[0] = ssaoImage[1] = NULL;
+	postImage[0] = postImage[1] = NULL;
 #endif
 	// RB end
 

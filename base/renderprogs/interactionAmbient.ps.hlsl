@@ -50,9 +50,19 @@ struct PS_OUT {
 };
 
 void main( PS_IN fragment, out PS_OUT result ) {
-	half4 bumpMap =			tex2D( samp0, fragment.texcoord1.xy );
 	half4 lightFalloff =	idtex2Dproj( samp3, fragment.texcoord2 );
 	half4 lightProj	=		idtex2Dproj( samp4, fragment.texcoord3 );
+
+	// The light's own maps first: where they are black (the corners of its box, the dark of a projected picture) the
+	// light adds nothing and the maps of the surface are not read. The lights blend and write no depth, the discard
+	// keeps the early depth and stencil tests
+	half3 lightMap = lightProj.xyz * lightFalloff.xyz;
+	if( max( lightMap.x, max( lightMap.y, lightMap.z ) ) < 0.0002 )
+	{
+		discard;
+	}
+
+	half4 bumpMap =			tex2D( samp0, fragment.texcoord1.xy );
 	half4 YCoCG =			tex2D( samp2, fragment.texcoord4.xy );
 	half4 specMap =			sRGBAToLinearRGBA( tex2D( samp1, fragment.texcoord5.xy ) );
 

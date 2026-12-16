@@ -47,9 +47,12 @@ void main( PS_IN fragment, out PS_OUT result ) {
         discard;
     }
 #endif
-	// don't motion blur the hands, which were drawn with alpha = 0
-	if ( tex2D( samp0, fragment.texcoord0 ).w == 0.0 ) {
-		discard;
+	// don't motion blur the hands, which were drawn with alpha = 0: they are written as they are, a discard would need
+	// the target to hold the view already
+	float4 viewColor = tex2D( samp0, fragment.texcoord0 );
+	if ( viewColor.w == 0.0 ) {
+		result.color = viewColor;
+		return;
 	}
 
 	// derive clip space from the depth buffer and screen position
@@ -87,7 +90,6 @@ void main( PS_IN fragment, out PS_OUT result ) {
 		sum += color.xyz * color.w;
 		goodSamples += color.w;
 	}
-	float invScale = 1.0 / goodSamples;
-
-	result.color = float4( sum * invScale, 1.0 );
+	// every sample on the weapon: the pixel as it is
+	result.color = float4( goodSamples > 0.0 ? sum / goodSamples : viewColor.xyz, 1.0 );
 }

@@ -686,6 +686,8 @@ public:
 	// the tile SSAO of Android (TileSSAOPrepass): the depth of a view at half its size, its occlusion and blur
 	idImage*			ssaoDepthImage;
 	idImage*			ssaoImage[2];
+	// the finished frame of Android on its way through motion blur, SMAA and the filmic effects (SetupPostChain)
+	idImage*			postImage[2];
 	// RB end
 	idImage* 			scratchImage;
 	idImage* 			scratchImage2;

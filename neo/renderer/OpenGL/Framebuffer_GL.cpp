@@ -57,7 +57,9 @@ the resolution never leaves storage behind and never allocates during normal fra
 	SSAO / SSGI					_cszBuffer mips -> csDepthFBO					SSAO of a view
 	SSAO / SSGI					_currentNormals -> geometryBufferFBO			ambient pass -> SSAO of a view
 	SSAO (tiles)				_ssaoDepth -> ssaoDepthFBO, _ssao0/1 -> ssaoFBO	before a view's pass -> its end, half size
-	motion blur					_currentDepth -> depthCopyFBO, without HDR		the back buffer's depth of a view
+	motion blur					_currentDepth -> depthCopyFBO					the back buffer's depth of a view (MSAA, no HDR)
+	motion blur, SMAA, filmic	_post0/1 -> postFBO								the finished frame between them
+	the same, without HDR		_post0, _currentDepth -> hdrFBO					the 3D views of a frame
 	SMAA						_smaaEdges, _smaaBlend -> smaa*FBO				PostProcess
 	shadow mapping				_shadowAtlas -> shadowAtlasFBO					ShadowAtlasPass -> the views of a frame
 	shadow mapping				_shadowCache -> shadowCacheFBO					static casters, kept between frames
@@ -75,10 +77,11 @@ passes after it add to as they would to the samples. The depth stencil is not a 
 EXT_multisampled_render_to_texture2 discards a multisampled depth stencil texture at every resolve,
 while a renderbuffer keeps its samples: the EQUAL depth test of the interactions and the stencil shadows
 after a break still see every sample. It is only written out when a pass breaks, the end of a view
-invalidates it. _currentDepth gets no storage then, so SSAO, SSGI and the motion blur, which read it,
-turn MSAA of the scene off. Without HDR a view is drawn into the back buffer: for SSAO / SSGI the depth pass
-runs again into geometryBufferFBO (_currentDepth, see DrawViewInternal), for the motion blur alone
-CopyBackBufferDepth blits the back buffer's depth into _currentDepth. The copies and blits of the scene color read the texture through hdrResolveFBO
+invalidates it. _currentDepth gets no storage then, so the motion blur, which reads it, has to
+turn MSAA of the scene off. Without HDR a view is drawn into the back buffer, or into _post0 with _currentDepth when
+motion blur, SMAA or the filmic effects follow (idRenderBackend::SetupPostChain); a multisampled back buffer keeps the
+view all the same, CopyBackBufferDepth blits its depth into _currentDepth for the motion blur then.
+The copies and blits of the scene color read the texture through hdrResolveFBO
 (Framebuffer::BeginSceneRead), so they never read a multisampled framebuffer.
 
 ================================================================================================
@@ -603,6 +606,8 @@ enum optionalTargetGroup_t
 	RTG_SHADOW_ATLAS,
 	RTG_SHADOW_CACHE,
 	RTG_TILE_SSAO,
+	RTG_POST0,
+	RTG_POST1,
 	RTG_SHADOW_LOD0,
 	RTG_NUM = RTG_SHADOW_LOD0 + MAX_SHADOWMAP_RESOLUTIONS
 };
@@ -750,6 +755,21 @@ static void R_ReleaseTargetGroup( optionalTargetGroup_t group )
 			R_ReleaseImage( globalImages->ssaoImage[0] );
 			R_ReleaseImage( globalImages->ssaoImage[1] );
 			break;
+		case RTG_POST0:
+		case RTG_POST1:
+		{
+			// the scene of a frame without HDR is drawn into _post0
+			const int i = group - RTG_POST0;
+			idImage* image = globalImages->postImage[i];
+			if( image->IsLoaded() && globalFramebuffers.hdrFBO->GetColorAttachment( 0 ) == image->texnum )
+			{
+				R_DetachFramebuffer( globalFramebuffers.hdrFBO );
+				R_DetachFramebuffer( globalFramebuffers.hdrResolveFBO );
+			}
+			R_DetachFramebuffer( globalFramebuffers.postFBO[i] );
+			R_ReleaseImage( image );
+			break;
+		}
 		default:
 		{
 			const int lod = group - RTG_SHADOW_LOD0;
@@ -779,17 +799,10 @@ static int R_SceneMultisamples( const char** whyNot )
 		return 0;
 	}
 
-	// SSGI reads the scene depth from _currentDepth and the normals pass tests against it, while the depth
-	// stencil of a multisampled scene is a renderbuffer that is never written out. A blit of its samples into
-	// the texture would read the buffer mid-scene, which EXT_multisampled_render_to_texture2 warns may
+	// The motion blur reads the depth of the view from _currentDepth after it (idRenderBackend::MotionBlur), while
+	// the depth stencil of a multisampled scene is a renderbuffer that is never written out. A blit of its samples
+	// into the texture would read the buffer mid-scene, which EXT_multisampled_render_to_texture2 warns may
 	// downsample it before the following draws. SSAO has a depth pass of its own (the tile SSAO).
-	if( r_useSSGI.GetBool() )
-	{
-		*whyNot = "r_useSSGI reads the scene depth from a texture";
-		return 0;
-	}
-
-	// the motion blur too, after the view (idRenderBackend::MotionBlur)
 	if( r_motionBlur.GetInteger() > 0 )
 	{
 		*whyNot = "r_motionBlur reads the scene depth from a texture";
@@ -815,12 +828,13 @@ static int R_SceneMultisamples( const char** whyNot )
 	return ( samples > 1 ) ? samples : 0;
 }
 
-bool Framebuffer::EnsureSceneTargets()
+bool Framebuffer::EnsureSceneTargets( bool ldr )
 {
 	int w, h;
 	R_ScreenSize( w, h );
 
-	idImage* color = globalImages->currentRenderHDRImage;
+	// without HDR the scene is the first image of the post process effects, see idRenderBackend::SetupPostChain
+	idImage* color = ldr ? globalImages->postImage[0] : globalImages->currentRenderHDRImage;
 	idImage* depth = globalImages->currentDepthImage;
 	color->Resize( w, h );
 	depth->Resize( w, h );
@@ -1001,6 +1015,24 @@ bool Framebuffer::EnsureGeometryBufferTargets()
 	return true;
 }
 
+bool Framebuffer::EnsurePostTargets( bool both )
+{
+	int w, h;
+	R_ScreenSize( w, h );
+	for( int i = 0; i < ( both ? 2 : 1 ); i++ )
+	{
+		idImage* image = globalImages->postImage[i];
+		image->Resize( w, h );
+		if( !image->EnsureAllocated() )
+		{
+			return false;
+		}
+		R_AttachColor( globalFramebuffers.postFBO[i], image, w, h );
+		R_MarkTargetGroup( ( optionalTargetGroup_t )( RTG_POST0 + i ) );
+	}
+	return true;
+}
+
 bool Framebuffer::EnsureTileSSAOTargets()
 {
 	int w, h;
@@ -1040,13 +1072,13 @@ bool Framebuffer::EnsureTileSSAOTargets()
 ==================
 Framebuffer::CopyBackBufferDepth
 
-A 3D view without HDR is drawn into the back buffer, while the motion blur reads the depth of the view from
-_currentDepth (SSAO and SSGI get theirs from a depth pass into geometryBufferFBO: their normals pass tests EQUAL
-against it, which a resolved multisampled depth fails). idImage::CopyDepthbuffer can't fill it here:
+A 3D view that is drawn into the back buffer although a post process effect follows (a multisampled window without
+HDR, see idRenderBackend::SetupPostChain), while the motion blur reads the depth of the view from _currentDepth
+(SSAO has a depth pass of its own). idImage::CopyDepthbuffer can't fill it here:
 glCopyTexImage2D takes no depth format in GLES. A blit of the depth can, between the same depth stencil
 formats: the back buffer's has to be 24 bits of depth and 8 of stencil, as _currentDepth (GL_DEPTH24_STENCIL8).
 A multisampled back buffer is resolved by the blit, the rectangles are the same. The blit ends the render pass
-of the back buffer and the draws after it load it again, so it is done only for a view that needs it.
+of the back buffer: it is done when the view is finished, with the copy of its color (idRenderBackend::MotionBlur).
 ==================
 */
 bool Framebuffer::CopyBackBufferDepth( int x, int y, int width, int height )
@@ -1073,12 +1105,12 @@ bool Framebuffer::CopyBackBufferDepth( int x, int y, int width, int height )
 		backBufferDepthMatches = ( depthBits == 24 && stencilBits == 8 && depthType == GL_UNSIGNED_NORMALIZED ) ? 1 : 0;
 		if( backBufferDepthMatches )
 		{
-			common->Printf( "SSAO / motion blur without HDR: the depth of the back buffer is copied into _currentDepth\n" );
+			common->Printf( "motion blur of a multisampled back buffer: its depth is copied into _currentDepth\n" );
 		}
 		else
 		{
-			common->Warning( "SSAO / motion blur without HDR: the back buffer's depth (%d bits, stencil %d, type 0x%x) is no GL_DEPTH24_STENCIL8, "
-							 "it can't be copied into _currentDepth: they are skipped, with r_useHDR they work", depthBits, stencilBits, depthType );
+			common->Warning( "motion blur of a multisampled back buffer: its depth (%d bits, stencil %d, type 0x%x) is no GL_DEPTH24_STENCIL8, "
+							 "it can't be copied into _currentDepth: it is skipped, with r_useHDR it works", depthBits, stencilBits, depthType );
 		}
 	}
 	if( backBufferDepthMatches == 0 )
@@ -1213,11 +1245,12 @@ for r_renderTargetIdleFrames frames. Runs between frames, nothing of the next fr
 */
 void Framebuffer::UpdateOptionalTargets()
 {
-	// SSAO is the tile SSAO (RTG_TILE_SSAO): the scene targets, the geometry buffer, the hierarchical depth and
-	// _ao0/_ao1 are SSGI's alone now
+	// SSAO is the tile SSAO (RTG_TILE_SSAO). The geometry buffer, the hierarchical depth and _ao0/_ao1 were SSGI's
+	// alone, which the engine computes nowhere (see DrawViewInternal)
 	const bool ssao = false;
-	const bool ssgi = r_useSSGI.GetBool();
+	const bool ssgi = false;
 	const bool motionBlur = r_motionBlur.GetInteger() > 0;
+	const bool postEffects = motionBlur || r_antiAliasing.GetInteger() == ANTI_ALIASING_SMAA_1X || r_useFilmicPostProcessEffects.GetBool();
 	const int idleFrames = r_renderTargetIdleFrames.GetInteger();
 
 	// a new depth format for the shadow maps: the next use allocates them with it
@@ -1232,9 +1265,24 @@ void Framebuffer::UpdateOptionalTargets()
 		}
 	}
 
-	if( !r_useHDR.GetBool() && !ssao && !ssgi && !motionBlur )
+	if( !postEffects )
+	{
+		R_ReleaseTargetGroup( RTG_POST0 );
+		R_ReleaseTargetGroup( RTG_POST1 );
+	}
+	if( !r_useHDR.GetBool() && !postEffects )
 	{
 		R_ReleaseTargetGroup( RTG_SCENE );
+	}
+	else if( !r_useHDR.GetBool() && globalImages->currentRenderHDRImage->IsLoaded() )
+	{
+		// HDR was turned off, the effects keep the depth of the scene
+		if( globalFramebuffers.hdrFBO->GetColorAttachment( 0 ) == globalImages->currentRenderHDRImage->texnum )
+		{
+			R_DetachFramebuffer( globalFramebuffers.hdrFBO );
+			R_DetachFramebuffer( globalFramebuffers.hdrResolveFBO );
+		}
+		R_ReleaseImage( globalImages->currentRenderHDRImage );
 	}
 	if( !r_useHDR.GetBool() )
 	{
@@ -1360,6 +1408,12 @@ void Framebuffer::Init()
 	for( int i = 0; i < 2; i++ )
 	{
 		globalFramebuffers.ssaoFBO[i] = new Framebuffer( va( "_ssao%i", i ), Max( 1, screenWidth / 2 ), Max( 1, screenHeight / 2 ) );
+	}
+
+	// the finished frame between the post process effects
+	for( int i = 0; i < 2; i++ )
+	{
+		globalFramebuffers.postFBO[i] = new Framebuffer( va( "_post%i", i ), screenWidth, screenHeight );
 	}
 
 	Unbind();
@@ -1674,7 +1728,7 @@ void Framebuffer::CheckFramebuffers()
 }
 
 // the other builds allocate every target in Init
-bool Framebuffer::EnsureSceneTargets() { return true; }
+bool Framebuffer::EnsureSceneTargets( bool ldr ) { return true; }
 bool Framebuffer::EnsureExposureTargets() { return true; }
 bool Framebuffer::EnsureBloomTargets() { return true; }
 bool Framebuffer::EnsureAmbientOcclusionTargets() { return globalFramebuffers.ambientOcclusionFBO[0] != NULL; }
@@ -1773,6 +1827,8 @@ static int R_GatherRenderTargets( renderTargetInfo_t* targets, int maxTargets )
 	add( globalImages->ssaoImage[1], "ssao", "per view: the tile SSAO's blur, half size" );
 	add( globalImages->currentNormalsImage, "ssao", "per view: ambient pass -> SSAO, aliased with _smaaEdges" );
 	add( globalImages->smaaInputImage, "smaa", "per frame: PostProcess" );
+	add( globalImages->postImage[0], "post", "per frame: the finished frame, motion blur -> SMAA -> filmic" );
+	add( globalImages->postImage[1], "post", "per frame: the finished frame, two of those effects or more" );
 	add( globalImages->smaaEdgesImage, "smaa", "per frame: PostProcess, aliased with _currentNormals" );
 	add( globalImages->smaaBlendImage, "smaa", "per frame: PostProcess" );
 	add( globalImages->shadowAtlasImage, "shadow atlas", "per frame: ShadowAtlasPass -> views" );
@@ -2082,6 +2138,19 @@ void Framebuffer::InvalidateDefaultFramebufferAttachments()
     r_framebufferInvalidations += 2;
 #endif
 }
+
+#if defined(ANDROID)
+void Framebuffer::InvalidateDefaultFramebufferDepth()
+{
+    if (!r_useTileBasedOptimizations.GetBool() || !IsDefaultFramebufferActive())
+    {
+        return;
+    }
+    const GLenum attachments[] = { GL_DEPTH, GL_STENCIL };
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments);
+    r_framebufferInvalidations += 2;
+}
+#endif
 
 void Framebuffer::InvalidateDefaultFramebufferForOverwrite()
 {

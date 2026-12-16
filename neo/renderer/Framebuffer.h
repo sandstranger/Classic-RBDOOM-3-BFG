@@ -235,7 +235,7 @@ public:
     // Optional render targets get their storage when their feature runs and give it back when
     // the feature is turned off (Android, see the top of Framebuffer_GL.cpp). The other builds
     // allocate everything in Init, these only report that the targets are there.
-    static bool EnsureSceneTargets();					// hdrFBO: scene color and depth stencil of HDR
+    static bool EnsureSceneTargets( bool ldr = false );	// hdrFBO: scene color and depth stencil of HDR; ldr: of a frame without HDR that post process effects read (Android)
     static bool EnsureExposureTargets();				// hdr64FBO, the HDR luminance
     static bool EnsureBloomTargets();					// bloomRenderFBO[]
     static bool EnsureAmbientOcclusionTargets();		// ambientOcclusionFBO[], SSAO / SSGI filtering
@@ -262,6 +262,10 @@ public:
     static bool CopyBackBufferDepth( int x, int y, int width, int height );
     // the tile SSAO: ssaoDepthFBO and ssaoFBO[] at half the screen's size (idRenderBackend::TileSSAOPrepass)
     static bool EnsureTileSSAOTargets();
+    // postFBO[]: the finished frame between its effects (idRenderBackend::SetupPostChain), both for two of them or more
+    static bool EnsurePostTargets( bool both );
+    // the back buffer's depth and stencil are read no more: the end of the pass does not write them out
+    static void InvalidateDefaultFramebufferDepth();
 #endif
 
     // listFramebuffers
@@ -376,6 +380,7 @@ struct globalFramebuffers_t
     Framebuffer* depthCopyFBO;		// _currentDepth alone, the destination of CopyBackBufferDepth (Android)
     Framebuffer* ssaoDepthFBO;		// _ssaoDepth alone: the tile SSAO's depth pass (Android)
     Framebuffer* ssaoFBO[2];			// _ssao0 / _ssao1: its occlusion and blur (Android)
+    Framebuffer* postFBO[2];			// _post0 / _post1: the finished frame between the post process effects (Android)
     Framebuffer* smaaEdgesFBO;
     Framebuffer* smaaBlendFBO;
 };

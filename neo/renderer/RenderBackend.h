@@ -442,9 +442,9 @@ private:
 	int					numShadowAtlasLights;
 	int					shadowAtlasSize;
 	bool				hdrTargetClearedThisFrame;	// the first HDR view of a frame clears the HDR color
-	bool				viewDepthReady;				// _currentDepth holds the depth of the view: SSGI, the motion blur
-	bool				tileSSAOReady;				// TileSSAOPrepass made this view's occlusion, TileSSAOApply takes it
-	bool				skipBackBufferClear;		// a HDR view's tonemap replaces the whole back buffer this frame
+	bool				viewDepthReady;				// _currentDepth holds the depth of the view: the motion blur
+	const viewDef_t*	tileSSAOView;				// the view TileSSAOPrepass made the occlusion of, TileSSAOApply takes it
+	bool				skipBackBufferClear;		// the tonemap of a HDR view or the last post process effect replaces the whole back buffer this frame
 	int					drawCategory;				// drawCategory_t of the draws now, for the counters
 #endif
 
@@ -586,6 +586,30 @@ private:
 	// the SSAO for tile based GPUs: its passes before the view's render pass, the scene multiplied by it in it
 	void				TileSSAOPrepass( const viewDef_t* _viewDef, drawSurf_t** drawSurfs, int numDrawSurfs );
 	void				TileSSAOApply( const viewDef_t* _viewDef );
+
+	// The effects that read the finished frame (motion blur, SMAA, filmic) one after another: each reads the texture
+	// the one before it wrote, the last one writes the back buffer. No copy of the screen.
+	struct postChain_t
+	{
+		const viewDef_t*	view;			// the main view of the frame, NULL: the frame has no chain (or it is done)
+		bool				sceneLDR;		// no HDR: the 3D views of the frame are drawn into _post0
+		bool				motionBlur;
+		bool				smaa;
+		bool				filmic;
+		int					remaining;		// the effects to come
+		int					source;			// _post0 or _post1: the frame now, -1: none yet
+		int					target;			// what the current effect writes, -1: the back buffer
+	};
+	postChain_t			postChain;
+	void				SetupPostChain( const emptyCommand_t* cmds );
+	void				BeginPostTarget( bool lastOne );
+	void				BeginPostEffect();
+	void				EndPostEffect();
+	void				FinishPostChain();
+	void				PostSMAA( idImage* input, bool chained );
+	void				PostFilmic( idImage* input );
+	bool				MotionBlurWanted() const;
+	void				MotionBlurMask();
 #endif
 	void				DrawScreenSpaceGlobalIllumination( const viewDef_t* _viewDef );
 	

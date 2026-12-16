@@ -4262,8 +4262,11 @@ The stencil buffer should have been set to 128 on any surfaces that might receiv
 =====================
 */
 #if defined(ANDROID) && !defined(USE_VULKAN)
-static idCVar r_stencilShadowBatching( "r_stencilShadowBatching", "1", CVAR_RENDERER | CVAR_BOOL,
-	"the stencil volumes of a light that share their buffers, scissor and stencil operations drawn as one (DrawStencilShadowBatch)" );
+// Off by default: the pass takes longer with it. On the Linux build of these paths (Mesa, the draws cut to a triangle
+// each) 276 to 284 us a view with the batches and 260 to 268 without, for 12 draws saved a view; the same batching in
+// openPR06 measured slower on a phone (Adreno 830, ANGLE). Gathering them and the data of 32 volumes outweigh the draws.
+static idCVar r_stencilShadowBatching( "r_stencilShadowBatching", "0", CVAR_RENDERER | CVAR_BOOL,
+	"the stencil volumes of a light that share their buffers, scissor and stencil operations drawn as one (DrawStencilShadowBatch; measured slower)" );
 
 /*
 ==================

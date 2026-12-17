@@ -596,9 +596,18 @@ private:
 		bool				motionBlur;
 		bool				smaa;
 		bool				filmic;
-		int					remaining;		// the effects to come
+		int					remaining;		// the effects to come in passes of their own
 		int					source;			// _post0 or _post1: the frame now, -1: none yet
 		int					target;			// what the current effect writes, -1: the back buffer
+		int					filmicHost;		// POST_FILMIC_*: the pass that does the filmic effects
+		bool				filmicDone;		// the frame's filmic effects are drawn
+	};
+	enum
+	{
+		POST_FILMIC_OWN,		// a pass of its own (no other effect, or none that may take them)
+		POST_FILMIC_TONEMAP,	// the tonemap's: HDR without motion blur or SMAA, the tonemap draws the back buffer
+		POST_FILMIC_BLUR,		// the motion blur's, the last effect without SMAA
+		POST_FILMIC_SMAA		// the neighborhood blending's, the last effect
 	};
 	postChain_t			postChain;
 	void				SetupPostChain( const emptyCommand_t* cmds );
@@ -608,6 +617,7 @@ private:
 	void				FinishPostChain();
 	void				PostSMAA( idImage* input, bool chained );
 	void				PostFilmic( idImage* input );
+	void				BindFilmicGrain( int unit );
 	bool				MotionBlurWanted() const;
 	void				MotionBlurMask();
 #endif

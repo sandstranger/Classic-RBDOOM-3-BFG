@@ -31,14 +31,31 @@ If you have questions concerning this license or the applicable additional terms
 
 uniform sampler2D samp0 : register(s0);   // view color
 uniform sampler2D samp1 : register(s1);   // view depth
+#if defined( FILMIC_OUTPUT )
+uniform sampler2D samp2 : register(s2);   // the film grain
+#define POST_GRAIN samp2
+#endif
+#include "postfold.inc.hlsl"
 
 struct PS_IN {
+	float4 position : VPOS;
 	float2 texcoord0 : TEXCOORD0_centroid;
 };
+
 
 struct PS_OUT {
 	float4 color : COLOR;
 };
+
+// what the effect writes: with the filmic effects of the frame when it is the last effect
+float4 PostOutput( float4 color, float4 fragPos )
+{
+#if defined( FILMIC_OUTPUT )
+	return PostFilmic( color, fragPos );
+#else
+	return color;
+#endif
+}
 
 void main( PS_IN fragment, out PS_OUT result ) {
 #if 0
@@ -51,7 +68,7 @@ void main( PS_IN fragment, out PS_OUT result ) {
 	// the target to hold the view already
 	float4 viewColor = tex2D( samp0, fragment.texcoord0 );
 	if ( viewColor.w == 0.0 ) {
-		result.color = viewColor;
+		result.color = PostOutput( viewColor, fragment.position );
 		return;
 	}
 
@@ -91,5 +108,5 @@ void main( PS_IN fragment, out PS_OUT result ) {
 		goodSamples += color.w;
 	}
 	// every sample on the weapon: the pixel as it is
-	result.color = float4( goodSamples > 0.0 ? sum / goodSamples : viewColor.xyz, 1.0 );
+	result.color = PostOutput( float4( goodSamples > 0.0 ? sum / goodSamples : viewColor.xyz, 1.0 ), fragment.position );
 }

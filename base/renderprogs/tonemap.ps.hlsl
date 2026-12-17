@@ -31,6 +31,11 @@ If you have questions concerning this license or the applicable additional terms
 
 uniform sampler2D	samp0 : register(s0); // texture 0 is _currentRender
 uniform sampler2D	samp1 : register(s1); // texture 1 is heatmap
+#if defined( FILMIC_OUTPUT )
+uniform sampler2D	samp2 : register(s2); // the film grain: the tonemap is the frame's last image
+#define POST_GRAIN samp2
+#include "postfold.inc.hlsl"
+#endif
 
 struct PS_IN
 {
@@ -201,6 +206,10 @@ void main( PS_IN fragment, out PS_OUT result )
 	color.r = pow( color.r, gamma );
 	color.g = pow( color.g, gamma );
 	color.b = pow( color.b, gamma );
+#endif
+	
+#if defined( FILMIC_OUTPUT )
+	color = PostFilmic( color, fragment.position );
 #endif
 	
 #if defined(HDR_DEBUG)

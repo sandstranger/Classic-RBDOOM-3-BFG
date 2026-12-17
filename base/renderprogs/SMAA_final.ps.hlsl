@@ -39,6 +39,11 @@ If you have questions concerning this license or the applicable additional terms
 // *INDENT-OFF*
 uniform sampler2D samp0		: register(s0);		// _currentColor
 uniform sampler2D samp1		: register(s1);		// _smaaBlend
+#if defined( FILMIC_OUTPUT )
+uniform sampler2D samp2		: register(s2);		// the film grain: the blend is the frame's last image
+#define POST_GRAIN samp2
+#include "postfold.inc.hlsl"
+#endif
 //uniform sampler2D samp2		: register(s1);		// _velocity
  
 struct PS_IN
@@ -72,5 +77,8 @@ void main( PS_IN fragment, out PS_OUT result )
 	
 	//color = tex2D( samp1, texcoord );
 	//color = float4( samp1 );
+#if defined( FILMIC_OUTPUT )
+	color = PostFilmic( color, fragment.position );
+#endif
 	result.color = color;
 }

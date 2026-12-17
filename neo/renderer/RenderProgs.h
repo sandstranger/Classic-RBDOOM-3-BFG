@@ -767,6 +767,25 @@ public:
 	{
 		return EngineProgramReady( BUILTIN_SHADOW_CACHE_COPY );
 	}
+	// the motion blur, the tonemap and the neighborhood blending that give what they write the filmic effects
+	void	BindShader_MotionBlurFilmic()
+	{
+		BindShader_Builtin( BUILTIN_MOTION_BLUR_FILMIC );
+	}
+	void	BindShader_TonemapFilmic()
+	{
+		BindShader_Builtin( BUILTIN_TONEMAP_FILMIC );
+	}
+	void	BindShader_SMAA_NeighborhoodBlendingFilmic()
+	{
+		BindShader_Builtin( BUILTIN_SMAA_NEIGHBORHOOD_BLENDING_FILMIC );
+	}
+	// all of them built: the post chain may give the filmic effects to the last of its effects
+	bool	PostFoldShadersReady() const
+	{
+		return EngineProgramReady( BUILTIN_MOTION_BLUR_FILMIC ) && EngineProgramReady( BUILTIN_TONEMAP_FILMIC )
+			   && EngineProgramReady( BUILTIN_SMAA_NEIGHBORHOOD_BLENDING_FILMIC );
+	}
 	// every cache copy of a frame atlas pass in one draw, see idRenderBackend::DrawShadowCacheCopies
 	void	BindShader_ShadowCacheCopyInstanced()
 	{
@@ -1007,6 +1026,10 @@ private:
 		BUILTIN_TILE_SSAO_BLUR,
 		BUILTIN_TILE_SSAO_APPLY,
 		BUILTIN_SHADOW_BATCH,
+		// the post effects that do the filmic effects in their own pass (the post chain)
+		BUILTIN_MOTION_BLUR_FILMIC,
+		BUILTIN_TONEMAP_FILMIC,
+		BUILTIN_SMAA_NEIGHBORHOOD_BLENDING_FILMIC,
 #endif
 
 		MAX_BUILTINS
@@ -1027,6 +1050,7 @@ private:
 		USE_SRGB,
 		USE_GPU_INSTANCING,
 		USE_ALPHA_TEST,		// texture_color: its clip() is the alpha test (GLES: the only variant that discards)
+		FILMIC_OUTPUT,		// a post effect that gives what it writes the filmic effects (postfold.inc.hlsl)
 		
 		MAX_SHADER_MACRO_NAMES,
 	};

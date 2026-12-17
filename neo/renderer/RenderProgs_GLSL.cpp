@@ -326,7 +326,8 @@ const char* idRenderProgManager::GLSLMacroNames[MAX_SHADER_MACRO_NAMES] =
                 "HDR_DEBUG",
                 "USE_SRGB",
                 "USE_GPU_INSTANCING",
-                "USE_ALPHA_TEST"
+                "USE_ALPHA_TEST",
+                "FILMIC_OUTPUT"
         };
 
 

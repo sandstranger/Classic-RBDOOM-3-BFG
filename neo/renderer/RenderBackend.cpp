@@ -1098,6 +1098,7 @@ void idRenderBackend::ResetViewportAndScissorToDefaultCamera( const viewDef_t* _
 #if defined(ANDROID) && !defined(USE_VULKAN)
 extern idCVar rs_enable;
 static idCVar r_postEffectTargets( "r_postEffectTargets", "1", CVAR_RENDERER | CVAR_BOOL, "motion blur, SMAA and the filmic effects read the frame as it was drawn, 0: copies of the back buffer" );
+static idCVar r_postEffectFolding( "r_postEffectFolding", "1", CVAR_RENDERER | CVAR_BOOL, "the filmic effects in the pass of the frame's last effect (the tonemap, the motion blur or SMAA): no pass of their own (0: a pass)" );
 #endif
 
 /*
@@ -10473,11 +10474,30 @@ void idRenderBackend::Tonemap( const viewDef_t* _viewDef )
 	//globalImages->currentRenderImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
-	// the first image of the effects after it, else the back buffer: the full screen quad below replaces every pixel
+	bool filmicHere = false;
 	if( postChain.view == _viewDef )
 	{
-		BeginPostTarget( false );
-		postChain.source = postChain.target;
+		// The glare is added after the tonemap and before the filmic effects: with it, the filmic effects have their own
+		// pass after it when the tonemap was to do them
+		const bool glare = bloomResultImage != NULL;
+		if( postChain.filmicHost == POST_FILMIC_TONEMAP && glare )
+		{
+			postChain.filmicHost = POST_FILMIC_OWN;
+			postChain.remaining++;
+		}
+		filmicHere = postChain.filmic && postChain.filmicHost == POST_FILMIC_TONEMAP;
+		if( postChain.remaining > 0 )
+		{
+			// the first image of the effects after it: the full screen quad below replaces every pixel
+			BeginPostTarget( false );
+			postChain.source = postChain.target;
+		}
+		else
+		{
+			// the frame's last image: the back buffer
+			BeginPostTarget( true );
+			postChain.view = NULL;
+		}
 	}
 	else
 #endif
@@ -10515,6 +10535,13 @@ void idRenderBackend::Tonemap( const viewDef_t* _viewDef )
 	{
 		renderProgManager.BindShader_HDRDebug();
 	}
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	else if( filmicHere )
+	{
+		BindFilmicGrain( 2 );
+		renderProgManager.BindShader_TonemapFilmic();
+	}
+#endif
 	else
 	{
 		renderProgManager.BindShader_Tonemap();
@@ -12494,7 +12521,18 @@ void idRenderBackend::MotionBlur()
 	
 	GL_State( GLS_DEPTHFUNC_ALWAYS | GLS_DEPTHMASK | GLS_CULL_TWOSIDED );
 	
-	renderProgManager.BindShader_MotionBlur();
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	if( chained && postChain.filmic && postChain.filmicHost == POST_FILMIC_BLUR )
+	{
+		// the frame's last image: with the filmic effects
+		BindFilmicGrain( 2 );
+		renderProgManager.BindShader_MotionBlurFilmic();
+	}
+	else
+#endif
+	{
+		renderProgManager.BindShader_MotionBlur();
+	}
 	
 	// let the fragment program know how many samples we are going to use
 	idVec4 samples( ( float )( 1 << r_motionBlur.GetInteger() ) );
@@ -12711,7 +12749,16 @@ void idRenderBackend::PostSMAA( idImage* input, bool chained )
 	input->Bind();
 	GL_SelectTexture( 1 );
 	globalImages->smaaBlendImage->Bind();
-	renderProgManager.BindShader_SMAA_NeighborhoodBlending();
+	if( chained && postChain.filmic && postChain.filmicHost == POST_FILMIC_SMAA )
+	{
+		// the frame's last image: with the filmic effects
+		BindFilmicGrain( 2 );
+		renderProgManager.BindShader_SMAA_NeighborhoodBlendingFilmic();
+	}
+	else
+	{
+		renderProgManager.BindShader_SMAA_NeighborhoodBlending();
+	}
 	DrawElementsWithCounters( &unitSquareSurface );
 	GL_SelectTexture( 0 );
 	if( chained )
@@ -12720,6 +12767,38 @@ void idRenderBackend::PostSMAA( idImage* input, bool chained )
 	}
 #endif
 }
+
+#if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+==================
+idRenderBackend::BindFilmicGrain
+
+The film grain of the filmic effects at a texture unit, its offset (rpJitterTexOffset): PostFilmic's, for the effects
+that do them in their own pass (postfold.inc.hlsl, the grain's scale is a constant there)
+==================
+*/
+void idRenderBackend::BindFilmicGrain( int unit )
+{
+	GL_SelectTexture( unit );
+	globalImages->grainImage1->Bind();
+	float jitterTexOffset[4];
+	if( r_shadowMapRandomizeJitter.GetBool() )
+	{
+		jitterTexOffset[0] = ( rand() & 255 ) / 255.0;
+		jitterTexOffset[1] = ( rand() & 255 ) / 255.0;
+	}
+	else
+	{
+		jitterTexOffset[0] = 0;
+		jitterTexOffset[1] = 0;
+	}
+	jitterTexOffset[2] = 0.0f;
+	jitterTexOffset[3] = 0.0f;
+	SetFragmentParm( RENDERPARM_JITTERTEXOFFSET, jitterTexOffset ); // rpJitterTexOffset
+	GL_SelectTexture( 0 );
+	postChain.filmicDone = true;
+}
+#endif
 
 /*
 ==================
@@ -12857,13 +12936,30 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	postChain.motionBlur = motionBlur && mainView->viewEntitys != NULL;
 	postChain.smaa = smaa && Framebuffer::EnsureSMAATargets();
 	postChain.filmic = filmic;
-	postChain.remaining = ( postChain.motionBlur ? 1 : 0 ) + ( postChain.smaa ? 1 : 0 ) + ( postChain.filmic ? 1 : 0 );
-	const bool sceneLDR = !r_useHDR.GetBool();
-	if( postChain.remaining == 0 || !Framebuffer::EnsurePostTargets( postChain.remaining > 1 )
+
+	// The filmic effects take a pixel and its grain: the last pass of the frame (SMAA's blending, the motion blur, the
+	// tonemap) gives them to what it writes, a pass less, the image the same but the 8 bit rounding of the image the pass
+	// wrote (within 2 / 255). A frame with HDR bloom keeps their pass after the tonemap: the glare is added between them
+	// (see Tonemap). The tonemap stays a pass of its own: the effects after it read between pixels (the motion blur's
+	// samples along the motion, SMAA's blending), the tonemap of a blend of the HDR scene is another colour at high
+	// contrast (the scene's image is nearest filtered too): exact only with four tonemapped texels a sample
+	const bool hdr = r_useHDR.GetBool();
+	const bool fold = r_postEffectFolding.GetBool() && renderProgManager.PostFoldShadersReady();
+	int filmicHost = POST_FILMIC_OWN;
+	if( fold && filmic )
+	{
+		filmicHost = postChain.smaa ? POST_FILMIC_SMAA : postChain.motionBlur ? POST_FILMIC_BLUR : hdr ? POST_FILMIC_TONEMAP : POST_FILMIC_OWN;
+	}
+	postChain.remaining = ( postChain.motionBlur ? 1 : 0 ) + ( postChain.smaa ? 1 : 0 ) + ( ( filmic && filmicHost == POST_FILMIC_OWN ) ? 1 : 0 );
+	const bool sceneLDR = !hdr;
+	// (HDR with the filmic effects alone: no effect has a pass, the tonemap draws the back buffer; _post0 for the
+	// filmic effects' own pass after a tonemap that has to keep its glare)
+	if( ( postChain.remaining == 0 && filmicHost != POST_FILMIC_TONEMAP ) || !Framebuffer::EnsurePostTargets( postChain.remaining > 1 )
 			|| ( sceneLDR && !Framebuffer::EnsureSceneTargets( true ) ) )
 	{
 		return;
 	}
+	postChain.filmicHost = filmicHost;
 	postChain.sceneLDR = sceneLDR;
 	postChain.source = sceneLDR ? 0 : -1;
 	postChain.view = mainView;
@@ -12988,7 +13084,7 @@ void idRenderBackend::PostProcess( const void* data )
 		{
 			PostSMAA( globalImages->postImage[postChain.source], true );
 		}
-		if( postChain.filmic )
+		if( postChain.filmic && !postChain.filmicDone )
 		{
 			idImage* input = globalImages->postImage[postChain.source];
 			BeginPostEffect();
@@ -13009,7 +13105,7 @@ void idRenderBackend::PostProcess( const void* data )
 			globalImages->smaaInputImage->CopyFramebuffer( 0, 0, screenWidth, screenHeight );
 			PostSMAA( globalImages->smaaInputImage, false );
 		}
-		if( r_useFilmicPostProcessEffects.GetBool() )
+		if( r_useFilmicPostProcessEffects.GetBool() && !postChain.filmicDone )
 		{
 			globalImages->currentRenderImage->CopyFramebuffer( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
 			// the quad below replaces every pixel of the window (ONE, ZERO over the whole screen): what the copy made it

@@ -444,6 +444,143 @@ static bool R_SkipDynamicShadowVolume( const idRenderEntityLocal* entityDef, con
 
 /*
 ===================
+R_TrianglesFaceAway
+
+The triangles (all of a surface, its indexes, or those of triBits) of a static model's one-sided surface without a
+deform all face away from the eye, a little more than a hair: the GPU culls every one of them, a draw of them shows
+nothing (PREY's stand, 2026-12-17: most of the light draws with no pixel were a few triangles of trim or decal lit on
+the side the eye does not see, too thin for the occlusion buffer). A triangle faces the side its plane's normal points
+to, idPlane( a, b, c ) (the lit side: R_CalcInteractionFacing); a back sided material shows the other. Not in a mirror
+view, nor for more than 256 triangles. Read only: the models are added by parallel jobs.
+===================
+*/
+extern idCVar r_useFacingCulling;
+extern idCVar r_useLightSurfaceCulling;
+static const int FACING_MAX_TRIS = 256;
+static const float FACING_EPSILON = 0.05f;	// units the eye must be behind every triangle's plane
+
+static bool R_FacingCullable( const viewEntity_t* vEntity, const idMaterial* shader, const srfTriangles_t* tri )
+{
+	return r_useFacingCulling.GetBool() && vEntity->surfaceCulling && !tr.viewDef->isMirror && shader->GetCullType() != CT_TWO_SIDED
+		   && shader->Deform() == DFRM_NONE && tri->verts != NULL && tri->staticModelWithJoints == NULL
+		   && vEntity->entityDef->parms.hModel != NULL && vEntity->entityDef->parms.hModel->IsDynamicModel() == DM_STATIC;
+}
+
+static bool R_TrianglesFaceAway( const viewEntity_t* vEntity, const idMaterial* shader, const srfTriangles_t* tri, const triIndex_t* indexes, int numIndexes, const uint32* triBits )
+{
+	idVec3 eye;
+	R_GlobalPointToLocal( vEntity->modelMatrix, tr.viewDef->renderView.vieworg, eye );
+	const float side = ( shader->GetCullType() == CT_BACK_SIDED ) ? -1.0f : 1.0f;
+	for( int i = 0; i + 2 < numIndexes; i += 3 )
+	{
+		if( triBits != NULL && ( triBits[ ( i / 3 ) >> 5 ] & ( 1u << ( ( i / 3 ) & 31 ) ) ) == 0 )
+		{
+			continue;
+		}
+		const idVec3& a = tri->verts[ indexes[i + 0] ].xyz;
+		const idVec3& b = tri->verts[ indexes[i + 1] ].xyz;
+		const idVec3& c = tri->verts[ indexes[i + 2] ].xyz;
+		const idVec3 n = ( c - a ).Cross( b - a );
+		const float d = side * ( n * ( eye - a ) );
+		// behind by more than FACING_EPSILON: d < -epsilon |n|
+		if( d >= 0.0f || d * d <= FACING_EPSILON * FACING_EPSILON * n.LengthSqr() )
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+===================
+R_LightTrianglesHidden
+
+The lighting of a visible surface by a light shows nothing: the light's triangles of it (an interaction made at load
+time: the world's own list, a model's bit per triangle) all face away from the eye, or project outside the light's
+rect cut to the surface's (rect), or hide behind the static world. The surface's tests took all of its triangles, spread
+over a room for a world surface. Its shadow is cast all the same: only the lighting draw is left out.
+===================
+*/
+static bool R_LightTrianglesHidden( const viewEntity_t* vEntity, const idMaterial* shader, const srfTriangles_t* tri, const surfaceInteraction_t* surfInter, const idScreenRect& rect )
+{
+	if( surfInter == NULL || !vEntity->surfaceCulling || tri->verts == NULL || tri->staticModelWithJoints != NULL || shader->Deform() != DFRM_NONE )
+	{
+		return false;
+	}
+	const triIndex_t* indexes;
+	int numIndexes;
+	const uint32* triBits = NULL;
+	if( surfInter->lightTrisIndexes != NULL && surfInter->ownsLightTrisIndexes )
+	{
+		indexes = surfInter->lightTrisIndexes;
+		numIndexes = surfInter->numLightTrisIndexes;
+	}
+	else if( surfInter->lightTrisBits != NULL && tri->indexes != NULL )
+	{
+		indexes = tri->indexes;
+		numIndexes = tri->numIndexes;
+		triBits = surfInter->lightTrisBits;
+	}
+	else
+	{
+		return false;	// all of the surface's triangles: its own tests
+	}
+	if( numIndexes <= 0 || numIndexes > FACING_MAX_TRIS * 3 )
+	{
+		return false;
+	}
+	if( R_FacingCullable( vEntity, shader, tri ) && R_TrianglesFaceAway( vEntity, shader, tri, indexes, numIndexes, triBits ) )
+	{
+		tr.pc.c_cullInteractionsFacing++;
+		return true;
+	}
+	if( !r_useLightSurfaceCulling.GetBool() )
+	{
+		return false;
+	}
+	idBounds bounds;
+	bounds.Clear();
+	for( int i = 0; i + 2 < numIndexes; i += 3 )
+	{
+		if( triBits != NULL && ( triBits[ ( i / 3 ) >> 5 ] & ( 1u << ( ( i / 3 ) & 31 ) ) ) == 0 )
+		{
+			continue;
+		}
+		bounds.AddPoint( tri->verts[ indexes[i + 0] ].xyz );
+		bounds.AddPoint( tri->verts[ indexes[i + 1] ].xyz );
+		bounds.AddPoint( tri->verts[ indexes[i + 2] ].xyz );
+	}
+	if( bounds.IsCleared() )
+	{
+		return false;
+	}
+	if( r_useScreenRectCulling.GetBool() )
+	{
+		idScreenRect litRect;
+		if( R_ScreenRectForBounds( vEntity->mvp, bounds, litRect ) )
+		{
+			litRect.Intersect( rect );
+		}
+		else
+		{
+			litRect.Clear();
+		}
+		if( litRect.IsEmpty() )
+		{
+			tr.pc.c_cullInteractionsHidden++;
+			return true;
+		}
+	}
+	if( occlusionCulling.BoxHidden( vEntity->mvp, bounds ) )
+	{
+		tr.pc.c_cullInteractionsHidden++;
+		return true;
+	}
+	return false;
+}
+
+/*
+===================
 R_AddSingleModel
 
 May be run in parallel.
@@ -853,6 +990,13 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				tr.pc.c_cullSurfacesHidden++;
 			}
 		}
+		// every triangle facing away from the eye (a model of one surface too)
+		if( surfaceDirectlyVisible && tri->numIndexes <= FACING_MAX_TRIS * 3 && R_FacingCullable( vEntity, shader, tri )
+				&& R_TrianglesFaceAway( vEntity, shader, tri, tri->indexes, tri->numIndexes, NULL ) )
+		{
+			surfaceDirectlyVisible = false;
+			tr.pc.c_cullSurfacesFacing++;
+		}
 		
 		// RB: added check wether GPU skinning is available at all
 		const bool gpuSkinned = ( tri->staticModelWithJoints != NULL && r_useGPUSkinning.GetBool() && glConfig.gpuSkinningAvailable );
@@ -1009,7 +1153,8 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				}
 			}
 			
-			if( addInteractions && surfaceDirectlyVisible && shader->ReceivesLighting() && !interactionRect.IsEmpty() )
+			if( addInteractions && surfaceDirectlyVisible && shader->ReceivesLighting() && !interactionRect.IsEmpty()
+					&& !R_LightTrianglesHidden( vEntity, shader, tri, surfInter, interactionRect ) )
 			{
 				// static interactions can commonly find that no triangles from a surface
 				// contact the light, even when the total model does

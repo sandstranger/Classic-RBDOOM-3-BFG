@@ -82,6 +82,10 @@ public:
 	// world space points (a light's frustum corners) with the view's matrix: true if their hull can't be seen
 	bool				PointsHidden( const idVec3* points, int numPoints ) const;
 
+	// a light's volume: its 8 corners (idRenderMatrix::GetFrustumCorners of the zero to one cube) and the matrix that
+	// maps world space into that cube (baseLightProject): true if no pixel of it can be seen
+	bool				LightVolumeHidden( const idVec3 corners[8], const idRenderMatrix& baseLightProject ) const;
+
 private:
 	struct screenVert_t
 	{
@@ -93,6 +97,7 @@ private:
 	void				DrawOccluderModel( const idOccluderModel* om, const idRenderMatrix& mvp, const idVec3& localViewOrigin, float clipW, int rx1, int ry1, int rx2, int ry2 );
 	void				DrawPolygon( const screenVert_t* verts, int numVerts, int rx1, int ry1, int rx2, int ry2 );
 	bool				RectHidden( int x1, int y1, int x2, int y2, float nearestW ) const;
+	bool				ExtentHidden( float minX, float maxX, float minY, float maxY, float nearestW ) const;
 	void				BuildBlocks();
 
 	const viewDef_t*	activeView;			// the view the buffer was drawn for

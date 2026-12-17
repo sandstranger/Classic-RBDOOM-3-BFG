@@ -285,7 +285,7 @@ static void R_AddSingleLight( viewLight_t* vLight )
 			{
 				points[i].Set( corners.x[i], corners.y[i], corners.z[i] );
 			}
-			if( occlusionCulling.PointsHidden( points, NUM_FRUSTUM_CORNERS ) )
+			if( occlusionCulling.LightVolumeHidden( points, light->baseLightProject ) )
 			{
 				tr.pc.c_cullLightsHidden++;
 				return;

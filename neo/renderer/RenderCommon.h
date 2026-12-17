@@ -833,6 +833,9 @@ struct performanceCounters_t
 	int		c_cullSurfacesHidden;
 	int		c_cullSurfacesPortal;	// outside the planes of every portal chain the model is seen through
 	int		c_cullInteractionsRect;	// visible surfaces outside the light's scissor rect
+	int		c_cullSurfacesFacing;		// every triangle facing away from the eye (r_useFacingCulling)
+	int		c_cullInteractionsFacing;	// the light's triangles of a surface all facing away from the eye
+	int		c_cullInteractionsHidden;	// the light's triangles of a surface outside its rect or hidden (r_useLightSurfaceCulling)
 	int		c_cullLightsRect;		// projected bounds outside the scissor rect of their portals
 	int		c_cullLightsHidden;
 	int		c_cullShadowsRect;		// casters whose shadow region misses the light's scissor rect

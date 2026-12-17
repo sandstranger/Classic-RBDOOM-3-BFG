@@ -33,6 +33,8 @@ idCVar r_useOcclusionCulling( "r_useOcclusionCulling", "1", CVAR_RENDERER | CVAR
 idCVar r_useScreenRectCulling( "r_useScreenRectCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull entities and surfaces whose projected bounds miss the scissor rect of the portals they are seen through, give the interactions the rect of their surface (r_useShadowSurfaceScissor then shrinks the light scissor to them)" );
 idCVar r_usePortalVolumeCulling( "r_usePortalVolumeCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull the surfaces of the models seen through portals by the planes of the portal chains they are seen through, not just by the rect around them" );
 idCVar r_useShadowCasterCulling( "r_useShadowCasterCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull shadow casters whose shadow can't reach a visible pixel of the light: outside its scissor rect or hidden behind the static world" );
+idCVar r_useFacingCulling( "r_useFacingCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull a static model's one-sided surface, and its lighting by a light, whose triangles all face away from the eye (up to 256 triangles, no deform)" );
+idCVar r_useLightSurfaceCulling( "r_useLightSurfaceCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull a surface's lighting by a light where the triangles the light reaches project outside the light's rect or hide behind the static world (its shadow is still cast)" );
 idCVar r_showCulling( "r_showCulling", "0", CVAR_RENDERER | CVAR_BOOL, "print the culling counters of the primary view" );
 
 idOcclusionCulling occlusionCulling;
@@ -46,6 +48,133 @@ static const int	OCC_CLUSTER_POLYS = 32;
 static const float	OCC_MIN_POLY_AREA = 16.0f;	// square units: smaller polygons rarely cover a whole pixel
 static const float	OCC_PLANE_NORMAL_EPSILON = 0.99999f;
 static const float	OCC_PLANE_DIST_EPSILON = 0.01f;
+
+/*
+===============================================================================
+
+The part of a volume in the view frustum
+
+A box (or a light's volume) crossing the near plane was taken as seen: the floor, the ceiling and the walls of the room
+around the eye, the trims along them, cross it out of the view. Measured in the GLES3 renderer of PREY (the port of
+this file), 2026-12-17: 20-60% of the tests gave up so. The part in the view frustum is what can be seen: the volume's
+faces clipped to the frustum's planes in clip space (linear there). Its vertices are those of the clipped faces but
+the ones inside the volume, which are only the corners of the near plane's rect (the frustum's edges meet nowhere else
+in front of the eye): a volume holding one of those holds the eye's own pixels, nothing can hide it.
+
+===============================================================================
+*/
+
+static ID_INLINE idVec4 R_OccClip( const idRenderMatrix& mvp, const idVec3& p )
+{
+	return idVec4( mvp[0][0] * p.x + mvp[0][1] * p.y + mvp[0][2] * p.z + mvp[0][3],
+				   mvp[1][0] * p.x + mvp[1][1] * p.y + mvp[1][2] * p.z + mvp[1][3],
+				   mvp[2][0] * p.x + mvp[2][1] * p.y + mvp[2][2] * p.z + mvp[2][3],
+				   mvp[3][0] * p.x + mvp[3][1] * p.y + mvp[3][2] * p.z + mvp[3][3] );
+}
+
+static ID_INLINE float R_OccFrustumSide( int plane, const idVec4& c, float nearW )
+{
+	switch( plane )
+	{
+		case 0:
+			return c.w - nearW;
+		case 1:
+			return c.w + c.x;
+		case 2:
+			return c.w - c.x;
+		case 3:
+			return c.w + c.y;
+		default:
+			return c.w - c.y;
+	}
+}
+
+// the near plane rect's corners (clip ( +-nearW, +-nearW, w = nearW )) in the space of mvp: its rows 0, 1 and 3
+// ( m [p 1] = c ) solved for p; false where they can't be (no perspective view)
+static bool R_OccNearCorners( const idRenderMatrix& mvp, float nearW, idVec3 corners[4] )
+{
+	idMat3 a;
+	idVec3 b;
+	static const int rows[3] = { 0, 1, 3 };
+	for( int i = 0; i < 3; i++ )
+	{
+		for( int j = 0; j < 3; j++ )
+		{
+			a[i][j] = mvp[ rows[i] ][j];
+		}
+		b[i] = mvp[ rows[i] ][3];
+	}
+	if( !a.InverseSelf() )
+	{
+		return false;
+	}
+	for( int corner = 0; corner < 4; corner++ )
+	{
+		const idVec3 target( ( ( corner & 1 ) ? nearW : -nearW ) - b[0], ( ( corner & 2 ) ? nearW : -nearW ) - b[1], nearW - b[2] );
+		for( int i = 0; i < 3; i++ )
+		{
+			corners[corner][i] = a[i][0] * target[0] + a[i][1] * target[1] + a[i][2] * target[2];
+		}
+	}
+	return true;
+}
+
+struct occClipExtent_t
+{
+	float	minX, maxX, minY, maxY;		// NDC
+	float	nearestW;
+	bool	inside;
+	occClipExtent_t() : minX( 1e30f ), maxX( -1e30f ), minY( 1e30f ), maxY( -1e30f ), nearestW( 1e30f ), inside( false ) {}
+};
+
+// a face of a convex volume (clip space, at most 8 vertexes) clipped to the frustum, its vertexes added to the extent
+static void R_OccClipFace( const idVec4* face, int numVerts, float nearW, occClipExtent_t& extent )
+{
+	idVec4 poly[2][16];
+	int num = numVerts;
+	int cur = 0;
+	for( int k = 0; k < numVerts; k++ )
+	{
+		poly[0][k] = face[k];
+	}
+	for( int plane = 0; plane < 5 && num > 0; plane++ )
+	{
+		const idVec4* in = poly[cur];
+		idVec4* out = poly[cur ^ 1];
+		float side[16];
+		for( int i = 0; i < num; i++ )
+		{
+			side[i] = R_OccFrustumSide( plane, in[i], nearW );
+		}
+		int kept = 0;
+		for( int i = 0; i < num; i++ )
+		{
+			const int j = ( i + 1 ) % num;
+			if( side[i] >= 0.0f )
+			{
+				out[ kept++ ] = in[i];
+			}
+			if( ( side[i] >= 0.0f ) != ( side[j] >= 0.0f ) )
+			{
+				const float t = side[i] / ( side[i] - side[j] );
+				out[ kept++ ] = in[i] + ( in[j] - in[i] ) * t;
+			}
+		}
+		num = kept;
+		cur ^= 1;
+	}
+	for( int i = 0; i < num; i++ )
+	{
+		const idVec4& c = poly[cur][i];
+		const float w = Max( c.w, nearW );
+		extent.minX = Min( extent.minX, c.x / w );
+		extent.maxX = Max( extent.maxX, c.x / w );
+		extent.minY = Min( extent.minY, c.y / w );
+		extent.maxY = Max( extent.maxY, c.y / w );
+		extent.nearestW = Min( extent.nearestW, w );
+		extent.inside = true;
+	}
+}
 
 /*
 ===============================================================================
@@ -908,38 +1037,123 @@ bool idOcclusionCulling::BoxHidden( const idRenderMatrix& mvp, const idBounds& b
 	}
 	idVec3 corners[8];
 	bounds.ToPoints( corners );
-
-	float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
-	float nearestW = 1e30f;
+	idVec4 clip[8];
+	bool crossesNear = false;
 	for( int k = 0; k < 8; k++ )
 	{
-		const idVec3& p = corners[k];
-		const float cx = mvp[0][0] * p.x + mvp[0][1] * p.y + mvp[0][2] * p.z + mvp[0][3];
-		const float cy = mvp[1][0] * p.x + mvp[1][1] * p.y + mvp[1][2] * p.z + mvp[1][3];
-		const float cw = mvp[3][0] * p.x + mvp[3][1] * p.y + mvp[3][2] * p.z + mvp[3][3];
-		if( cw < nearW )
-		{
-			return false;	// reaches the eye
-		}
-		const float invW = 1.0f / cw;
-		const float x = ( cx * invW * 0.5f + 0.5f ) * width;
-		const float y = ( cy * invW * 0.5f + 0.5f ) * height;
-		minX = Min( minX, x );
-		maxX = Max( maxX, x );
-		minY = Min( minY, y );
-		maxY = Max( maxY, y );
-		nearestW = Min( nearestW, cw );
+		clip[k] = R_OccClip( mvp, corners[k] );
+		crossesNear |= ( clip[k].w < nearW );
 	}
-	// the pixels the projection touches
-	const int x1 = Max( 0, ( int )floorf( minX ) );
-	const int x2 = Min( width - 1, ( int )ceilf( maxX ) - 1 );
-	const int y1 = Max( 0, ( int )floorf( minY ) );
-	const int y2 = Min( height - 1, ( int )ceilf( maxY ) - 1 );
+	occClipExtent_t extent;
+	if( !crossesNear )
+	{
+		for( int k = 0; k < 8; k++ )
+		{
+			const float invW = 1.0f / clip[k].w;
+			extent.minX = Min( extent.minX, clip[k].x * invW );
+			extent.maxX = Max( extent.maxX, clip[k].x * invW );
+			extent.minY = Min( extent.minY, clip[k].y * invW );
+			extent.maxY = Max( extent.maxY, clip[k].y * invW );
+			extent.nearestW = Min( extent.nearestW, clip[k].w );
+		}
+		return ExtentHidden( extent.minX, extent.maxX, extent.minY, extent.maxY, extent.nearestW );
+	}
+
+	// the part of it in the frustum
+	idVec3 nearCorners[4];
+	if( !R_OccNearCorners( mvp, nearW, nearCorners ) )
+	{
+		return false;
+	}
+	const idVec3 size = bounds[1] - bounds[0];
+	idBounds grown = bounds;
+	grown.ExpandSelf( 0.001f * Max( size.x, Max( size.y, size.z ) ) + 0.01f );
+	for( int corner = 0; corner < 4; corner++ )
+	{
+		if( grown.ContainsPoint( nearCorners[corner] ) )
+		{
+			return false;	// the eye's pixels
+		}
+	}
+	// the corner order of idBounds::ToPoints: bit 0 ^ bit 1 picks x, bit 1 y, bit 2 z
+	static const int faces[6][4] = { { 0, 1, 2, 3 }, { 4, 5, 6, 7 }, { 0, 1, 5, 4 }, { 1, 2, 6, 5 }, { 2, 3, 7, 6 }, { 3, 0, 4, 7 } };
+	for( int f = 0; f < 6; f++ )
+	{
+		const idVec4 face[4] = { clip[ faces[f][0] ], clip[ faces[f][1] ], clip[ faces[f][2] ], clip[ faces[f][3] ] };
+		R_OccClipFace( face, 4, nearW, extent );
+	}
+	if( !extent.inside )
+	{
+		return false;	// outside the frustum: not this test's business
+	}
+	return ExtentHidden( extent.minX, extent.maxX, extent.minY, extent.maxY, extent.nearestW );
+}
+
+// an NDC extent no nearer than nearestW: every pixel it touches holds a nearer occluder
+bool idOcclusionCulling::ExtentHidden( float minX, float maxX, float minY, float maxY, float nearestW ) const
+{
+	const int x1 = Max( 0, ( int )floorf( ( minX * 0.5f + 0.5f ) * width ) );
+	const int x2 = Min( width - 1, ( int )ceilf( ( maxX * 0.5f + 0.5f ) * width ) - 1 );
+	const int y1 = Max( 0, ( int )floorf( ( minY * 0.5f + 0.5f ) * height ) );
+	const int y2 = Min( height - 1, ( int )ceilf( ( maxY * 0.5f + 0.5f ) * height ) - 1 );
 	if( x1 > x2 || y1 > y2 )
 	{
 		return false;	// off the view: not this test's business
 	}
 	return RectHidden( x1, y1, x2, y2, nearestW );
+}
+
+/*
+==================
+idOcclusionCulling::LightVolumeHidden
+==================
+*/
+bool idOcclusionCulling::LightVolumeHidden( const idVec3 corners[8], const idRenderMatrix& baseLightProject ) const
+{
+	if( !IsActive() )
+	{
+		return false;
+	}
+	const idRenderMatrix& mvp = activeView->worldSpace.mvp;
+	idVec4 clip[8];
+	bool crossesNear = false;
+	for( int k = 0; k < 8; k++ )
+	{
+		clip[k] = R_OccClip( mvp, corners[k] );
+		crossesNear |= ( clip[k].w < nearW );
+	}
+	if( !crossesNear )
+	{
+		return PointsHidden( corners, 8 );
+	}
+	idVec3 nearCorners[4];
+	if( !R_OccNearCorners( mvp, nearW, nearCorners ) )
+	{
+		return false;
+	}
+	for( int corner = 0; corner < 4; corner++ )
+	{
+		// inside the light: in its zero to one cube (a hair larger)
+		const idVec4 l = R_OccClip( baseLightProject, nearCorners[corner] );
+		const float slack = 0.01f * fabsf( l.w );
+		if( l.w > 0.0f && l.x >= -slack && l.x <= l.w + slack && l.y >= -slack && l.y <= l.w + slack && l.z >= -slack && l.z <= l.w + slack )
+		{
+			return false;	// the eye's pixels
+		}
+	}
+	// the corner order of idRenderMatrix::GetFrustumCorners: bit 0 picks x, bit 1 y, bit 2 z
+	static const int faces[6][4] = { { 0, 1, 3, 2 }, { 4, 5, 7, 6 }, { 0, 1, 5, 4 }, { 2, 3, 7, 6 }, { 0, 2, 6, 4 }, { 1, 3, 7, 5 } };
+	occClipExtent_t extent;
+	for( int f = 0; f < 6; f++ )
+	{
+		const idVec4 face[4] = { clip[ faces[f][0] ], clip[ faces[f][1] ], clip[ faces[f][2] ], clip[ faces[f][3] ] };
+		R_OccClipFace( face, 4, nearW, extent );
+	}
+	if( !extent.inside )
+	{
+		return false;
+	}
+	return ExtentHidden( extent.minX, extent.maxX, extent.minY, extent.maxY, extent.nearestW );
 }
 
 /*

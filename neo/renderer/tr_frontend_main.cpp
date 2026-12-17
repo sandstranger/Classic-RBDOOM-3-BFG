@@ -551,8 +551,9 @@ void R_RenderView( viewDef_t* parms )
 	if( r_showCulling.GetBool() && !parms->isSubview )
 	{
 		const performanceCounters_t& pc = tr.pc;
-		common->Printf( "culled: entities %i rect %i hidden, surfaces %i portal %i rect %i hidden, interactions %i rect, lights %i rect %i hidden, shadows %i rect %i hidden | occluders %i polys %i us\n",
-						pc.c_cullEntitiesRect, pc.c_cullEntitiesHidden, pc.c_cullSurfacesPortal, pc.c_cullSurfacesRect, pc.c_cullSurfacesHidden, pc.c_cullInteractionsRect,
+		common->Printf( "culled: entities %i rect %i hidden, surfaces %i portal %i rect %i hidden %i facing, interactions %i rect %i hidden %i facing, lights %i rect %i hidden, shadows %i rect %i hidden | occluders %i polys %i us\n",
+						pc.c_cullEntitiesRect, pc.c_cullEntitiesHidden, pc.c_cullSurfacesPortal, pc.c_cullSurfacesRect, pc.c_cullSurfacesHidden, pc.c_cullSurfacesFacing,
+						pc.c_cullInteractionsRect, pc.c_cullInteractionsHidden, pc.c_cullInteractionsFacing,
 						pc.c_cullLightsRect, pc.c_cullLightsHidden, pc.c_cullShadowsRect, pc.c_cullShadowsHidden, pc.c_occluderPolys, pc.c_occlusionMicroSec );
 	}
 	

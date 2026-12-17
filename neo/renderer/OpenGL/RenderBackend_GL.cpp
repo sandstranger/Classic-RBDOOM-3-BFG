@@ -922,6 +922,8 @@ static int				s_mdiNumCommands = 0;		// the wrappers read it: draws are queued
 static bool				s_mdiAvailable = false;		// this context's driver passed R_MDI_TestDriver
 static pthread_t		s_mdiThread;				// the thread with the context, which alone queues
 static GLuint			s_mdiBuffer = 0;			// the commands' stream: appended, orphaned when full
+static GLuint			s_mdiBoundIndirect = 0;		// the buffer bound to GL_DRAW_INDIRECT_BUFFER (no other code binds it)
+static bool				s_mdiIndexRebind = false;	// ANGLE: the index buffer bound again after a multi draw (R_MDI_DrawCommands)
 static GLsizeiptr		s_mdiUsed = 0;
 static int				s_mdiCalls = 0;				// the frame's multi draws
 static int				s_mdiDraws = 0;				// and the draws they drew
@@ -972,12 +974,14 @@ static void R_MDI_DrawCommands( const mdiCommand_t* commands, int numCommands, G
 	{
 		glGenBuffers( 1, &s_mdiBuffer );
 		glBindBuffer( GL_DRAW_INDIRECT_BUFFER, s_mdiBuffer );
+		s_mdiBoundIndirect = s_mdiBuffer;
 		glBufferData( GL_DRAW_INDIRECT_BUFFER, MDI_STREAM_BYTES, NULL, GL_STREAM_DRAW );
 		s_mdiUsed = 0;
 	}
-	else
+	else if( s_mdiBoundIndirect != s_mdiBuffer )
 	{
 		glBindBuffer( GL_DRAW_INDIRECT_BUFFER, s_mdiBuffer );
+		s_mdiBoundIndirect = s_mdiBuffer;
 	}
 	GLsizeiptr offset = ( s_mdiUsed + 15 ) & ~( GLsizeiptr )15;
 	if( offset + bytes > MDI_STREAM_BYTES )
@@ -1009,9 +1013,13 @@ static void R_MDI_DrawCommands( const mdiCommand_t* commands, int numCommands, G
 	// the start of the buffer. The merged world draws (32 bit, RB_DrawStaticIndexRange) came out as fans of
 	// garbage triangles over the floor (hell1, Adreno 830). An element buffer binding change makes ANGLE
 	// forget that offset (VertexArrayVk::syncState -> onIndexBufferChange): the same buffer bound again
-	// through 0, no state asked for
-	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
-	glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, elementBuffer );
+	// through 0, no state asked for. Native drivers (Mesa, Adreno, Mali) need none: on ANGLE alone (two GL calls a multi
+	// draw)
+	if( s_mdiIndexRebind )
+	{
+		glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
+		glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, elementBuffer );
+	}
 }
 
 // a GL call with draws queued (the wrappers): they are drawn first, on the context's thread
@@ -1447,6 +1455,9 @@ static void R_MDI_TestDriver()
 		s_mdiBaseInstances = baseFailure == NULL;
 		common->Printf( "GL_EXT_base_instance %s%s\n", s_mdiBaseInstances ? "used" : "not used: ", baseFailure != NULL ? baseFailure : "" );
 	}
+	// (the tests left GL_DRAW_INDIRECT_BUFFER unbound)
+	s_mdiBoundIndirect = 0;
+	s_mdiIndexRebind = glConfig.renderer_string != NULL && idStr::FindText( glConfig.renderer_string, "ANGLE", false ) >= 0;
 }
 
 // several geometries of one material as the commands of one multi draw, each reading its own instance: this context
@@ -1944,6 +1955,7 @@ static const GLuint instanceMVPAttribs[4] = { 1, 5, 6, 7 };
 static const GLuint instanceModelViewAttribs[4] = { 10, 11, 12, 13 };
 static const GLuint instanceLocalViewOriginAttrib = 14;
 static const GLuint instanceLocalLightOriginAttrib = 15;
+static bool s_instanceAttribsOn = false;		// R_InstanceAttribsOn
 
 /*
 =============
@@ -1970,7 +1982,7 @@ static void R_UploadInstances( const gpuInstanceData_t* instances, int instanceC
 		glBindBuffer( GL_ARRAY_BUFFER, instanceBuffer );
 		glBufferData( GL_ARRAY_BUFFER, instanceBytes, instances, GL_STREAM_DRAW );
 	}
-	glBindBuffer( GL_ARRAY_BUFFER, instanceBuffer );
+	// (no GL_ARRAY_BUFFER binding after: the draw takes the buffer by glBindVertexBuffer, every upload binds its own)
 }
 
 static void R_InstanceFormat( GLuint attrib, int firstFloat )
@@ -1989,6 +2001,7 @@ static void R_SetupInstanceAttributes()
 	R_InstanceFormat( instanceLocalViewOriginAttrib, 32 );
 	R_InstanceFormat( instanceLocalLightOriginAttrib, 36 );
 	glVertexBindingDivisor( INSTANCE_BINDING, 1 );
+	s_instanceAttribsOn = false;
 }
 
 // the instances' data of an instanced draw: one binding for all of its attributes
@@ -1997,14 +2010,26 @@ static void R_BindInstances( GLuint instanceBuffer, GLintptr instanceOffset )
 	glBindVertexBuffer( INSTANCE_BINDING, instanceBuffer, instanceOffset, sizeof( gpuInstanceData_t ) );
 }
 
-static void R_InstanceAttrib( GLuint attrib )
-{
-	glEnableVertexAttribArray( attrib );
-}
+// The instance attribute arrays, enabled with the first instanced draw and left so: only the USE_GPU_INSTANCING
+// programs have attributes at their locations (attribsPC), the others read nothing there, so no draw reads instances
+// of a ring since reused. Enabled and disabled around every instanced draw they were 20 of the GL calls of each
+// (stand, 2026-12-17: 182 a frame, the multi draws and instances cost more calls than they saved). The vertex array
+// object's state: R_SetupInstanceAttributes (a new context's) forgets it.
 
-static void R_InstanceAttribOff( GLuint attrib )
+static void R_InstanceAttribsOn()
 {
-	glDisableVertexAttribArray( attrib );
+	if( s_instanceAttribsOn )
+	{
+		return;
+	}
+	for( int row = 0; row < 4; ++row )
+	{
+		glEnableVertexAttribArray( instanceMVPAttribs[row] );
+		glEnableVertexAttribArray( instanceModelViewAttribs[row] );
+	}
+	glEnableVertexAttribArray( instanceLocalViewOriginAttrib );
+	glEnableVertexAttribArray( instanceLocalLightOriginAttrib );
+	s_instanceAttribsOn = true;
 }
 
 /*
@@ -2027,25 +2052,12 @@ void idRenderBackend::DrawInstancedQuads( const gpuInstanceData_t* instances, in
 	GLintptr instanceOffset = 0;
 	R_UploadInstances( instances, instanceCount, gpuInstanceBuffer, instanceBuffer, instanceOffset );
 	R_BindInstances( instanceBuffer, instanceOffset );
-	for( int row = 0; row < 4; ++row )
-	{
-		R_InstanceAttrib( instanceMVPAttribs[row] );
-		R_InstanceAttrib( instanceModelViewAttribs[row] );
-	}
-	R_InstanceAttrib( instanceLocalViewOriginAttrib );
-	R_InstanceAttrib( instanceLocalLightOriginAttrib );
+	R_InstanceAttribsOn();
 
 	glDrawArraysInstanced( GL_TRIANGLES, 0, 6, instanceCount );
 	pc.c_instancedDraws++;
 	pc.c_instances += instanceCount;
 
-	for( int row = 0; row < 4; ++row )
-	{
-		R_InstanceAttribOff( instanceMVPAttribs[row] );
-		R_InstanceAttribOff( instanceModelViewAttribs[row] );
-	}
-	R_InstanceAttribOff( instanceLocalViewOriginAttrib );
-	R_InstanceAttribOff( instanceLocalLightOriginAttrib );
 
 	pc.c_drawElements++;
 	pc.c_drawIndexes += 6 * instanceCount;
@@ -2133,23 +2145,9 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 		GLintptr instanceOffset = 0;
 		R_UploadInstances( instances, instanceCount, gpuInstanceBuffer, instanceBuffer, instanceOffset );
 		R_BindInstances( instanceBuffer, instanceOffset );
-		for( int row = 0; row < 4; ++row )
-		{
-			R_InstanceAttrib( instanceMVPAttribs[row] );
-			R_InstanceAttrib( instanceModelViewAttribs[row] );
-		}
-		R_InstanceAttrib( instanceLocalViewOriginAttrib );
-		R_InstanceAttrib( instanceLocalLightOriginAttrib );
+		R_InstanceAttribsOn();
 
 		R_MDI_DrawCommands( commands, instanceCount, ( GLuint )indexBuffer->GetAPIObject() );
-
-		for( int row = 0; row < 4; ++row )
-		{
-			R_InstanceAttribOff( instanceMVPAttribs[row] );
-			R_InstanceAttribOff( instanceModelViewAttribs[row] );
-		}
-		R_InstanceAttribOff( instanceLocalViewOriginAttrib );
-		R_InstanceAttribOff( instanceLocalLightOriginAttrib );
 
 		pc.c_drawElements += instanceCount;
 		pc.c_drawIndexes += numDrawn;
@@ -2163,26 +2161,12 @@ void idRenderBackend::DrawElementsWithCounters( const drawSurf_t* surf, const gp
 		GLintptr instanceOffset = 0;
 		R_UploadInstances( instances, instanceCount, gpuInstanceBuffer, instanceBuffer, instanceOffset );
 		R_BindInstances( instanceBuffer, instanceOffset );
-		for( int row = 0; row < 4; ++row )
-		{
-			R_InstanceAttrib( instanceMVPAttribs[row] );
-			R_InstanceAttrib( instanceModelViewAttribs[row] );
-		}
-		R_InstanceAttrib( instanceLocalViewOriginAttrib );
-		R_InstanceAttrib( instanceLocalLightOriginAttrib );
+		R_InstanceAttribsOn();
 
 		glDrawElementsInstancedBaseVertex( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, ( triIndex_t* )indexOffset, instanceCount, currentBaseVertex );
 		pc.c_instancedDraws++;
 		pc.c_instances += instanceCount;
 
-		// off again: the next program reads nothing at these locations, so no draw reads instances of a ring since reused
-		for( int row = 0; row < 4; ++row )
-		{
-			R_InstanceAttribOff( instanceMVPAttribs[row] );
-			R_InstanceAttribOff( instanceModelViewAttribs[row] );
-		}
-		R_InstanceAttribOff( instanceLocalViewOriginAttrib );
-		R_InstanceAttribOff( instanceLocalLightOriginAttrib );
 	}
 	else if( !R_MDI_Queue( currentIndexBuffer, numIndexes, indexOffset, currentBaseVertex ) )
 	{
@@ -3345,11 +3329,7 @@ void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const b
 		GLintptr instanceOffset = 0;
 		R_UploadInstances( instances, instanceCount, gpuInstanceBuffer, instanceBuffer, instanceOffset );
 		R_BindInstances( instanceBuffer, instanceOffset );
-		for( int row = 0; row < 4; ++row )
-		{
-			R_InstanceAttrib( instanceMVPAttribs[row] );
-		}
-		R_InstanceAttrib( instanceLocalLightOriginAttrib );
+		R_InstanceAttribsOn();
 	}
 
 	renderProgManager.CommitUniforms( glStateBits );
@@ -3382,15 +3362,6 @@ void idRenderBackend::DrawStencilShadowPass( const drawSurf_t* drawSurf, const b
 		pc.c_shadowElements++;
 		pc.c_drawsByCategory[DRAW_CATEGORY_SHADOW]++;
 		pc.c_shadowIndexes += numDrawn;
-	}
-
-	if( useInstancing )
-	{
-		for( int row = 0; row < 4; ++row )
-		{
-			R_InstanceAttribOff( instanceMVPAttribs[row] );
-		}
-		R_InstanceAttribOff( instanceLocalLightOriginAttrib );
 	}
 }
 #else

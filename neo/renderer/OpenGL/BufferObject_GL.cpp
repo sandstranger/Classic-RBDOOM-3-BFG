@@ -147,11 +147,11 @@ bool idGLBufferRing::Create(GLenum target, GLsizeiptr size, bool persistent) {
             glGenBuffers(1, &buffers[i]);
             glBindBuffer(target_, buffers[i]);
 
-            GLbitfield nonCoherentFlags = GL_MAP_WRITE_BIT |
-                                          GL_MAP_PERSISTENT_BIT_EXT |
-                                          GL_MAP_FLUSH_EXPLICIT_BIT_EXT;
-            glBufferStorageEXT(target_, size_, nullptr, nonCoherentFlags);
-            mapped[i] = glMapBufferRange(target_, 0, size_, nonCoherentFlags);
+            const GLbitfield storageFlags = GL_MAP_WRITE_BIT |
+                                            GL_MAP_PERSISTENT_BIT_EXT;
+            const GLbitfield mapFlags = storageFlags | GL_MAP_FLUSH_EXPLICIT_BIT_EXT;
+            glBufferStorageEXT(target_, size_, nullptr, storageFlags);
+            mapped[i] = glMapBufferRange(target_, 0, size_, mapFlags);
 
             if (mapped[i] != nullptr) {
 
@@ -226,7 +226,8 @@ bool idGLBufferRing::CreateStreaming(GLenum target, GLsizeiptr size, bool allowP
         numSlots_ = 2;
         glGenBuffers(numSlots_, buffers);
 
-        const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_FLUSH_EXPLICIT_BIT_EXT;
+        const GLbitfield storageFlags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT;
+        const GLbitfield mapFlags = storageFlags | GL_MAP_FLUSH_EXPLICIT_BIT_EXT;
         bool ok = true;
         for (int i = 0; i < numSlots_ && ok; ++i) {
             if (buffers[i] == 0) {
@@ -234,8 +235,8 @@ bool idGLBufferRing::CreateStreaming(GLenum target, GLsizeiptr size, bool allowP
                 break;
             }
             glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[i]);
-            glBufferStorageEXT(GL_COPY_WRITE_BUFFER, size_, nullptr, flags);
-            mapped[i] = glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, size_, flags);
+            glBufferStorageEXT(GL_COPY_WRITE_BUFFER, size_, nullptr, storageFlags);
+            mapped[i] = glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, size_, mapFlags);
             ok = (mapped[i] != nullptr);
         }
         glBindBuffer(GL_COPY_WRITE_BUFFER, 0);

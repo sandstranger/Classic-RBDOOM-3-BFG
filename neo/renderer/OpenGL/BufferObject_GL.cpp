@@ -105,9 +105,9 @@ void idGLFrameFenceRing::WaitForFrame(uint64_t frame) {
         return;
     }
 
-    GLenum status = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, WAIT_TIMEOUT_NS);
+    GLenum status = glClientWaitSync(fence, 0, WAIT_TIMEOUT_NS);
     if (status == GL_TIMEOUT_EXPIRED) {
-        status = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, EMERGENCY_TIMEOUT_NS);
+        status = glClientWaitSync(fence, 0, EMERGENCY_TIMEOUT_NS);
     }
     if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
         glDeleteSync(fence);

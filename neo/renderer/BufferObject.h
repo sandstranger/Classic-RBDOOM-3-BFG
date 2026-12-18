@@ -70,8 +70,11 @@ public:
     void WaitForFrame(uint64_t frame);
 
 private:
+#if !defined(ANDROID)
+    // none on Android: nothing is mapped persistently there, nothing waits for the GPU (BufferObject_GL.cpp)
     GLsync fences[SLOT_COUNT]{};
     uint64_t fenceFrames[SLOT_COUNT]{};		// the frame of each fence
+#endif
     uint64_t frameIndex = 0;
 };
 

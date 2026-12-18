@@ -39,9 +39,21 @@ If you have questions concerning this license or the applicable additional terms
 #define GL_DRAW_FRAMEBUFFER_EXT           0x8CA9
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+==================
+The auto exposure's readback on Android
+
+The 64x64 luminance image read into a pixel pack buffer of a ring, a backend frame's read into a
+free slot, mapped once it is RB_EXPOSURE_READBACK_AGE backend frames old: the swap chain keeps
+fewer frames than that in flight, the GPU finished it long before. No fence, no poll of the GPU,
+nothing waits: the newest old enough read is taken, the older ones dropped with it. The
+exposure eases over seconds, three frames of latency are nothing to it.
+==================
+*/
 namespace
 {
-static const int RB_EXPOSURE_READBACK_COUNT = 3;
+static const int RB_EXPOSURE_READBACK_COUNT = 4;
+static const uint64_t RB_EXPOSURE_READBACK_AGE = 3;
 // _currentRenderHDR64 is RGBA8 on GLES: GLES 3.0 reads a normalized color buffer as RGBA unsigned
 // bytes, GL_FLOAT is only for float buffers and fails with GL_INVALID_OPERATION on strict drivers
 static const int RB_EXPOSURE_READBACK_VALUES = 64 * 64 * 4;
@@ -50,13 +62,11 @@ static const GLsizeiptr RB_EXPOSURE_READBACK_BYTES = RB_EXPOSURE_READBACK_VALUES
 struct rbExposureReadbackSlot_t
 {
 	GLuint buffer;
-	GLsync fence;
-	unsigned long long sequence;
+	bool pending;			// holds a read not taken yet
+	uint64_t frame;			// the backend frame of the read (g_frameFences.FrameIndex)
 };
 
 static rbExposureReadbackSlot_t rbExposureReadbackSlots[RB_EXPOSURE_READBACK_COUNT] = {};
-static unsigned long long rbExposureReadbackNextSequence = 1;
-static int rbExposureReadbackWriteIndex = 0;
 static bool rbExposureReadbackInitialized = false;
 static bool rbExposureReadbackHasInitialSample = false;
 
@@ -85,9 +95,6 @@ void RB_InitExposureReadback()
 		return;
 	}
 
-	GLint previousPackBuffer = 0;
-	glGetIntegerv( GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer );
-
 	GLuint buffers[RB_EXPOSURE_READBACK_COUNT] = {};
 	glGenBuffers( RB_EXPOSURE_READBACK_COUNT, buffers );
 
@@ -111,7 +118,8 @@ void RB_InitExposureReadback()
 		}
 	}
 
-	glBindBuffer( GL_PIXEL_PACK_BUFFER, previousPackBuffer );
+	// (nothing else binds a pixel pack buffer: none is left bound)
+	glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
 
 	if ( !success )
 	{
@@ -122,12 +130,10 @@ void RB_InitExposureReadback()
 	for ( int i = 0; i < RB_EXPOSURE_READBACK_COUNT; ++i )
 	{
 		rbExposureReadbackSlots[i].buffer = buffers[i];
-		rbExposureReadbackSlots[i].fence = nullptr;
-		rbExposureReadbackSlots[i].sequence = 0;
+		rbExposureReadbackSlots[i].pending = false;
+		rbExposureReadbackSlots[i].frame = 0;
 	}
 
-	rbExposureReadbackNextSequence = 1;
-	rbExposureReadbackWriteIndex = 0;
 	rbExposureReadbackHasInitialSample = false;
 	rbExposureReadbackInitialized = true;
 }
@@ -142,19 +148,13 @@ void RB_ShutdownExposureReadback()
 	GLuint buffers[RB_EXPOSURE_READBACK_COUNT] = {};
 	for ( int i = 0; i < RB_EXPOSURE_READBACK_COUNT; ++i )
 	{
-		if ( rbExposureReadbackSlots[i].fence != nullptr )
-		{
-			glDeleteSync( rbExposureReadbackSlots[i].fence );
-		}
 		buffers[i] = rbExposureReadbackSlots[i].buffer;
 		rbExposureReadbackSlots[i].buffer = 0;
-		rbExposureReadbackSlots[i].fence = nullptr;
-		rbExposureReadbackSlots[i].sequence = 0;
+		rbExposureReadbackSlots[i].pending = false;
+		rbExposureReadbackSlots[i].frame = 0;
 	}
 
 	glDeleteBuffers( RB_EXPOSURE_READBACK_COUNT, buffers );
-	rbExposureReadbackNextSequence = 1;
-	rbExposureReadbackWriteIndex = 0;
 	rbExposureReadbackHasInitialSample = false;
 	rbExposureReadbackInitialized = false;
 }
@@ -171,56 +171,31 @@ static bool RB_ReadExposurePixelsAsync( float* image )
 	if ( !rbExposureReadbackHasInitialSample )
 	{
 		// Seed exposure synchronously once so the first HDR frame never tonemaps
-		// with uninitialized luminance while the asynchronous ring is warming up.
+		// with uninitialized luminance while the ring is warming up.
 		RB_ReadExposurePixelsNow( image );
 		rbExposureReadbackHasInitialSample = true;
 		return true;
 	}
 
-	int readyIndex = -1;
-	unsigned long long oldestReadySequence = ~0ULL;
-	bool waitFailed = false;
+	const uint64_t now = g_frameFences.FrameIndex();
 
-	// Never wait for the current frame's readback. Only consume a completed
-	// buffer from an earlier frame, otherwise keep the previous exposure.
+	// the newest read old enough
+	int readyIndex = -1;
 	for ( int i = 0; i < RB_EXPOSURE_READBACK_COUNT; ++i )
 	{
-		rbExposureReadbackSlot_t& slot = rbExposureReadbackSlots[i];
-		if ( slot.fence == nullptr )
+		const rbExposureReadbackSlot_t& slot = rbExposureReadbackSlots[i];
+		if ( slot.pending && now >= slot.frame + RB_EXPOSURE_READBACK_AGE &&
+			 ( readyIndex < 0 || slot.frame > rbExposureReadbackSlots[readyIndex].frame ) )
 		{
-			continue;
-		}
-
-		const GLenum waitResult = glClientWaitSync( slot.fence, 0, 0 );
-		if ( waitResult == GL_WAIT_FAILED )
-		{
-			waitFailed = true;
-			break;
-		}
-
-		if ( ( waitResult == GL_ALREADY_SIGNALED || waitResult == GL_CONDITION_SATISFIED ) &&
-			 slot.sequence < oldestReadySequence )
-		{
-			oldestReadySequence = slot.sequence;
 			readyIndex = i;
 		}
-	}
-
-	if ( waitFailed )
-	{
-		RB_ShutdownExposureReadback();
-		RB_ReadExposurePixelsNow( image );
-		return true;
 	}
 
 	bool hasSample = false;
 	if ( readyIndex >= 0 )
 	{
-		rbExposureReadbackSlot_t& slot = rbExposureReadbackSlots[readyIndex];
-		GLint previousPackBuffer = 0;
-		glGetIntegerv( GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer );
-		glBindBuffer( GL_PIXEL_PACK_BUFFER, slot.buffer );
-
+		const uint64_t takenFrame = rbExposureReadbackSlots[readyIndex].frame;
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, rbExposureReadbackSlots[readyIndex].buffer );
 		const void* mapped = glMapBufferRange( GL_PIXEL_PACK_BUFFER, 0, RB_EXPOSURE_READBACK_BYTES, GL_MAP_READ_BIT );
 		bool mapSucceeded = false;
 		if ( mapped != nullptr )
@@ -228,50 +203,43 @@ static bool RB_ReadExposurePixelsAsync( float* image )
 			RB_ExposureBytesToFloats( ( const byte* )mapped, image );
 			mapSucceeded = ( glUnmapBuffer( GL_PIXEL_PACK_BUFFER ) == GL_TRUE );
 		}
-
-		glBindBuffer( GL_PIXEL_PACK_BUFFER, previousPackBuffer );
-		glDeleteSync( slot.fence );
-		slot.fence = nullptr;
-		slot.sequence = 0;
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
 
 		if ( !mapSucceeded )
 		{
-			// If a completed PBO cannot be mapped reliably, fall back to the
+			// If a finished PBO cannot be mapped reliably, fall back to the
 			// synchronous path instead of leaving exposure frozen indefinitely.
 			RB_ShutdownExposureReadback();
 			RB_ReadExposurePixelsNow( image );
 			return true;
 		}
 		hasSample = true;
-	}
 
-	// Use a three-buffer ring. If the next slot is still in flight, skip this
-	// submission rather than blocking the render thread or overwriting it.
-	const int writeIndex = rbExposureReadbackWriteIndex;
-	rbExposureReadbackSlot_t& writeSlot = rbExposureReadbackSlots[writeIndex];
-	if ( writeSlot.fence == nullptr && writeSlot.buffer != 0 )
-	{
-		GLint previousPackBuffer = 0;
-		glGetIntegerv( GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer );
-		glBindBuffer( GL_PIXEL_PACK_BUFFER, writeSlot.buffer );
-		glReadPixels( 0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, NULL );
-		GLsync fence = glFenceSync( GL_SYNC_GPU_COMMANDS_COMPLETE, 0 );
-		glBindBuffer( GL_PIXEL_PACK_BUFFER, previousPackBuffer );
-
-		if ( fence == nullptr )
+		// it and every read before it are free again
+		for ( int i = 0; i < RB_EXPOSURE_READBACK_COUNT; ++i )
 		{
-			// A missing fence makes safe asynchronous reuse impossible.
-			// Tear down the ring and fall back to the original synchronous path.
-			RB_ShutdownExposureReadback();
-			RB_ReadExposurePixelsNow( image );
-			return true;
+			if ( rbExposureReadbackSlots[i].pending && rbExposureReadbackSlots[i].frame <= takenFrame )
+			{
+				rbExposureReadbackSlots[i].pending = false;
+			}
 		}
-
-		writeSlot.fence = fence;
-		writeSlot.sequence = rbExposureReadbackNextSequence++;
 	}
 
-	rbExposureReadbackWriteIndex = ( rbExposureReadbackWriteIndex + 1 ) % RB_EXPOSURE_READBACK_COUNT;
+	// this frame's read, into a free slot (none free: the frame goes without one, nothing waits)
+	for ( int i = 0; i < RB_EXPOSURE_READBACK_COUNT; ++i )
+	{
+		rbExposureReadbackSlot_t& slot = rbExposureReadbackSlots[i];
+		if ( slot.pending || slot.buffer == 0 )
+		{
+			continue;
+		}
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, slot.buffer );
+		glReadPixels( 0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, NULL );
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+		slot.pending = true;
+		slot.frame = now;
+		break;
+	}
 	return hasSample;
 }
 #endif
@@ -10362,8 +10330,9 @@ void idRenderBackend::CalculateAutomaticExposure()
 		
 		bool hasLuminanceSample = true;
 #if !defined(USE_VULKAN)
-		// Android reads into a three-buffer PBO ring and only maps a buffer after
-		// its fence signals. Desktop retains the original direct readback path.
+		// Android reads into a ring of pixel pack buffers and maps a read three
+		// backend frames later, without a fence (RB_ReadExposurePixelsAsync).
+		// Desktop retains the original direct readback path.
 #if defined(ANDROID)
 		hasLuminanceSample = RB_ReadExposurePixelsAsync( image );
 #else
@@ -10371,7 +10340,7 @@ void idRenderBackend::CalculateAutomaticExposure()
 #endif
 		// Do not invalidate hdr64FBO here: on Android the PBO readback is
 		// asynchronous, and the GPU may still be reading this attachment.
-		// Discarding it before the readback fence signals can produce unstable
+		// Discarding it before the read is done can produce unstable
 		// luminance samples on tile-based GPUs.
 #endif
 		

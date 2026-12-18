@@ -35,13 +35,25 @@ extern idCVar r_showBuffers;
 
 idGLFrameFenceRing g_frameFences;
 
+/*
+========================
+idGLFrameFenceRing on Android
+
+No fence: nothing on the phone is mapped persistently (R_HasBufferStorage), every ring and buffer
+is orphaned before the CPU writes it again, so no frame ever waits for the GPU nor flushes it (a
+glClientWaitSync blocks the CPU on the GPU, its GL_SYNC_FLUSH_COMMANDS_BIT ends the tile pass).
+The ring only counts the backend frames, its slots pick the frame's buffer of the rings of Create.
+========================
+*/
 void idGLFrameFenceRing::Shutdown() {
+#if !defined(ANDROID)
     for (int i = 0; i < SLOT_COUNT; ++i) {
         if (fences[i]) {
             glDeleteSync(fences[i]);
             fences[i] = nullptr;
         }
     }
+#endif
 }
 
 int idGLFrameFenceRing::CurrentSlot() const {
@@ -49,6 +61,7 @@ int idGLFrameFenceRing::CurrentSlot() const {
 }
 
 void idGLFrameFenceRing::BeginFrame() {
+#if !defined(ANDROID)
     const int slot = CurrentSlot();
     GLsync& fence = fences[slot];
 
@@ -77,9 +90,13 @@ void idGLFrameFenceRing::BeginFrame() {
     idLib::Warning("idGLFrameFenceRing: fence wait failed or timed out");
     glDeleteSync(fence);
     fence = nullptr;
+#endif
 }
 
 void idGLFrameFenceRing::EndFrame() {
+#if defined(ANDROID)
+    ++frameIndex;
+#else
     const int slot = CurrentSlot();
     GLsync& fence = fences[slot];
 
@@ -91,9 +108,14 @@ void idGLFrameFenceRing::EndFrame() {
     fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     fenceFrames[slot] = frameIndex;
     ++frameIndex;
+#endif
 }
 
 void idGLFrameFenceRing::WaitForFrame(uint64_t frame) {
+#if defined(ANDROID)
+    // no persistent slot to wait for on the phone
+    (void)frame;
+#else
     // a frame that hasn't run yet has nothing on the GPU
     if (frame >= frameIndex) {
         return;
@@ -115,6 +137,7 @@ void idGLFrameFenceRing::WaitForFrame(uint64_t frame) {
     } else {
         idLib::Warning("idGLFrameFenceRing: wait for frame %llu failed or timed out", (unsigned long long)frame);
     }
+#endif
 }
 
 
@@ -425,8 +448,22 @@ GLuint idGLBufferRing::Buffer(int slot) const {
     return buffers[slot];
 }
 
+/*
+========================
+R_HasBufferStorage
+
+Persistent mappings, the one thing here that needs fences: a slot of one is written again only once
+a fence says the GPU let it go. Not on Android: there every ring takes its orphaning path (a CPU
+copy given to fresh storage once a frame, or a glBufferData of its own per upload), which needs no
+fence and costs as many GL calls as a persistent slot's bind and flush.
+========================
+*/
 bool R_HasBufferStorage() {
+#if defined(ANDROID)
+    return false;
+#else
     return GLAD_GL_EXT_buffer_storage !=0;
+#endif
 }
 
 void UnbindBufferObjects() {

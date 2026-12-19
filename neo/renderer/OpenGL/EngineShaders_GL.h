@@ -702,7 +702,7 @@ static const char* const shadowBatchFragmentShader =
 TILE SSAO
 
 The SSAO of Android, made for tile based GPUs (idRenderBackend::TileSSAOPrepass / TileSSAOApply): before the
-render pass of the view begins, a depth pass at half the screen's size, the occlusion (SAO, McGuire et al. 2012:
+render pass of the view begins, a depth pass at a quarter of the screen's size a side (TILE_SSAO_DIVISOR), the occlusion (SAO, McGuire et al. 2012:
 the taps on a spiral within a radius of a metre, the normal from the depth) and a separable blur that stops at
 depth edges, all at that size; in the view's render pass one full screen draw multiplies the scene by it, read
 filtered. No pass of the view is split, no target of the scene is read.

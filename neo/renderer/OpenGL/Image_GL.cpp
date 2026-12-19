@@ -2277,6 +2277,12 @@ void idImage::AllocImage() {
             dataFormat = GL_RG;
             dataType = GL_UNSIGNED_BYTE;
             break;
+        case FMT_RG8:
+            // red and green as they are: the swizzle below is FMT_L8A8's alone
+            internalFormat = GL_RG8;
+            dataFormat = GL_RG;
+            dataType = GL_UNSIGNED_BYTE;
+            break;
         case FMT_R32F:
 #if ANDROID
             // _cszBuffer, the hierarchical depth of SSAO / SSGI, keeps the depth buffer's values (AmbientOcclusion_minify):

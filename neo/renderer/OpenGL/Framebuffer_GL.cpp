@@ -1037,8 +1037,8 @@ bool Framebuffer::EnsureTileSSAOTargets()
 {
 	int w, h;
 	R_ScreenSize( w, h );
-	const int halfWidth = Max( 1, w / 2 );
-	const int halfHeight = Max( 1, h / 2 );
+	const int halfWidth = Max( 1, w / TILE_SSAO_DIVISOR );
+	const int halfHeight = Max( 1, h / TILE_SSAO_DIVISOR );
 
 	idImage* depth = globalImages->ssaoDepthImage;
 	depth->Resize( halfWidth, halfHeight );
@@ -1400,14 +1400,14 @@ void Framebuffer::Init()
 	glDrawBuffers( 1, noDrawBuffers );
 	glReadBuffer( GL_NONE );
 
-	// the tile SSAO at half the screen's size: its depth pass (depth only) and its occlusion / blur
-	globalFramebuffers.ssaoDepthFBO = new Framebuffer( "_ssaoDepth", Max( 1, screenWidth / 2 ), Max( 1, screenHeight / 2 ) );
+	// the tile SSAO at the screen's size over TILE_SSAO_DIVISOR: its depth pass (depth only) and its occlusion / blur
+	globalFramebuffers.ssaoDepthFBO = new Framebuffer( "_ssaoDepth", Max( 1, screenWidth / TILE_SSAO_DIVISOR ), Max( 1, screenHeight / TILE_SSAO_DIVISOR ) );
 	globalFramebuffers.ssaoDepthFBO->Bind();
 	glDrawBuffers( 1, noDrawBuffers );
 	glReadBuffer( GL_NONE );
 	for( int i = 0; i < 2; i++ )
 	{
-		globalFramebuffers.ssaoFBO[i] = new Framebuffer( va( "_ssao%i", i ), Max( 1, screenWidth / 2 ), Max( 1, screenHeight / 2 ) );
+		globalFramebuffers.ssaoFBO[i] = new Framebuffer( va( "_ssao%i", i ), Max( 1, screenWidth / TILE_SSAO_DIVISOR ), Max( 1, screenHeight / TILE_SSAO_DIVISOR ) );
 	}
 
 	// the finished frame between the post process effects

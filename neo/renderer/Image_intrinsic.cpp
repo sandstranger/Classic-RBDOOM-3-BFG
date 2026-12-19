@@ -230,15 +230,21 @@ static void R_AmbientOcclusionImage_ResNative( idImage* image )
 	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() ), Max( 1, renderSystem->GetHeight() ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_RGBA );
 }
 
-// the tile SSAO of Android: the depth of a view at half the screen's size (D24, as the scene's: 16 bits made steps
-// of several units at a distance, more than the SAO bias), its occlusion and blur in R8, filtered when the scene reads it
+// the tile SSAO of Android: the depth of a view at the screen's size over TILE_SSAO_DIVISOR (D24, as the scene's: 16 bits
+// made steps of several units at a distance, more than the SAO bias), its occlusion and blur in R8, filtered when the
+// scene reads it
 static void R_TileSSAODepthImage( idImage* image )
 {
-	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() / 2 ), Max( 1, renderSystem->GetHeight() / 2 ), TF_NEAREST, TR_CLAMP, TD_DEPTH_STENCIL );
+	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() / TILE_SSAO_DIVISOR ), Max( 1, renderSystem->GetHeight() / TILE_SSAO_DIVISOR ), TF_NEAREST, TR_CLAMP, TD_DEPTH_STENCIL );
 }
 static void R_TileSSAOImage( idImage* image )
 {
-	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() / 2 ), Max( 1, renderSystem->GetHeight() / 2 ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_MONO );
+	image->GenerateImage( NULL, Max( 1, renderSystem->GetWidth() / TILE_SSAO_DIVISOR ), Max( 1, renderSystem->GetHeight() / TILE_SSAO_DIVISOR ), TF_LINEAR, TR_CLAMP, TD_LOOKUP_TABLE_MONO );
+}
+// SMAA's edges: two channels (horizontal, vertical), RG8 is all of them
+static void R_SMAAEdgesImage_ResNative( idImage* image )
+{
+	image->GenerateImage( NULL, renderSystem->GetWidth(), renderSystem->GetHeight(), TF_LINEAR, TR_CLAMP, TD_RG8 );
 }
 // the finished frame between the post process effects of Android: RGBA8 as the back buffer, filtered as the screen copies
 static void R_PostImage( idImage* image )
@@ -976,7 +982,11 @@ void idImageManager::CreateIntrinsicImages()
 	smaaAreaImage = globalImages->ImageFromFunction( "_smaaArea", R_CreateSMAAAreaImage );
 	smaaSearchImage = globalImages->ImageFromFunction( "_smaaSearch", R_CreateSMAASearchImage );
 
+#if defined( ANDROID ) && !defined( USE_VULKAN )
+	smaaEdgesImage = ( this->*RenderTargetFromFunction )( "_smaaEdges", R_SMAAEdgesImage_ResNative );
+#else
 	smaaEdgesImage = ( this->*RenderTargetFromFunction )( "_smaaEdges", R_SMAAImage_ResNative );
+#endif
 	smaaBlendImage = ( this->*RenderTargetFromFunction )( "_smaaBlend", R_SMAAImage_ResNative );
 
 	currentNormalsImage = ( this->*RenderTargetFromFunction )( "_currentNormals", R_GeometryBufferImage_ResNative );

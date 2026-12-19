@@ -104,6 +104,7 @@ enum textureFormat_t
 	FMT_DEPTH_STENCIL,  // 32 bpp
 	//SP End
 	// RB end
+	FMT_RG8,			// 16 bpp: two channel render targets as they are (no luminance swizzle), the SMAA edges
 };
 
 int BitsForFormat( textureFormat_t format );
@@ -232,6 +233,7 @@ typedef enum
 	TD_HIGHQUALITY_CUBE,
 	//SP End
 	TD_SHADOW_ATLAS,		// single layer 2D depth array that holds the shadow maps of all lights of a frame
+	TD_RG8,					// two channel render target, FMT_RG8
 } textureUsage_t;
 
 typedef enum

@@ -77,6 +77,11 @@ another image or deleted while the GPU still has commands for it in flight: no f
 */
 
 // the alias keys, each groups targets that are written and read in passes that never overlap
+// the tile SSAO of Android (idRenderBackend::TileSSAOPrepass): its depth, occlusion and blurs at the screen's size over
+// this a side. A quarter: the occlusion is soft and blurred, and its programs take every size from the targets (the
+// projection scale, the region, the apply's mapping); half had four times the fragments of the depth pass and the taps
+static const int TILE_SSAO_DIVISOR = 4;
+
 enum renderTargetAlias_t
 {
 	RT_ALIAS_NONE = 0,
@@ -260,7 +265,7 @@ public:
 #if defined(ANDROID)
     // the depth of a view drawn into the back buffer (no HDR) into _currentDepth, for the motion blur
     static bool CopyBackBufferDepth( int x, int y, int width, int height );
-    // the tile SSAO: ssaoDepthFBO and ssaoFBO[] at half the screen's size (idRenderBackend::TileSSAOPrepass)
+    // the tile SSAO: ssaoDepthFBO and ssaoFBO[] at the screen's size over TILE_SSAO_DIVISOR (idRenderBackend::TileSSAOPrepass)
     static bool EnsureTileSSAOTargets();
     // postFBO[]: the finished frame between its effects (idRenderBackend::SetupPostChain), both for two of them or more
     static bool EnsurePostTargets( bool both );

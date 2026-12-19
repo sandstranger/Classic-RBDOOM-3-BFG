@@ -147,6 +147,8 @@ int BitsForFormat( textureFormat_t format )
 			return 32;
 		case FMT_R8:
 			return 4;
+		case FMT_RG8:
+			return 16;
 		//SP End
 		default:
 			assert( 0 );
@@ -201,6 +203,10 @@ ID_INLINE void idImage::DeriveOpts()
 
 			case TD_R32F:
 				opts.format = FMT_R32F;
+				break;
+
+			case TD_RG8:
+				opts.format = FMT_RG8;
 				break;
 
 			//SP Begin

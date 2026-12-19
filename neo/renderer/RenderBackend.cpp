@@ -12468,6 +12468,16 @@ void idRenderBackend::MotionBlur()
 	if( chained )
 	{
 		color = globalImages->postImage[postChain.source];
+		// a multisampled scene target: its depth is a renderbuffer, blitted into _currentDepth now the view is drawn
+		if( !viewDepthReady )
+		{
+			const idScreenRect& viewport = viewDef->viewport;
+			viewDepthReady = Framebuffer::CopySceneDepth( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+			if( !viewDepthReady )
+			{
+				return;
+			}
+		}
 	}
 	else
 	{
@@ -12868,8 +12878,13 @@ draws into the back buffer, which begins from nothing. The first image is the sc
 of such a frame draw into _post0, with _currentDepth for the motion blur (hdrFBO, as with HDR, see
 UseSceneFramebuffer); with HDR it is what the tonemap draws.
 
-A frame that doesn't fit - guis under the 3D view, a second 3D view, a viewport smaller than the screen, a multisampled
-window without HDR - takes the copies.
+MSAA without HDR is the chain's too: the window has no samples on Android (sdl_glimp), the scene target has them
+(_post0 with EXT_multisampled_render_to_texture, Framebuffer::EnsureSceneTargets), and a frame without an effect goes
+into the window in one draw (FinishPostChain): resolved on the tile, written out and read once, where a multisampled
+window under ANGLE with Swappy's EGL fence stored every sample of colour and depth each frame.
+
+A frame that doesn't fit - guis under the 3D view, a second 3D view, a viewport smaller than the screen - takes the
+copies (and draws its 3D view into the window without samples).
 
 ================================================================================================
 */
@@ -12887,9 +12902,10 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	const bool motionBlur = r_motionBlur.GetInteger() > 0;
 	const bool smaa = r_antiAliasing.GetInteger() == ANTI_ALIASING_SMAA_1X;
 	const bool filmic = r_useFilmicPostProcessEffects.GetBool();
-	if( !r_postEffectTargets.GetBool() || ( !motionBlur && !smaa && !filmic ) || rs_enable.GetInteger() != 0 || r_skipRender.GetBool()
-			|| r_ssaoDebug.GetInteger() > 0 || r_ssgiDebug.GetInteger() > 0
-			|| ( !r_useHDR.GetBool() && glConfig.multisamples > 1 ) )
+	// MSAA without HDR: the samples are the scene target's, the chain takes the frame into the window with no effect too
+	const bool msaaScene = !r_useHDR.GetBool() && glConfig.multisamples > 1;
+	if( !r_postEffectTargets.GetBool() || ( !motionBlur && !smaa && !filmic && !msaaScene ) || rs_enable.GetInteger() != 0 || r_skipRender.GetBool()
+			|| r_ssaoDebug.GetInteger() > 0 || r_ssgiDebug.GetInteger() > 0 )
 	{
 		return;
 	}
@@ -12957,7 +12973,8 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	const bool sceneLDR = !hdr;
 	// (HDR with the filmic effects alone: no effect has a pass, the tonemap draws the back buffer; _post0 for the
 	// filmic effects' own pass after a tonemap that has to keep its glare)
-	if( ( postChain.remaining == 0 && filmicHost != POST_FILMIC_TONEMAP ) || !Framebuffer::EnsurePostTargets( postChain.remaining > 1 )
+	if( ( postChain.remaining == 0 && filmicHost != POST_FILMIC_TONEMAP && !( sceneLDR && msaaScene ) )
+			|| !Framebuffer::EnsurePostTargets( postChain.remaining > 1 )
 			|| ( sceneLDR && !Framebuffer::EnsureSceneTargets( true ) ) )
 	{
 		return;

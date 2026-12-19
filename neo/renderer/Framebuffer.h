@@ -266,6 +266,8 @@ public:
 #if defined(ANDROID)
     // the depth of a view drawn into the back buffer (no HDR) into _currentDepth, for the motion blur
     static bool CopyBackBufferDepth( int x, int y, int width, int height );
+    // the depth of a view drawn into the multisampled scene target into _currentDepth, for the motion blur without HDR
+    static bool CopySceneDepth( int x, int y, int width, int height );
     // the framebuffer a copy reads is the HDR scene, sRGB encoded (_currentRenderHDR in SRGB8_ALPHA8): its copies are
     // SRGB8_ALPHA8 too (idImage::CopyFramebufferLegacy)
     static bool SceneReadIsSRGB();

@@ -195,8 +195,18 @@ bool GLimp_Init( glimpParms_t parms )
 
 	SDL_GL_SetAttribute(SDL_GL_STEREO, parms.stereo ? 1 : 0);
 
+#if defined(ANDROID)
+	// Never a multisampled window on Android: r_antiAliasing's MSAA is the scene target's, its samples on the tile
+	// (EXT_multisampled_render_to_texture, Framebuffer::EnsureSceneTargets), with or without HDR, and one draw takes
+	// the frame into the window (idRenderBackend::FinishPostChain). A multisampled window under ANGLE, with Swappy's EGL
+	// fence before every swap, could not resolve inside its render pass: every sample of colour and depth was stored
+	// each frame (glConfig.multisamples keeps the samples asked for, the scene target's)
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+#else
 	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, parms.multiSamples ? 1 : 0);
 	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, parms.multiSamples);
+#endif
 
 	SDL_GL_SetAttribute(SDL_GL_ACCELERATED_VISUAL, 1);
 #ifndef ANDROID
@@ -608,8 +618,14 @@ bool GLimp_SetScreenParms( glimpParms_t parms )
 	// Note: the following stuff would also work with SDL1.2
 	SDL_GL_SetAttribute( SDL_GL_STEREO, parms.stereo ? 1 : 0 );
 	
+#if defined(ANDROID)
+	// (the window has no samples, see GLimp_Init)
+	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLEBUFFERS, 0 );
+	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLESAMPLES, 0 );
+#else
 	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLEBUFFERS, parms.multiSamples ? 1 : 0 );
 	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLESAMPLES, parms.multiSamples );
+#endif
 
 #ifndef ANDROID
 	glConfig.isFullscreen = parms.fullScreen;

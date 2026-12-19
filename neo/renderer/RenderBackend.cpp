@@ -11720,14 +11720,14 @@ the whole scene at full size, six passes of hierarchical depth, the occlusion an
 composite into the scene after the lights, which ended the scene's render pass and made the tile GPU write the
 scene out and read it back in. This one is made for tiles:
 
-- before anything of the frame is in a tile, the cleared back buffer included (ExecuteBackEndCommands): a depth pass at a quarter of the
+- before anything of the frame is in a tile, the cleared back buffer included (ExecuteBackEndCommands): a depth pass at half the
   screen's size a side (TILE_SSAO_DIVISOR) into a depth texture of its own (FillDepthBufferFast, the alpha tested holes of the perforated surfaces
   included), then the occlusion (EngineShaders_GL.h: SAO with eight taps on a spiral, the normal from the depth),
   a horizontal and a vertical blur that stops at depth edges, all at that size;
 - in the view's render pass, after the lights: one full screen draw multiplies the scene by the occlusion, read
   filtered. It reads a texture made before the pass, it ends nothing.
 
-No normals pass, no hierarchical depth, no target of the scene read; the scene keeps its MSAA. A sixteenth of the
+No normals pass, no hierarchical depth, no target of the scene read; the scene keeps its MSAA. A quarter of the
 pixels for the depth pass, the occlusion and the blurs.
 
 ================================================================================================

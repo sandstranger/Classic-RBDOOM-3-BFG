@@ -183,7 +183,12 @@ static void R_HDR_RGBA16FImage_ResNative( idImage* image )
 #ifndef ANDROID
 	image->GenerateImage(NULL, renderSystem->GetWidth(), renderSystem->GetHeight(), TF_NEAREST, TR_CLAMP, TD_RGBA16F);// , msaaSamples );
 #else
-	image->GenerateImage(NULL, renderSystem->GetWidth(), renderSystem->GetHeight(), TF_NEAREST, TR_CLAMP, TD_LOOKUP_TABLE_RGBA);// , msaaSamples );
+	// Android: 32 bits a pixel, not RGBA16F. The scene's colours are linear with HDR (USE_LINEAR_RGB), and linear values
+	// in RGBA8 lost the darks: the first step above black was 1/255, a twentieth of the screen's range after the
+	// tonemap's gamma, the exposure made it more (70 distinct levels on the stand without auto exposure, 126 with it,
+	// against 256 without HDR). SRGB8_ALPHA8 keeps the same linear values sRGB encoded: written, blended and sampled
+	// linear (the GPU converts, at no cost on the tile GPUs), the first step 1/3300, the same size and bandwidth
+	image->GenerateImage(NULL, renderSystem->GetWidth(), renderSystem->GetHeight(), TF_NEAREST, TR_CLAMP, TD_SRGBA8);// , msaaSamples );
 #endif
 }
 

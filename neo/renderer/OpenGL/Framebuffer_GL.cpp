@@ -2218,6 +2218,19 @@ void Framebuffer::EndSceneRead()
 	glBindFramebuffer( GL_READ_FRAMEBUFFER, globalFramebuffers.hdrFBO->GetFramebuffer() );
 }
 
+#if defined(ANDROID)
+// The read framebuffer of a copy is the bound one, hdrResolveFBO while BeginSceneRead holds (the same texture): the
+// HDR scene when hdrFBO is bound with _currentRenderHDR, which is SRGB8_ALPHA8 (R_HDR_RGBA16FImage_ResNative); without
+// HDR hdrFBO holds _post0 (RGBA8)
+bool Framebuffer::SceneReadIsSRGB()
+{
+	const Framebuffer* hdr = globalFramebuffers.hdrFBO;
+	const idImage* scene = globalImages->currentRenderHDRImage;
+	return hdr != nullptr && hdr->IsBound() && scene != nullptr && scene->IsLoaded() && hdr->GetColorAttachment( 0 ) == scene->texnum
+		   && scene->GetOpts().format == FMT_SRGBA8;
+}
+#endif
+
 void Framebuffer::AddColorBuffer(int format, int index, int multiSamples)
 {
     if (index < 0 || index >= MAX_COLOR_ATTACHMENTS)

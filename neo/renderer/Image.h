@@ -105,6 +105,7 @@ enum textureFormat_t
 	//SP End
 	// RB end
 	FMT_RG8,			// 16 bpp: two channel render targets as they are (no luminance swizzle), the SMAA edges
+	FMT_SRGBA8,			// 32 bpp: RGBA8 with sRGB encoded colour (SRGB8_ALPHA8): linear values kept with the precision of the darks
 };
 
 int BitsForFormat( textureFormat_t format );
@@ -234,6 +235,7 @@ typedef enum
 	//SP End
 	TD_SHADOW_ATLAS,		// single layer 2D depth array that holds the shadow maps of all lights of a frame
 	TD_RG8,					// two channel render target, FMT_RG8
+	TD_SRGBA8,				// render target of linear colour stored sRGB encoded, FMT_SRGBA8 (the HDR scene of Android)
 } textureUsage_t;
 
 typedef enum

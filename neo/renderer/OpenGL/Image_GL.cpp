@@ -585,7 +585,14 @@ void idImage::CopyFramebufferLegacy(int x, int y, int imageWidth, int imageHeigh
             return;
     }
 
-    const textureFormat_t desiredFormat = FMT_RGBA8;
+    // the copy as the framebuffer it reads is encoded: GLES 3.0 refuses glCopyTex*Image between an sRGB and a linear
+    // format, and a copy of the HDR scene (SRGB8_ALPHA8, linear values) is sampled as the linear values it holds
+#if defined(ANDROID)
+    const bool srgbSource = Framebuffer::SceneReadIsSRGB();
+#else
+    const bool srgbSource = false;
+#endif
+    const textureFormat_t desiredFormat = srgbSource ? FMT_SRGBA8 : FMT_RGBA8;
     bool needRecreate = (texnum == TEXTURE_NOT_LOADED) ||
                         (opts.width != imageWidth) ||
                         (opts.height != imageHeight) ||
@@ -601,7 +608,7 @@ void idImage::CopyFramebufferLegacy(int x, int y, int imageWidth, int imageHeigh
         opts.format = desiredFormat;
 
         R_DirectBindTexture(target, texnum);
-        glCopyTexImage2D(target, 0, GL_RGBA8, x, y, imageWidth, imageHeight, 0);
+        glCopyTexImage2D(target, 0, srgbSource ? GL_SRGB8_ALPHA8 : GL_RGBA8, x, y, imageWidth, imageHeight, 0);
         glTexParameterf(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameterf(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameterf(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -2281,6 +2288,13 @@ void idImage::AllocImage() {
             // red and green as they are: the swizzle below is FMT_L8A8's alone
             internalFormat = GL_RG8;
             dataFormat = GL_RG;
+            dataType = GL_UNSIGNED_BYTE;
+            break;
+        case FMT_SRGBA8:
+            // linear colour stored sRGB encoded: written, blended and sampled as linear values (GLES converts at
+            // every one of them), the alpha as it is
+            internalFormat = GL_SRGB8_ALPHA8;
+            dataFormat = GL_RGBA;
             dataType = GL_UNSIGNED_BYTE;
             break;
         case FMT_R32F:

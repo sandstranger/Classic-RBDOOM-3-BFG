@@ -100,7 +100,11 @@ static idCVar r_renderTargetIdleFrames( "r_renderTargetIdleFrames", "600", CVAR_
 // were blocks of a hand's width on the floor next to the light, and the polygon offset the casters needed at that size
 // detached the shadows from what cast them. 256 at the least now, 512 for a light that fills the screen; the atlas
 // still halves the least important lights' tiles down to SHADOW_ATLAS_MIN_TILE when a frame has too many.
-const int shadowMapResolutions[MAX_SHADOWMAP_RESOLUTIONS] = { 1024, 512, 512, 256, 256 };
+// The LOD of a light (R_AddSingleLight) is ( 1 - projected radius * 0.4 ) * 5: 3 for a light of more than half the
+// screen's radius up to the whole screen, 4 below, 1 for one at the eye; LOD 2 is never reached at 0.4. LOD 3 was 256
+// as well, so no light that fills the screen got its 512: a beam's shadow on a wall next to the eye was a smudge
+// 50 pixels wide or nothing (caverns1 on the stand), sharp with stencil shadows.
+const int shadowMapResolutions[MAX_SHADOWMAP_RESOLUTIONS] = { 1024, 512, 512, 512, 256 };
 
 idList<Framebuffer*> Framebuffer::framebuffers;
 RenderTargetPool Framebuffer::renderTargetPool;

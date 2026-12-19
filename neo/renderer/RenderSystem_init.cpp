@@ -2462,6 +2462,9 @@ idRenderSystemLocal::Init
 #if defined(ANDROID) && !defined(USE_VULKAN)
 static idCVar r_shadowMapDepth16Defaulted( "r_shadowMapDepth16Defaulted", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
 	"set once r_shadowMapDepth16 has been turned on, its default since the configs saved it as 0" );
+extern idCVar r_shadowCacheSize;
+static idCVar r_shadowCacheSizeDefaulted( "r_shadowCacheSizeDefaulted", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+	"set once r_shadowCacheSize went from the old default 2048 to 4096, the configs saved 2048" );
 #endif
 
 void idRenderSystemLocal::Init()
@@ -2473,6 +2476,16 @@ void idRenderSystemLocal::Init()
 	{
 		r_shadowMapDepth16.SetBool( true );
 		r_shadowMapDepth16Defaulted.SetBool( true );
+	}
+	// the same for the shadow cache: a config saved the old default 2048, too small for the 512 texel sides of the
+	// lights that fill the screen (see r_shadowCacheSize); a size of the player's own is kept
+	if( !r_shadowCacheSizeDefaulted.GetBool() )
+	{
+		if( r_shadowCacheSize.GetInteger() == 2048 )
+		{
+			r_shadowCacheSize.SetInteger( 4096 );
+		}
+		r_shadowCacheSizeDefaulted.SetBool( true );
 	}
 #endif
 

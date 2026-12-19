@@ -6169,7 +6169,10 @@ const idRenderBackend::shadowAtlasLight_t* idRenderBackend::FindShadowAtlasLight
 }
 
 #if defined(ANDROID)
-idCVar r_shadowCacheSize( "r_shadowCacheSize", "2048", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "GLES: size of the depth atlas that keeps the shadow maps of the static casters of stationary lights between frames: a light without moving casters renders no shadow map at all, one with moving casters copies its cached depth and draws only those. 0 renders all casters every frame", 0, 8192 );
+// 4096: an entry keeps all six sides of a point light at its LOD size, 512 for a light that fills the screen
+// (shadowMapResolutions): 2048 held two such lights, the others drew their static casters every frame again (stand:
+// 62 caster draws a frame against 16 with 4096). 32 MB with 16 bit depth
+idCVar r_shadowCacheSize( "r_shadowCacheSize", "4096", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "GLES: size of the depth atlas that keeps the shadow maps of the static casters of stationary lights between frames: a light without moving casters renders no shadow map at all, one with moving casters copies its cached depth and draws only those. 0 renders all casters every frame", 0, 8192 );
 idCVar r_showShadowCache( "r_showShadowCache", "0", CVAR_RENDERER | CVAR_BOOL, "print every frame what the shadow cache and the shadow atlas did" );
 idCVar r_shadowMapReceiverSides( "r_shadowMapReceiverSides", "1", CVAR_RENDERER | CVAR_BOOL, "a point light draws only the sides of its frame shadow map a visible lit surface is in: no pixel reads the others (its shadow cache entry keeps all of them)" );
 idCVar r_shadowCacheRebuildFrames( "r_shadowCacheRebuildFrames", "30", CVAR_RENDERER | CVAR_INTEGER, "frames in a row a light draws static casters its shadow cache entry misses on top of it, before the entry is drawn again with them", 0, 10000 );

@@ -1296,7 +1296,10 @@ void Framebuffer::UpdateOptionalTargets()
 	const bool ssao = false;
 	const bool ssgi = false;
 	const bool motionBlur = r_motionBlur.GetInteger() > 0;
-	const bool postEffects = motionBlur || r_antiAliasing.GetInteger() == ANTI_ALIASING_SMAA_1X || r_useFilmicPostProcessEffects.GetBool();
+	// (MSAA without HDR is the post chain's too: its scene is _post0 with the samples, idRenderBackend::SetupPostChain;
+	// released here every frame, its texture and multisampled depth were made again each frame)
+	const bool postEffects = motionBlur || r_antiAliasing.GetInteger() == ANTI_ALIASING_SMAA_1X || r_useFilmicPostProcessEffects.GetBool()
+			|| ( !r_useHDR.GetBool() && glConfig.multisamples > 1 );
 	const int idleFrames = r_renderTargetIdleFrames.GetInteger();
 
 	// a new depth format for the shadow maps: the next use allocates them with it

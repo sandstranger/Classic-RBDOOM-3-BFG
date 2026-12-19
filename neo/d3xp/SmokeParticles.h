@@ -92,7 +92,7 @@ private:
 	int							renderEntityHandle;		// handle to static renderer model
 	
 #ifdef ANDROID
-	static const int			MAX_SMOKE_PARTICLES = 6666; // 10000 / 1.5f
+	static const int			MAX_SMOKE_PARTICLES = 5714; // 10000 / 1.75f
 #else
 	static const int			MAX_SMOKE_PARTICLES = 10000;
 #endif

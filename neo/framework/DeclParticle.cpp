@@ -276,7 +276,7 @@ idParticleStage* idDeclParticle::ParseParticleStage( idLexer& src )
 		{
 			stage->totalParticles = src.ParseInt();
 #ifdef ANDROID
-			stage->totalParticles = idMath::Ftoi(stage->totalParticles * 0.67f);
+			stage->totalParticles = idMath::Ftoi(stage->totalParticles / 1.75f);
 #endif
 			continue;
 		}
@@ -705,7 +705,7 @@ bool idDeclParticle::LoadBinary( idFile* file, unsigned int checksum )
 		file->ReadBig( s->totalParticles );
 #else
 		file->ReadBig(s->totalParticles);
-		s->totalParticles = idMath::Ftoi(s->totalParticles * 0.67f);
+		s->totalParticles = idMath::Ftoi(s->totalParticles / 1.75f);
 #endif
 		file->ReadFloat( s->cycles );
 		file->ReadBig( s->cycleMsec );
@@ -1140,7 +1140,7 @@ void idParticleStage::Default()
 	material = declManager->FindMaterial( "_default" );
 	totalParticles = 100;
 #ifdef ANDROID
-	totalParticles = idMath::Ftoi(totalParticles * 0.67f);
+	totalParticles = idMath::Ftoi(totalParticles / 1.75f);
 #endif
 	spawnBunching = 1.0f;
 	particleLife = 1.5f;

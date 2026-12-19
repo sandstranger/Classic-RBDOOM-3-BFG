@@ -96,17 +96,21 @@ void main( PS_IN fragment, out PS_OUT result ) {
 	float2 texCoord = prevTexCoord; //fragment.texcoord0;
 	float2 delta = ( fragment.texcoord0 - prevTexCoord );
 
-	float3 sum = float3( 0.0 );
-	float goodSamples = 0.0;
+	// the samples along the line, their step out of the loop (no division a sample); the sum in half: the view's colour
+	half3 sum = half3( 0.0 );
+	half goodSamples = 0.0;
 	float samples = rpOverbright.x;
-
+	float2 sampleStep = delta / max( samples - 1.0, 1.0 );
+	float2 pos = fragment.texcoord0 - delta * 0.5;
 	for ( float i = 0.0 ; i < samples ; i = i + 1.0 ) {
-		float2 pos = fragment.texcoord0 + delta * ( ( i / ( samples - 1.0 ) ) - 0.5 );
-		float4 color = tex2D( samp0, pos );
+		half4 color = tex2D( samp0, pos );
+		pos += sampleStep;
+
 		// only take the values that are not part of the weapon
 		sum += color.xyz * color.w;
 		goodSamples += color.w;
 	}
+
 	// every sample on the weapon: the pixel as it is
 	result.color = PostOutput( float4( goodSamples > 0.0 ? sum / goodSamples : viewColor.xyz, 1.0 ), fragment.position );
 }

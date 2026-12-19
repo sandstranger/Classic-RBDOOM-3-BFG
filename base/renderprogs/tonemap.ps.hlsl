@@ -64,13 +64,14 @@ float3 Uncharted2Tonemap( float3 x )
 }
 
 // https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/
-float3 ACESFilm( float3 x )
+// half: the colour of an RGBA8 scene, its curve's result 0..1 (mediump on a phone: twice the ALU rate, half the registers)
+half3 ACESFilm( half3 x )
 {
-    float a = 2.51;
-    float b = 0.03;
-    float c = 2.43;
-    float d = 0.59;
-    float e = 0.14;
+    const half a = 2.51;
+    const half b = 0.03;
+    const half c = 2.43;
+    const half d = 0.59;
+    const half e = 0.14;
     return saturate( ( x * ( a * x + b ) ) / ( x * ( c * x + d ) + e ) );
 }
 
@@ -83,10 +84,11 @@ void main( PS_IN fragment, out PS_OUT result )
 	tCoords *= float2( 4.0, 4.0 );
 #endif
 	
-	float4 color = tex2D( samp0, tCoords );
+	// the colour math in half (the coordinates stay float): every pixel of the screen goes through it
+	half4 color = tex2D( samp0, tCoords );
 	
 	// get the luminance of the current pixel
-	float Y = dot( LUMINANCE_SRGB, color );
+	half Y = dot( LUMINANCE_SRGB, color );
 
 	const float hdrGamma = 2.2;
 	float gamma = hdrGamma;
@@ -150,7 +152,7 @@ void main( PS_IN fragment, out PS_OUT result )
 	
 	// exp2(log2(x)) is an identity for positive x; keep exposure linear
 	// and avoid two transcendental operations in this full-screen pass.
-	float3 exposedColor = linearExposure * color.rgb;
+	half3 exposedColor = half( linearExposure ) * color.rgb;
 	
 	color.rgb = ACESFilm( exposedColor );
 	
@@ -202,10 +204,7 @@ void main( PS_IN fragment, out PS_OUT result )
 	// convert from linear RGB to sRGB
 
 	//float hdrGamma = 2.2;
-	gamma = 1.0 / hdrGamma;
-	color.r = pow( color.r, gamma );
-	color.g = pow( color.g, gamma );
-	color.b = pow( color.b, gamma );
+	color.rgb = pow( color.rgb, half3( 1.0 / hdrGamma ) );
 #endif
 	
 #if defined( FILMIC_OUTPUT )

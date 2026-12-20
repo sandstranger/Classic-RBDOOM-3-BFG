@@ -957,6 +957,7 @@ void idImageManager::CreateIntrinsicImages()
 	shadowImage[4] = ( this->*RenderTargetFromFunction )( va( "_shadowMapArray4_%i", shadowMapResolutions[4] ), R_CreateShadowMapImage_Res4 );
 	shadowAtlasImage = ( this->*RenderTargetFromFunction )( "_shadowAtlas", R_CreateShadowAtlasImage );
 	shadowCacheImage = ( this->*RenderTargetFromFunction )( "_shadowCache", R_CreateShadowAtlasImage );
+	shadowCacheScratchImage = ( this->*RenderTargetFromFunction )( "_shadowCacheScratch", R_CreateShadowAtlasImage );
 	for( int i = 0; i < MAX_SHADOW_ATLAS_PAGES - 1; i++ )
 	{
 		shadowAtlasPageImages[i] = ( this->*RenderTargetFromFunction )( va( "_shadowAtlas%i", i + 1 ), R_CreateShadowAtlasImage );

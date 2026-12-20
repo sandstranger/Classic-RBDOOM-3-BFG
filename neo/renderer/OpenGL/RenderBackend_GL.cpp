@@ -1044,6 +1044,10 @@ static void R_MDI_FlushBeforeCall()
 
 #include "MultiDrawFlush_GL.inc"
 
+// r_passTrace: the render passes a tiler runs for a frame, counted on the phone (after the flush wrappers: its hooks
+// go under them)
+#include "PassTrace_GL.inc"
+
 /*
 =============
 R_MDI_Queue
@@ -3642,6 +3646,8 @@ void idRenderBackend::GL_BlockingSwapBuffers()
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	// the frame's queued draws before the swap, which is no GL call
 	R_MDI_EndFrame();
+	// r_passTrace: the frame's render passes counted, its hooks in or out with the cvar
+	R_PassTrace_EndFrame();
 #endif
 	// the frame's fence before the swap, which flushes it (GL_StartFrame)
 	if( gEnableGLSynchronization && glConfig.syncAvailable )

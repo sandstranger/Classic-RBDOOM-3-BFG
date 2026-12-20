@@ -254,6 +254,7 @@ public:
     static bool EnsureShadowMapTargets( int lod );		// shadowFBO[lod], the per light shadow maps
     static bool EnsureShadowAtlasTarget( int size, int page = 0 );	// shadowAtlasFBO, shadowAtlasPageFBO[page - 1]
     static bool EnsureShadowCacheTarget( int size );	// shadowCacheFBO
+    static bool EnsureShadowCacheScratchTarget( int size );	// shadowCacheScratchFBO (released with the cache)
     static void ReleaseShadowCacheTarget();
 
     // once per frame after the back end: frees the targets of features that are off
@@ -382,6 +383,7 @@ struct globalFramebuffers_t
     Framebuffer* shadowAtlasFBO;
     Framebuffer* shadowAtlasPageFBO[MAX_SHADOW_ATLAS_PAGES - 1];	// the frame atlas's further pages, see ShadowAtlasPass
     Framebuffer* shadowCacheFBO;		// the static casters of stationary lights, see ShadowAtlasPass
+    Framebuffer* shadowCacheScratchFBO;	// the cache's tiles drawn again, copied into the cache from it
     Framebuffer* hdrFBO;
     Framebuffer* hdrResolveFBO;		// the color of hdrFBO single sampled, for reads when hdrFBO is multisampled (Android)
 #if defined(USE_HDR_MSAA)

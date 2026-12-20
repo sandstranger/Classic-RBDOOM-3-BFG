@@ -6178,6 +6178,9 @@ idCVar r_shadowCacheSize( "r_shadowCacheSize", "4096", CVAR_RENDERER | CVAR_ARCH
 idCVar r_showShadowCache( "r_showShadowCache", "0", CVAR_RENDERER | CVAR_BOOL, "print every frame what the shadow cache and the shadow atlas did" );
 idCVar r_shadowMapReceiverSides( "r_shadowMapReceiverSides", "1", CVAR_RENDERER | CVAR_BOOL, "a point light draws only the sides of its frame shadow map a visible lit surface is in: no pixel reads the others (its shadow cache entry keeps all of them)" );
 idCVar r_shadowCacheRebuildFrames( "r_shadowCacheRebuildFrames", "30", CVAR_RENDERER | CVAR_INTEGER, "frames in a row a light draws static casters its shadow cache entry misses on top of it, before the entry is drawn again with them", 0, 10000 );
+idCVar r_shadowCacheScratch( "r_shadowCacheScratch", "1", CVAR_RENDERER | CVAR_BOOL, "GLES: the shadow cache's entries that are drawn again go into a scratch atlas cleared whole and are copied into the cache (glCopyImageSubData); 0: drawn in a render pass over the cache, which loads the whole cache into the tiles" );
+// the scratch atlas: what the sides drawn again in a frame need, at most this (a 1024 tile on its own above it)
+static const int SHADOW_CACHE_SCRATCH_MAX = 2048;
 
 /*
 ==============================================================================================
@@ -6202,6 +6205,11 @@ Every frame, for every shadowed light:
 A moving character only makes the lights it is near render it, the static world of those lights
 comes from the cache; lights it doesn't reach aren't touched. Parallel lights follow the camera
 with their cascades and are never cached.
+
+An entry drawn again is drawn into the scratch atlas (_shadowCacheScratch, cleared whole) and copied
+into its blocks of the cache with glCopyImageSubData: a render pass over the cache itself would load
+the whole cache into the tiles of a tile based GPU to keep the other entries, and write it all out
+again, for the few tiles drawn (r_shadowCacheScratch 0 does that).
 
 The tiles are allocated with a buddy allocator of power of two squares, the least recently used
 entries make room. An entry used by a view of this frame is never evicted or rebuilt in the same
@@ -6365,13 +6373,16 @@ idRenderBackend::shadowCacheEntry_t* idRenderBackend::ShadowCacheAlloc( int gene
 		return NULL;
 	}
 
+	// Not an entry of this frame or the one before: the lights of a view that the cache cannot hold all would
+	// evict each other every frame, each drawing its static casters into the cache again every frame (more work
+	// than not caching them). The lights left out render all their casters in the frame atlas.
 	auto evictOne = [this]() -> bool
 	{
 		shadowCacheEntry_t* oldest = NULL;
 		for( int i = 0; i < MAX_SHADOW_CACHE_ENTRIES; i++ )
 		{
 			shadowCacheEntry_t& entry = shadowCacheEntries[i];
-			if( entry.generation != 0 && entry.lastUsedFrame != shadowCacheFrame && ( oldest == NULL || entry.lastUsedFrame < oldest->lastUsedFrame ) )
+			if( entry.generation != 0 && entry.lastUsedFrame + 1 < shadowCacheFrame && ( oldest == NULL || entry.lastUsedFrame < oldest->lastUsedFrame ) )
 			{
 				oldest = &entry;
 			}
@@ -7155,9 +7166,20 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		const uint64 cacheStart = Sys_Microseconds();
 		renderLog.OpenBlock( "RB_ShadowCacheUpdate" );
 
-		// the other entries stay, the render pass loads the cache
-		globalFramebuffers.shadowCacheFBO->Bind();
-
+		// The sides drawn again go into the scratch atlas, cleared whole, and are copied into the cache from it
+		// (glCopyImageSubData, a transfer of their tiles alone): a render pass over the cache itself would load the
+		// whole cache into the tiles (its other entries stay) and write all of it out again, for the few tiles drawn.
+		// Rounds of what the scratch holds, the largest sides first on rows (power of two squares).
+		struct rebuildSide_t
+		{
+			int		request;
+			int		side;
+			int		tileSize;
+			int		x, y;
+		};
+		idStaticList<rebuildSide_t, MAX_SHADOW_ATLAS_LIGHTS * 6> rebuildSides;
+		int largestTile = 0;
+		int64 rebuildArea = 0;
 		for( int i = 0; i < numRequests; i++ )
 		{
 			const atlasRequest_t& request = requests[i];
@@ -7165,32 +7187,139 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 			{
 				continue;
 			}
-			shadowCacheEntry_t& entry = shadowCacheEntries[request.cacheEntry];
-			const viewLight_t* vLight = request.vLight;
-			viewDef = request.view;
-
-			const int innerSize = entry.tileSize - SHADOW_ATLAS_TILE_BORDER * 2;
+			const shadowCacheEntry_t& entry = shadowCacheEntries[request.cacheEntry];
 			for( int s = 0; s < entry.numSides; s++ )
 			{
-				const int side = vLight->pointLight ? s : -1;
+				rebuildSides.Append( { i, s, entry.tileSize, 0, 0 } );
+				largestTile = Max( largestTile, entry.tileSize );
+				rebuildArea += ( int64 )entry.tileSize * entry.tileSize;
+			}
+		}
+		std::sort( rebuildSides.Ptr(), rebuildSides.Ptr() + rebuildSides.Num(),
+				   []( const rebuildSide_t& a, const rebuildSide_t& b ) { return a.tileSize > b.tileSize; } );
+		// what this frame's sides need, never below what the scratch has (no new storage for a smaller one)
+		int scratchSize = largestTile;
+		while( scratchSize < SHADOW_CACHE_SCRATCH_MAX && ( int64 )scratchSize * scratchSize < rebuildArea )
+		{
+			scratchSize *= 2;
+		}
+		scratchSize = Min( Max( scratchSize, globalImages->shadowCacheScratchImage->IsLoaded() ? globalImages->shadowCacheScratchImage->GetUploadWidth() : 0 ),
+						   Max( SHADOW_CACHE_SCRATCH_MAX, largestTile ) );
+		const bool scratch = r_shadowCacheScratch.GetBool() && rebuildSides.Num() > 0 && largestTile <= scratchSize
+							 && Framebuffer::EnsureShadowCacheScratchTarget( scratchSize );
+		if( scratch )
+		{
+			for( int first = 0; first < rebuildSides.Num(); )
+			{
+				// the sides of this round on rows
+				int end = first;
+				int x = 0, y = 0, rowHeight = 0;
+				for( ; end < rebuildSides.Num(); end++ )
+				{
+					rebuildSide_t& side = rebuildSides[end];
+					if( x + side.tileSize > scratchSize )
+					{
+						x = 0;
+						y += rowHeight;
+						rowHeight = 0;
+					}
+					if( y + side.tileSize > scratchSize )
+					{
+						break;
+					}
+					side.x = x;
+					side.y = y;
+					x += side.tileSize;
+					rowHeight = Max( rowHeight, side.tileSize );
+				}
 
-				// the whole tile with its guard border, depth writes on for the clear
+				// nothing of it is loaded: cleared whole, the guard borders keep the cleared depth
+				globalFramebuffers.shadowCacheScratchFBO->Bind();
+				const GLenum depthAttachment[] = { GL_DEPTH_ATTACHMENT };
+				globalFramebuffers.shadowCacheScratchFBO->InvalidateAttachments( depthAttachment, 1 );
 				GL_State( GLS_DEFAULT );
-				GL_ViewportAndScissor( entry.blockX[s], entry.blockY[s], entry.tileSize, entry.tileSize );
+				GL_ViewportAndScissor( 0, 0, scratchSize, scratchSize );
 				glClear( GL_DEPTH_BUFFER_BIT );
 
-				BeginShadowMapSide();
-				idRenderMatrix lightViewRenderMatrix;
-				idRenderMatrix lightProjectionRenderMatrix;
-				SetupShadowMapMatrices( vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix );
-				GL_ViewportAndScissor( entry.blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry.blockY[s] + SHADOW_ATLAS_TILE_BORDER, innerSize, innerSize );
-				const shadowTile_t tile = { entry.blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry.blockY[s] + SHADOW_ATLAS_TILE_BORDER, innerSize, shadowCacheSize };
-				DrawShadowMapCasters( vLight->globalShadows, vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix, SHADOW_CASTERS_STATIC, NULL, &tile );
+				for( int i = first; i < end; i++ )
+				{
+					const rebuildSide_t& rebuild = rebuildSides[i];
+					const atlasRequest_t& request = requests[rebuild.request];
+					const viewLight_t* vLight = request.vLight;
+					viewDef = request.view;
+					const int innerSize = rebuild.tileSize - SHADOW_ATLAS_TILE_BORDER * 2;
+					const int side = vLight->pointLight ? rebuild.side : -1;
+
+					BeginShadowMapSide();
+					idRenderMatrix lightViewRenderMatrix;
+					idRenderMatrix lightProjectionRenderMatrix;
+					SetupShadowMapMatrices( vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix );
+					GL_ViewportAndScissor( rebuild.x + SHADOW_ATLAS_TILE_BORDER, rebuild.y + SHADOW_ATLAS_TILE_BORDER, innerSize, innerSize );
+					const shadowTile_t tile = { rebuild.x + SHADOW_ATLAS_TILE_BORDER, rebuild.y + SHADOW_ATLAS_TILE_BORDER, innerSize, scratchSize };
+					DrawShadowMapCasters( vLight->globalShadows, vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix, SHADOW_CASTERS_STATIC, NULL, &tile );
+				}
+				// the casters of the round, an instanced draw per geometry
+				DrawTileCasters( scratchSize );
+
+				// the tiles with their borders into their blocks of the cache
+				for( int i = first; i < end; i++ )
+				{
+					const rebuildSide_t& rebuild = rebuildSides[i];
+					const shadowCacheEntry_t& entry = shadowCacheEntries[requests[rebuild.request].cacheEntry];
+					glCopyImageSubData( globalImages->shadowCacheScratchImage->texnum, GL_TEXTURE_2D_ARRAY, 0, rebuild.x, rebuild.y, 0,
+										globalImages->shadowCacheImage->texnum, GL_TEXTURE_2D_ARRAY, 0, entry.blockX[rebuild.side], entry.blockY[rebuild.side], 0,
+										rebuild.tileSize, rebuild.tileSize, 1 );
+				}
+				pc.c_shadowCacheScratchRounds++;
+				first = end;
 			}
-			entry.drawn = true;
+			for( int i = 0; i < numRequests; i++ )
+			{
+				if( requests[i].cacheRebuild && requests[i].cacheEntry >= 0 )
+				{
+					shadowCacheEntries[requests[i].cacheEntry].drawn = true;
+				}
+			}
 		}
-		// the casters of every entry drawn again, an instanced draw per geometry (every tile was cleared above)
-		DrawTileCasters( shadowCacheSize );
+		else
+		{
+			// the other entries stay, the render pass loads the cache
+			globalFramebuffers.shadowCacheFBO->Bind();
+
+			for( int i = 0; i < numRequests; i++ )
+			{
+				const atlasRequest_t& request = requests[i];
+				if( !request.cacheRebuild || request.cacheEntry < 0 )
+				{
+					continue;
+				}
+				shadowCacheEntry_t& entry = shadowCacheEntries[request.cacheEntry];
+				const viewLight_t* vLight = request.vLight;
+				viewDef = request.view;
+
+				const int innerSize = entry.tileSize - SHADOW_ATLAS_TILE_BORDER * 2;
+				for( int s = 0; s < entry.numSides; s++ )
+				{
+					const int side = vLight->pointLight ? s : -1;
+
+					// the whole tile with its guard border, depth writes on for the clear
+					GL_State( GLS_DEFAULT );
+					GL_ViewportAndScissor( entry.blockX[s], entry.blockY[s], entry.tileSize, entry.tileSize );
+					glClear( GL_DEPTH_BUFFER_BIT );
+
+					BeginShadowMapSide();
+					idRenderMatrix lightViewRenderMatrix;
+					idRenderMatrix lightProjectionRenderMatrix;
+					SetupShadowMapMatrices( vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix );
+					GL_ViewportAndScissor( entry.blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry.blockY[s] + SHADOW_ATLAS_TILE_BORDER, innerSize, innerSize );
+					const shadowTile_t tile = { entry.blockX[s] + SHADOW_ATLAS_TILE_BORDER, entry.blockY[s] + SHADOW_ATLAS_TILE_BORDER, innerSize, shadowCacheSize };
+					DrawShadowMapCasters( vLight->globalShadows, vLight, side, lightViewRenderMatrix, lightProjectionRenderMatrix, SHADOW_CASTERS_STATIC, NULL, &tile );
+				}
+				entry.drawn = true;
+			}
+			// the casters of every entry drawn again, an instanced draw per geometry (every tile was cleared above)
+			DrawTileCasters( shadowCacheSize );
+		}
 
 		renderLog.CloseBlock();
 		pc.shadowStaticMicroSec += ( int )( Sys_Microseconds() - cacheStart );
@@ -7430,10 +7559,11 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 #if defined(ANDROID)
 	if( r_showShadowCache.GetBool() )
 	{
-		idLib::Printf( "shadow atlas: %d lights, %d in the frame atlas (%d page%s, %d%% of %d^2 each), %d from the cache, %d copies, %d cache misses, %d invalidations, %d smaller sides, %d overflow\n",
+		idLib::Printf( "shadow atlas: %d lights, %d in the frame atlas (%d page%s, %d%% of %d^2 each), %d from the cache, %d copies, %d cache misses (%d scratch passes), %d invalidations, %d smaller sides, %d overflow\n",
 					   numRequests, numPlace, numPages, numPages == 1 ? "" : "s",
 					   ( int )( 100.0 * usedTexels / ( ( double )atlasSize * atlasSize * Max( 1, numPages ) ) ), atlasSize,
-					   pc.c_shadowCacheHits, pc.c_shadowCacheCopies, pc.c_shadowCacheMisses, pc.c_shadowCacheInvalidations, pc.c_shadowAtlasDowngrades, pc.c_shadowAtlasOverflow );
+					   pc.c_shadowCacheHits, pc.c_shadowCacheCopies, pc.c_shadowCacheMisses, pc.c_shadowCacheScratchRounds, pc.c_shadowCacheInvalidations,
+					   pc.c_shadowAtlasDowngrades, pc.c_shadowAtlasOverflow );
 	}
 #endif
 

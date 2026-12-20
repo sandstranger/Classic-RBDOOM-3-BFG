@@ -105,6 +105,7 @@ struct backEndCounters_t
 	int		c_shadowCasterDraws;	// caster draws into shadow maps
 	int		c_shadowCacheHits;		// lights sampled from the shadow cache, nothing rendered
 	int		c_shadowCacheCopies;	// lights whose cached static casters were copied under their dynamic casters
+	int		c_shadowCacheScratchRounds;	// render passes of the scratch atlas the cache's tiles drawn again went through
 	int		c_shadowCacheMisses;	// lights whose cache was built this frame
 	int		c_shadowCacheInvalidations;
 	int		c_shadowAtlasLights;

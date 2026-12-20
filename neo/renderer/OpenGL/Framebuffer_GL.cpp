@@ -64,6 +64,7 @@ the resolution never leaves storage behind and never allocates during normal fra
 	shadow mapping				_shadowAtlas -> shadowAtlasFBO					ShadowAtlasPass -> the views of a frame
 	shadow mapping				_shadowAtlas1..3 -> shadowAtlasPageFBO[]		the same, the lights the first page has no room for
 	shadow mapping				_shadowCache -> shadowCacheFBO					static casters, kept between frames
+	shadow mapping				_shadowCacheScratch -> shadowCacheScratchFBO	the cache's tiles drawn again, copied into it
 	shadow mapping				_shadowMapArray0..4 -> shadowFBO[]				lights that don't fit in the atlas
 
 _bloomRender0/1 and _ao0/1, _currentNormals and _smaaEdges are never in use at the same time and
@@ -753,6 +754,8 @@ static void R_ReleaseTargetGroup( optionalTargetGroup_t group )
 		case RTG_SHADOW_CACHE:
 			R_DetachFramebuffer( globalFramebuffers.shadowCacheFBO );
 			R_ReleaseImage( globalImages->shadowCacheImage );
+			R_DetachFramebuffer( globalFramebuffers.shadowCacheScratchFBO );
+			R_ReleaseImage( globalImages->shadowCacheScratchImage );
 			break;
 		case RTG_TILE_SSAO:
 			R_DetachFramebuffer( globalFramebuffers.ssaoDepthFBO );
@@ -1382,6 +1385,11 @@ bool Framebuffer::EnsureShadowCacheTarget( int size )
 	return R_EnsureShadowAtlasImage( globalImages->shadowCacheImage, globalFramebuffers.shadowCacheFBO, size, RTG_SHADOW_CACHE );
 }
 
+bool Framebuffer::EnsureShadowCacheScratchTarget( int size )
+{
+	return R_EnsureShadowAtlasImage( globalImages->shadowCacheScratchImage, globalFramebuffers.shadowCacheScratchFBO, size, RTG_SHADOW_CACHE );
+}
+
 void Framebuffer::ReleaseShadowCacheTarget()
 {
 	R_ReleaseTargetGroup( RTG_SHADOW_CACHE );
@@ -1561,6 +1569,11 @@ void Framebuffer::Init()
 
 	globalFramebuffers.shadowCacheFBO = new Framebuffer( "_shadowCache", shadowMapResolutions[0], shadowMapResolutions[0] );
 	globalFramebuffers.shadowCacheFBO->Bind();
+	glDrawBuffers( 1, noDrawBuffers );
+	glReadBuffer( GL_NONE );
+
+	globalFramebuffers.shadowCacheScratchFBO = new Framebuffer( "_shadowCacheScratch", shadowMapResolutions[0], shadowMapResolutions[0] );
+	globalFramebuffers.shadowCacheScratchFBO->Bind();
 	glDrawBuffers( 1, noDrawBuffers );
 	glReadBuffer( GL_NONE );
 
@@ -1932,6 +1945,7 @@ bool Framebuffer::EnsureSMAATargets() { return true; }
 bool Framebuffer::EnsureShadowMapTargets( int lod ) { return lod >= 0 && lod < MAX_SHADOWMAP_RESOLUTIONS; }
 bool Framebuffer::EnsureShadowAtlasTarget( int size, int page ) { return false; }
 bool Framebuffer::EnsureShadowCacheTarget( int size ) { return false; }
+bool Framebuffer::EnsureShadowCacheScratchTarget( int size ) { return false; }
 void Framebuffer::ReleaseShadowCacheTarget() {}
 void Framebuffer::UpdateOptionalTargets() {}
 

@@ -1,0 +1,862 @@
+/*
+==============================================================================================
+
+r_passTrace N: the render passes a tile based GPU runs for a frame's GL calls, on the phone and with any driver
+
+While it is on, the backend's GL entry points (glad's pointers, under the multi draw queue's flush wrappers when those
+are in: MultiDrawFlush_GL.inc, so a queued draw counts where it is drawn) are the tracer's, which counts what each
+pass loads into the tiles and stores from them: a pass begins with the first draw or clear after a frame buffer is
+bound; an attachment its frame buffer does not clear (whole, before any draw) and that was not invalidated since its
+last pass is loaded; the pass ends at the next bind of another frame buffer, a blit, a copy, a read back, a flush or
+the swap. That is what a tiler's driver has to do for those calls (the counting of the desktop stand's tracer); a
+driver may do worse, never better. Under ANGLE the report also has ANGLE's own counters of the frame
+(GL_AMD_performance_monitor: its render passes, attachment loads and stores, unresolves of its emulated
+multisampled render-to-texture).
+
+Every N frames one line in the log: the passes and loads of a frame (lowest..highest over the N frames), then the
+passes of the frame with the most loads when there were any, or when the frame's passes changed since the last
+report. 0: glad's pointers are the backend's own again, nothing is counted. GL calls of another thread pass through.
+
+Included by RenderBackend_GL.cpp after MultiDrawFlush_GL.inc (Android, OpenGL ES).
+
+==============================================================================================
+*/
+
+#include <unordered_map>
+
+static idCVar r_passTrace( "r_passTrace", "0", CVAR_RENDERER | CVAR_INTEGER,
+	"every N frames one line in the log: the render passes a tiler runs for a frame and what each loads and stores "
+	"(counted from the GL calls, any driver; under ANGLE also its own counters of the frame); 0 off", 0, 100000 );
+
+namespace
+{
+	enum { PT_C0, PT_C1, PT_C2, PT_DS, PT_NUM_ATT };
+	const char* const ptAttName[PT_NUM_ATT] = { "c0", "c1", "c2", "ds" };
+
+	struct ptAttachment_t
+	{
+		bool	present = false;
+		bool	invalid = false;	// invalidated (or never drawn) since its last pass: the next one need not load it
+	};
+	struct ptFrameBuffer_t
+	{
+		ptAttachment_t att[PT_NUM_ATT];
+	};
+
+	struct ptPass_t
+	{
+		bool	live = false;
+		GLuint	fb = 0;
+		int		w = 0, h = 0, draws = 0;
+		bool	touched = false;
+		bool	load[PT_NUM_ATT] = {}, store[PT_NUM_ATT] = {};
+	};
+
+	struct ptWindow_t
+	{
+		int			frames = 0;
+		int			minPasses = 0, maxPasses = 0, minLoads = 0, maxLoads = 0, maxColorLoads = 0, maxDepthLoads = 0;
+		double		loadMB = 0, storeMB = 0;
+		std::string	worstText;	// the passes of the frame with the most loads
+		int			worstLoads = -1;
+		std::string	lastText;
+	};
+
+	bool									ptInstalled;
+	pthread_t								ptThread;
+	std::unordered_map<GLuint, ptFrameBuffer_t>	ptFrameBuffers;
+	GLuint									ptDrawFB, ptReadFB;
+	int										ptViewportW, ptViewportH;
+	bool									ptScissorOn;
+	int										ptScissorX, ptScissorY, ptScissorW = 1 << 30, ptScissorH = 1 << 30;
+	bool									ptDepthMask = true, ptColorMask = true;
+	ptPass_t								ptPass;
+	std::string								ptFrameText;
+	int										ptFramePasses, ptFrameLoads, ptFrameColorLoads, ptFrameDepthLoads;
+	double									ptFrameLoadMB, ptFrameStoreMB;
+	ptWindow_t								ptWin;
+	int										ptLastReportedPasses = -1;
+
+	inline bool PT_Ours()
+	{
+		return pthread_equal( pthread_self(), ptThread ) != 0;
+	}
+
+	ptFrameBuffer_t& PT_Lookup( GLuint fb )
+	{
+		auto it = ptFrameBuffers.find( fb );
+		if( it != ptFrameBuffers.end() )
+		{
+			return it->second;
+		}
+		ptFrameBuffer_t& entry = ptFrameBuffers[fb];
+		if( fb == 0 )
+		{
+			// the window: color and depth/stencil, nothing of it kept from the frame before
+			entry.att[PT_C0].present = entry.att[PT_DS].present = true;
+			entry.att[PT_C0].invalid = entry.att[PT_DS].invalid = true;
+		}
+		else if( fb == ptDrawFB && glad_glGetFramebufferAttachmentParameteriv != NULL )
+		{
+			// made before the tracer started: what is attached, asked once (it is bound now)
+			static const GLenum points[PT_NUM_ATT] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2, GL_DEPTH_ATTACHMENT };
+			for( int i = 0; i < PT_NUM_ATT; i++ )
+			{
+				GLint type = GL_NONE;
+				glad_glGetFramebufferAttachmentParameteriv( GL_DRAW_FRAMEBUFFER, points[i], GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type );
+				if( i == PT_DS && type == GL_NONE )
+				{
+					glad_glGetFramebufferAttachmentParameteriv( GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type );
+				}
+				entry.att[i].present = type != GL_NONE;
+			}
+		}
+		return entry;
+	}
+
+	void PT_EndPass( const char* why )
+	{
+		if( !ptPass.live )
+		{
+			return;
+		}
+		ptPass.live = false;
+		if( !ptPass.draws && !ptPass.touched )
+		{
+			return;
+		}
+		ptFrameBuffer_t& fb = PT_Lookup( ptPass.fb );
+		const double mb = double( ptPass.w ) * ptPass.h * 4 / 1e6;	// (4 bytes a pixel assumed)
+		char line[256];
+		int n = idStr::snPrintf( line, sizeof( line ), "  fbo %u %dx%d draws %d", ptPass.fb, ptPass.w, ptPass.h, ptPass.draws );
+		for( int i = 0; i < PT_NUM_ATT; i++ )
+		{
+			if( !fb.att[i].present )
+			{
+				continue;
+			}
+			if( ptPass.load[i] )
+			{
+				n += idStr::snPrintf( line + n, sizeof( line ) - n, " LOAD-%s", ptAttName[i] );
+				ptFrameLoads++;
+				( i == PT_DS ? ptFrameDepthLoads : ptFrameColorLoads )++;
+				ptFrameLoadMB += mb;
+			}
+			if( ptPass.store[i] )
+			{
+				n += idStr::snPrintf( line + n, sizeof( line ) - n, " store-%s", ptAttName[i] );
+				ptFrameStoreMB += mb;
+			}
+		}
+		idStr::snPrintf( line + n, sizeof( line ) - n, " (%s)\n", why );
+		ptFrameText += line;
+		ptFramePasses++;
+	}
+
+	void PT_BeginPass()
+	{
+		if( ptPass.live )
+		{
+			return;
+		}
+		ptPass = ptPass_t();
+		ptPass.live = true;
+		ptPass.fb = ptDrawFB;
+		ptPass.w = ptViewportW;
+		ptPass.h = ptViewportH;
+		ptFrameBuffer_t& fb = PT_Lookup( ptDrawFB );
+		for( int i = 0; i < PT_NUM_ATT; i++ )
+		{
+			ptPass.load[i] = fb.att[i].present && !fb.att[i].invalid;
+			ptPass.store[i] = fb.att[i].present;
+			fb.att[i].invalid = false;
+		}
+	}
+
+	void PT_Draw()
+	{
+		if( !PT_Ours() )
+		{
+			return;
+		}
+		PT_BeginPass();
+		if( !ptPass.draws && !ptPass.touched )
+		{
+			ptPass.w = ptViewportW;
+			ptPass.h = ptViewportH;
+		}
+		else
+		{
+			ptPass.w = Max( ptPass.w, ptViewportW );
+			ptPass.h = Max( ptPass.h, ptViewportH );
+		}
+		ptPass.draws++;
+	}
+
+	void PT_End( const char* why )
+	{
+		if( PT_Ours() )
+		{
+			PT_EndPass( why );
+		}
+	}
+
+	bool PT_FullScissor()
+	{
+		return !ptScissorOn || ( ptScissorX <= 0 && ptScissorY <= 0 && ptScissorX + ptScissorW >= ptViewportW && ptScissorY + ptScissorH >= ptViewportH );
+	}
+
+	void PT_Invalidate( GLenum target, GLsizei count, const GLenum* attachments )
+	{
+		if( !PT_Ours() )
+		{
+			return;
+		}
+		const GLuint id = target == GL_READ_FRAMEBUFFER ? ptReadFB : ptDrawFB;
+		ptFrameBuffer_t& fb = PT_Lookup( id );
+		const bool drawn = ptPass.live && ptPass.fb == id && ( ptPass.draws || ptPass.touched );
+		for( GLsizei i = 0; i < count; i++ )
+		{
+			const GLenum a = attachments[i];
+			int k = -1;
+			if( a == GL_DEPTH_ATTACHMENT || a == GL_STENCIL_ATTACHMENT || a == GL_DEPTH_STENCIL_ATTACHMENT || a == GL_DEPTH || a == GL_STENCIL )
+			{
+				k = PT_DS;
+			}
+			else if( a == GL_COLOR )
+			{
+				k = PT_C0;	// the window's color
+			}
+			else if( a >= GL_COLOR_ATTACHMENT0 && a <= GL_COLOR_ATTACHMENT0 + 2 )
+			{
+				k = int( a - GL_COLOR_ATTACHMENT0 );
+			}
+			if( k < 0 )
+			{
+				continue;
+			}
+			fb.att[k].invalid = true;
+			if( drawn )
+			{
+				ptPass.store[k] = false;
+			}
+			else if( ptPass.live && ptPass.fb == id )
+			{
+				ptPass.load[k] = false;
+			}
+		}
+	}
+
+	void PT_Attach( GLenum target, GLenum attachment )
+	{
+		if( !PT_Ours() )
+		{
+			return;
+		}
+		const GLuint id = target == GL_READ_FRAMEBUFFER ? ptReadFB : ptDrawFB;
+		if( ptPass.live && ptPass.fb == id )
+		{
+			PT_EndPass( "attach" );
+		}
+		ptFrameBuffer_t& fb = PT_Lookup( id );
+		for( int k = 0; k < PT_NUM_ATT; k++ )
+		{
+			const bool depth = attachment == GL_DEPTH_ATTACHMENT || attachment == GL_STENCIL_ATTACHMENT || attachment == GL_DEPTH_STENCIL_ATTACHMENT;
+			if( ( k == PT_DS && depth ) || ( k < PT_DS && attachment == GLenum( GL_COLOR_ATTACHMENT0 + k ) ) )
+			{
+				fb.att[k].present = true;
+				fb.att[k].invalid = false;
+			}
+		}
+	}
+
+	//==========================================================================
+	// ANGLE's counters of the frame (GL_AMD_performance_monitor)
+	//==========================================================================
+
+	struct ptAngleCounter_t
+	{
+		const char*	name;
+		bool		perFrame;	// ANGLE resets it at every present, the others keep growing
+		int			index;
+		uint64_t	last;
+		bool		haveLast;
+		uint64_t	sum, max;
+	};
+	ptAngleCounter_t ptAngleCounters[] =
+	{
+		{ "renderPasses", true }, { "colorLoadOpLoads", false }, { "depthLoadOpLoads", false }, { "stencilLoadOpLoads", false },
+		{ "colorAttachmentUnresolves", false }, { "depthAttachmentUnresolves", false }, { "stencilAttachmentUnresolves", false },
+		{ "colorStoreOpStores", false }, { "depthStoreOpStores", false }
+	};
+	bool					ptAngle;
+	std::vector<uint8_t>	ptPerfResults;
+
+	void PT_InitAngle()
+	{
+		ptAngle = false;
+		const char* renderer = ( const char* )glad_glGetString( GL_RENDERER );
+		if( renderer == NULL || strstr( renderer, "ANGLE" ) == NULL || !GLAD_GL_AMD_performance_monitor
+				|| glad_glGetPerfMonitorCountersAMD == NULL || glad_glGetPerfMonitorCounterStringAMD == NULL
+				|| glad_glBeginPerfMonitorAMD == NULL || glad_glGetPerfMonitorCounterDataAMD == NULL )
+		{
+			return;
+		}
+		// ANGLE: one group ("vulkan"), monitor 0 only; it keeps the counters up to date while a monitor is begun
+		GLint num = 0, maxActive = 0;
+		glad_glGetPerfMonitorCountersAMD( 0, &num, &maxActive, 0, NULL );
+		if( num <= 0 || num > 1024 )
+		{
+			return;
+		}
+		std::vector<GLuint> ids( num );
+		glad_glGetPerfMonitorCountersAMD( 0, &num, &maxActive, num, ids.data() );
+		for( ptAngleCounter_t& c : ptAngleCounters )
+		{
+			c.index = -1;
+			c.last = c.sum = c.max = 0;
+			c.haveLast = false;
+		}
+		for( GLint i = 0; i < num; i++ )
+		{
+			char name[96] = {};
+			GLsizei length = 0;
+			glad_glGetPerfMonitorCounterStringAMD( 0, ids[i], sizeof( name ) - 1, &length, name );
+			for( ptAngleCounter_t& c : ptAngleCounters )
+			{
+				if( !strcmp( c.name, name ) )
+				{
+					c.index = ( int )ids[i];
+				}
+			}
+		}
+		glad_glBeginPerfMonitorAMD( 0 );
+		while( glad_glGetError() != GL_NO_ERROR ) {}
+		ptAngle = true;
+	}
+
+	void PT_ReadAngle()
+	{
+		GLuint size = 0;
+		GLint written = 0;
+		glad_glGetPerfMonitorCounterDataAMD( 0, GL_PERFMON_RESULT_SIZE_AMD, sizeof( size ), &size, &written );
+		if( size == 0 || size > ( 1u << 20 ) )
+		{
+			return;
+		}
+		ptPerfResults.resize( size );
+		written = 0;
+		glad_glGetPerfMonitorCounterDataAMD( 0, GL_PERFMON_RESULT_AMD, ( GLsizei )size, ( GLuint* )ptPerfResults.data(), &written );
+		struct triplet_t
+		{
+			uint32_t group, counter;
+			uint64_t value;
+		};
+		const triplet_t* t = ( const triplet_t* )ptPerfResults.data();
+		const int count = written > 0 ? int( size_t( written ) / sizeof( triplet_t ) ) : 0;
+		for( int i = 0; i < count; i++ )
+		{
+			for( ptAngleCounter_t& c : ptAngleCounters )
+			{
+				if( t[i].group != 0 || c.index != ( int )t[i].counter )
+				{
+					continue;
+				}
+				const uint64_t frame = c.perFrame ? t[i].value : ( c.haveLast ? t[i].value - c.last : 0 );
+				c.last = t[i].value;
+				const bool first = !c.haveLast && !c.perFrame;
+				c.haveLast = true;
+				if( first )
+				{
+					continue;
+				}
+				c.sum += frame;
+				c.max = Max( c.max, frame );
+			}
+		}
+	}
+
+	//==========================================================================
+	// The hooks: each counts, then calls the function under it
+	//==========================================================================
+
+	static decltype( glad_glBindFramebuffer ) pt_real_glBindFramebuffer;
+	static void APIENTRY pt_glBindFramebuffer( GLenum target, GLuint fb )
+	{
+		if( PT_Ours() )
+		{
+			if( target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER )
+			{
+				if( fb != ptDrawFB )
+				{
+					PT_EndPass( "bind" );
+				}
+				ptDrawFB = fb;
+			}
+			if( target != GL_DRAW_FRAMEBUFFER )
+			{
+				ptReadFB = fb;
+			}
+		}
+		pt_real_glBindFramebuffer( target, fb );
+		if( PT_Ours() && target != GL_READ_FRAMEBUFFER )
+		{
+			PT_Lookup( fb );
+		}
+	}
+	static decltype( glad_glViewport ) pt_real_glViewport;
+	static void APIENTRY pt_glViewport( GLint x, GLint y, GLsizei w, GLsizei h )
+	{
+		if( PT_Ours() )
+		{
+			ptViewportW = w;
+			ptViewportH = h;
+		}
+		pt_real_glViewport( x, y, w, h );
+	}
+	static decltype( glad_glScissor ) pt_real_glScissor;
+	static void APIENTRY pt_glScissor( GLint x, GLint y, GLsizei w, GLsizei h )
+	{
+		if( PT_Ours() )
+		{
+			ptScissorX = x;
+			ptScissorY = y;
+			ptScissorW = w;
+			ptScissorH = h;
+		}
+		pt_real_glScissor( x, y, w, h );
+	}
+	static decltype( glad_glEnable ) pt_real_glEnable;
+	static void APIENTRY pt_glEnable( GLenum cap )
+	{
+		if( cap == GL_SCISSOR_TEST && PT_Ours() )
+		{
+			ptScissorOn = true;
+		}
+		pt_real_glEnable( cap );
+	}
+	static decltype( glad_glDisable ) pt_real_glDisable;
+	static void APIENTRY pt_glDisable( GLenum cap )
+	{
+		if( cap == GL_SCISSOR_TEST && PT_Ours() )
+		{
+			ptScissorOn = false;
+		}
+		pt_real_glDisable( cap );
+	}
+	static decltype( glad_glDepthMask ) pt_real_glDepthMask;
+	static void APIENTRY pt_glDepthMask( GLboolean m )
+	{
+		if( PT_Ours() )
+		{
+			ptDepthMask = m != GL_FALSE;
+		}
+		pt_real_glDepthMask( m );
+	}
+	static decltype( glad_glColorMask ) pt_real_glColorMask;
+	static void APIENTRY pt_glColorMask( GLboolean r, GLboolean g, GLboolean b, GLboolean a )
+	{
+		if( PT_Ours() )
+		{
+			ptColorMask = r && g && b && a;
+		}
+		pt_real_glColorMask( r, g, b, a );
+	}
+	static decltype( glad_glClear ) pt_real_glClear;
+	static void APIENTRY pt_glClear( GLbitfield mask )
+	{
+		if( PT_Ours() )
+		{
+			PT_BeginPass();
+			if( PT_FullScissor() && !ptPass.draws )
+			{
+				if( ( mask & GL_COLOR_BUFFER_BIT ) && ptColorMask )
+				{
+					ptPass.load[PT_C0] = ptPass.load[PT_C1] = ptPass.load[PT_C2] = false;
+				}
+				// depth and stencil: the whole attachment
+				if( ( mask & ( GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT ) ) == ( GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT ) && ptDepthMask )
+				{
+					ptPass.load[PT_DS] = false;
+				}
+			}
+			ptPass.touched = true;
+		}
+		pt_real_glClear( mask );
+	}
+	static decltype( glad_glInvalidateFramebuffer ) pt_real_glInvalidateFramebuffer;
+	static void APIENTRY pt_glInvalidateFramebuffer( GLenum target, GLsizei n, const GLenum* a )
+	{
+		PT_Invalidate( target, n, a );
+		pt_real_glInvalidateFramebuffer( target, n, a );
+	}
+	static decltype( glad_glDiscardFramebufferEXT ) pt_real_glDiscardFramebufferEXT;
+	static void APIENTRY pt_glDiscardFramebufferEXT( GLenum target, GLsizei n, const GLenum* a )
+	{
+		PT_Invalidate( target, n, a );
+		pt_real_glDiscardFramebufferEXT( target, n, a );
+	}
+	static decltype( glad_glFramebufferTexture2D ) pt_real_glFramebufferTexture2D;
+	static void APIENTRY pt_glFramebufferTexture2D( GLenum t, GLenum a, GLenum tt, GLuint tex, GLint l )
+	{
+		PT_Attach( t, a );
+		pt_real_glFramebufferTexture2D( t, a, tt, tex, l );
+	}
+	static decltype( glad_glFramebufferTextureLayer ) pt_real_glFramebufferTextureLayer;
+	static void APIENTRY pt_glFramebufferTextureLayer( GLenum t, GLenum a, GLuint tex, GLint l, GLint layer )
+	{
+		PT_Attach( t, a );
+		pt_real_glFramebufferTextureLayer( t, a, tex, l, layer );
+	}
+	static decltype( glad_glFramebufferRenderbuffer ) pt_real_glFramebufferRenderbuffer;
+	static void APIENTRY pt_glFramebufferRenderbuffer( GLenum t, GLenum a, GLenum rt, GLuint rb )
+	{
+		PT_Attach( t, a );
+		pt_real_glFramebufferRenderbuffer( t, a, rt, rb );
+	}
+	static decltype( glad_glFramebufferTexture2DMultisampleEXT ) pt_real_glFramebufferTexture2DMultisampleEXT;
+	static void APIENTRY pt_glFramebufferTexture2DMultisampleEXT( GLenum t, GLenum a, GLenum tt, GLuint tex, GLint l, GLsizei s )
+	{
+		PT_Attach( t, a );
+		pt_real_glFramebufferTexture2DMultisampleEXT( t, a, tt, tex, l, s );
+	}
+	static decltype( glad_glDeleteFramebuffers ) pt_real_glDeleteFramebuffers;
+	static void APIENTRY pt_glDeleteFramebuffers( GLsizei n, const GLuint* fbs )
+	{
+		if( PT_Ours() )
+		{
+			for( GLsizei i = 0; i < n; i++ )
+			{
+				if( ptPass.live && ptPass.fb == fbs[i] )
+				{
+					PT_EndPass( "delete" );
+				}
+				if( fbs[i] != 0 )
+				{
+					ptFrameBuffers.erase( fbs[i] );
+				}
+			}
+		}
+		pt_real_glDeleteFramebuffers( n, fbs );
+	}
+	static decltype( glad_glBlitFramebuffer ) pt_real_glBlitFramebuffer;
+	static void APIENTRY pt_glBlitFramebuffer( GLint a, GLint b, GLint c, GLint d, GLint e, GLint f, GLint g, GLint h, GLbitfield m, GLenum q )
+	{
+		if( PT_Ours() )
+		{
+			PT_EndPass( "BLIT" );
+			char line[96];
+			idStr::snPrintf( line, sizeof( line ), "  BLIT fbo %u -> %u\n", ptReadFB, ptDrawFB );
+			ptFrameText += line;
+		}
+		pt_real_glBlitFramebuffer( a, b, c, d, e, f, g, h, m, q );
+	}
+	static decltype( glad_glCopyTexSubImage2D ) pt_real_glCopyTexSubImage2D;
+	static void APIENTRY pt_glCopyTexSubImage2D( GLenum t, GLint l, GLint x, GLint y, GLint a, GLint b, GLsizei w, GLsizei h )
+	{
+		PT_End( "COPYTEX" );
+		pt_real_glCopyTexSubImage2D( t, l, x, y, a, b, w, h );
+	}
+	static decltype( glad_glCopyTexImage2D ) pt_real_glCopyTexImage2D;
+	static void APIENTRY pt_glCopyTexImage2D( GLenum t, GLint l, GLenum f, GLint x, GLint y, GLsizei w, GLsizei h, GLint b )
+	{
+		PT_End( "COPYTEX" );
+		pt_real_glCopyTexImage2D( t, l, f, x, y, w, h, b );
+	}
+	static decltype( glad_glCopyImageSubData ) pt_real_glCopyImageSubData;
+	static void APIENTRY pt_glCopyImageSubData( GLuint a, GLenum b, GLint c, GLint d, GLint e, GLint f, GLuint g, GLenum h, GLint i, GLint j, GLint k, GLint l, GLsizei m, GLsizei n, GLsizei o )
+	{
+		PT_End( "COPYIMG" );
+		pt_real_glCopyImageSubData( a, b, c, d, e, f, g, h, i, j, k, l, m, n, o );
+	}
+	static decltype( glad_glFlush ) pt_real_glFlush;
+	static void APIENTRY pt_glFlush()
+	{
+		PT_End( "FLUSH" );
+		pt_real_glFlush();
+	}
+	static decltype( glad_glFinish ) pt_real_glFinish;
+	static void APIENTRY pt_glFinish()
+	{
+		PT_End( "FINISH" );
+		pt_real_glFinish();
+	}
+	static decltype( glad_glReadPixels ) pt_real_glReadPixels;
+	static void APIENTRY pt_glReadPixels( GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum t, void* p )
+	{
+		PT_End( "READPIXELS" );
+		pt_real_glReadPixels( x, y, w, h, f, t, p );
+	}
+	static decltype( glad_glDrawArrays ) pt_real_glDrawArrays;
+	static void APIENTRY pt_glDrawArrays( GLenum m, GLint f, GLsizei n )
+	{
+		PT_Draw();
+		pt_real_glDrawArrays( m, f, n );
+	}
+	static decltype( glad_glDrawElements ) pt_real_glDrawElements;
+	static void APIENTRY pt_glDrawElements( GLenum m, GLsizei n, GLenum t, const void* i )
+	{
+		PT_Draw();
+		pt_real_glDrawElements( m, n, t, i );
+	}
+	static decltype( glad_glDrawRangeElements ) pt_real_glDrawRangeElements;
+	static void APIENTRY pt_glDrawRangeElements( GLenum m, GLuint s, GLuint e, GLsizei n, GLenum t, const void* i )
+	{
+		PT_Draw();
+		pt_real_glDrawRangeElements( m, s, e, n, t, i );
+	}
+	static decltype( glad_glDrawArraysInstanced ) pt_real_glDrawArraysInstanced;
+	static void APIENTRY pt_glDrawArraysInstanced( GLenum m, GLint f, GLsizei n, GLsizei c )
+	{
+		PT_Draw();
+		pt_real_glDrawArraysInstanced( m, f, n, c );
+	}
+	static decltype( glad_glDrawElementsInstanced ) pt_real_glDrawElementsInstanced;
+	static void APIENTRY pt_glDrawElementsInstanced( GLenum m, GLsizei n, GLenum t, const void* i, GLsizei c )
+	{
+		PT_Draw();
+		pt_real_glDrawElementsInstanced( m, n, t, i, c );
+	}
+	static decltype( glad_glDrawElementsBaseVertex ) pt_real_glDrawElementsBaseVertex;
+	static void APIENTRY pt_glDrawElementsBaseVertex( GLenum m, GLsizei n, GLenum t, const void* i, GLint b )
+	{
+		PT_Draw();
+		pt_real_glDrawElementsBaseVertex( m, n, t, i, b );
+	}
+	static decltype( glad_glDrawRangeElementsBaseVertex ) pt_real_glDrawRangeElementsBaseVertex;
+	static void APIENTRY pt_glDrawRangeElementsBaseVertex( GLenum m, GLuint s, GLuint e, GLsizei n, GLenum t, const void* i, GLint b )
+	{
+		PT_Draw();
+		pt_real_glDrawRangeElementsBaseVertex( m, s, e, n, t, i, b );
+	}
+	static decltype( glad_glDrawElementsInstancedBaseVertex ) pt_real_glDrawElementsInstancedBaseVertex;
+	static void APIENTRY pt_glDrawElementsInstancedBaseVertex( GLenum m, GLsizei n, GLenum t, const void* i, GLsizei c, GLint b )
+	{
+		PT_Draw();
+		pt_real_glDrawElementsInstancedBaseVertex( m, n, t, i, c, b );
+	}
+	static decltype( glad_glDrawElementsInstancedBaseVertexBaseInstanceEXT ) pt_real_glDrawElementsInstancedBaseVertexBaseInstanceEXT;
+	static void APIENTRY pt_glDrawElementsInstancedBaseVertexBaseInstanceEXT( GLenum m, GLsizei n, GLenum t, const void* i, GLsizei c, GLint b, GLuint bi )
+	{
+		PT_Draw();
+		pt_real_glDrawElementsInstancedBaseVertexBaseInstanceEXT( m, n, t, i, c, b, bi );
+	}
+	static decltype( glad_glDrawArraysInstancedBaseInstanceEXT ) pt_real_glDrawArraysInstancedBaseInstanceEXT;
+	static void APIENTRY pt_glDrawArraysInstancedBaseInstanceEXT( GLenum m, GLint f, GLsizei n, GLsizei c, GLuint bi )
+	{
+		PT_Draw();
+		pt_real_glDrawArraysInstancedBaseInstanceEXT( m, f, n, c, bi );
+	}
+	static decltype( glad_glDrawElementsInstancedBaseInstanceEXT ) pt_real_glDrawElementsInstancedBaseInstanceEXT;
+	static void APIENTRY pt_glDrawElementsInstancedBaseInstanceEXT( GLenum m, GLsizei n, GLenum t, const void* i, GLsizei c, GLuint bi )
+	{
+		PT_Draw();
+		pt_real_glDrawElementsInstancedBaseInstanceEXT( m, n, t, i, c, bi );
+	}
+	static decltype( glad_glMultiDrawElementsIndirectEXT ) pt_real_glMultiDrawElementsIndirectEXT;
+	static void APIENTRY pt_glMultiDrawElementsIndirectEXT( GLenum m, GLenum t, const void* i, GLsizei c, GLsizei s )
+	{
+		PT_Draw();
+		pt_real_glMultiDrawElementsIndirectEXT( m, t, i, c, s );
+	}
+	static decltype( glad_glMultiDrawArraysIndirectEXT ) pt_real_glMultiDrawArraysIndirectEXT;
+	static void APIENTRY pt_glMultiDrawArraysIndirectEXT( GLenum m, const void* i, GLsizei c, GLsizei s )
+	{
+		PT_Draw();
+		pt_real_glMultiDrawArraysIndirectEXT( m, i, c, s );
+	}
+
+	struct ptHook_t
+	{
+		void**	slot;	// glad's pointer, or the one under the multi draw queue's wrapper
+		void**	real;
+		void*	hook;
+	};
+	std::vector<ptHook_t> ptHooks;
+
+	void PT_HookAll()
+	{
+		ptHooks.clear();
+		// under the multi draw queue's flush wrapper when it is in front of glad's pointer (R_MDI_InstallFlushWrappers)
+#define PT_INSTALL( name ) \
+		{ \
+			void** slot = ( glad_##name == mdi_##name ) ? ( void** )&mdi_real_##name : ( void** )&glad_##name; \
+			if( *slot != NULL ) \
+			{ \
+				pt_real_##name = ( decltype( pt_real_##name ) )*slot; \
+				*slot = ( void* )pt_##name; \
+				ptHooks.push_back( { slot, ( void** )&pt_real_##name, ( void* )pt_##name } ); \
+			} \
+		}
+		PT_INSTALL( glBindFramebuffer )
+		PT_INSTALL( glViewport )
+		PT_INSTALL( glScissor )
+		PT_INSTALL( glEnable )
+		PT_INSTALL( glDisable )
+		PT_INSTALL( glDepthMask )
+		PT_INSTALL( glColorMask )
+		PT_INSTALL( glClear )
+		PT_INSTALL( glInvalidateFramebuffer )
+		PT_INSTALL( glDiscardFramebufferEXT )
+		PT_INSTALL( glFramebufferTexture2D )
+		PT_INSTALL( glFramebufferTextureLayer )
+		PT_INSTALL( glFramebufferRenderbuffer )
+		PT_INSTALL( glFramebufferTexture2DMultisampleEXT )
+		PT_INSTALL( glDeleteFramebuffers )
+		PT_INSTALL( glBlitFramebuffer )
+		PT_INSTALL( glCopyTexSubImage2D )
+		PT_INSTALL( glCopyTexImage2D )
+		PT_INSTALL( glCopyImageSubData )
+		PT_INSTALL( glFlush )
+		PT_INSTALL( glFinish )
+		PT_INSTALL( glReadPixels )
+		PT_INSTALL( glDrawArrays )
+		PT_INSTALL( glDrawElements )
+		PT_INSTALL( glDrawRangeElements )
+		PT_INSTALL( glDrawArraysInstanced )
+		PT_INSTALL( glDrawElementsInstanced )
+		PT_INSTALL( glDrawElementsBaseVertex )
+		PT_INSTALL( glDrawRangeElementsBaseVertex )
+		PT_INSTALL( glDrawElementsInstancedBaseVertex )
+		PT_INSTALL( glDrawElementsInstancedBaseVertexBaseInstanceEXT )
+		PT_INSTALL( glDrawArraysInstancedBaseInstanceEXT )
+		PT_INSTALL( glDrawElementsInstancedBaseInstanceEXT )
+		PT_INSTALL( glMultiDrawElementsIndirectEXT )
+		PT_INSTALL( glMultiDrawArraysIndirectEXT )
+#undef PT_INSTALL
+	}
+
+	void PT_UnhookAll()
+	{
+		for( ptHook_t& h : ptHooks )
+		{
+			if( *h.slot == h.hook )
+			{
+				*h.slot = *h.real;
+			}
+		}
+		ptHooks.clear();
+	}
+
+	void PT_ResetFrame()
+	{
+		ptFrameText.clear();
+		ptFramePasses = ptFrameLoads = ptFrameColorLoads = ptFrameDepthLoads = 0;
+		ptFrameLoadMB = ptFrameStoreMB = 0;
+		// the window keeps nothing from the frame before
+		ptFrameBuffer_t& win = PT_Lookup( 0 );
+		win.att[PT_C0].invalid = win.att[PT_DS].invalid = true;
+	}
+
+	void PT_Report()
+	{
+		const ptWindow_t& w = ptWin;
+		idStr line = va( "Render passes (r_passTrace, %d frames): %d..%d passes a frame, %d..%d LOAD a frame (color %d, depth/stencil %d at most), "
+						 "%.1f MB loaded, %.1f MB stored a frame (4 bytes a pixel)", w.frames, w.minPasses, w.maxPasses, w.minLoads, w.maxLoads,
+						 w.maxColorLoads, w.maxDepthLoads, w.loadMB / w.frames, w.storeMB / w.frames );
+		if( ptAngle )
+		{
+			line += " | ANGLE a frame (mean, highest):";
+			bool first = true;
+			for( ptAngleCounter_t& c : ptAngleCounters )
+			{
+				if( c.index < 0 )
+				{
+					continue;
+				}
+				line += va( "%s %s %.1f %llu", first ? "" : ",", c.name, double( c.sum ) / w.frames, ( unsigned long long )c.max );
+				first = false;
+				c.sum = c.max = 0;
+			}
+		}
+		common->Printf( "%s\n", line.c_str() );
+		if( w.maxLoads > 0 )
+		{
+			common->Printf( "the passes of the frame with the most LOADs:\n%s", w.worstText.c_str() );
+		}
+		else if( w.maxPasses != ptLastReportedPasses )
+		{
+			common->Printf( "the passes of a frame:\n%s", w.lastText.c_str() );
+		}
+		ptLastReportedPasses = w.maxPasses;
+	}
+
+	void PT_Begin()
+	{
+		ptThread = pthread_self();
+		ptFrameBuffers.clear();
+		ptPass = ptPass_t();
+		GLint fb = 0;
+		glad_glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &fb );
+		ptDrawFB = ptReadFB = ( GLuint )fb;
+		ptViewportW = ptViewportH = 0;
+		ptScissorOn = false;
+		ptDepthMask = ptColorMask = true;
+		ptWin = ptWindow_t();
+		ptLastReportedPasses = -1;
+		PT_InitAngle();
+		PT_ResetFrame();
+		PT_HookAll();
+		ptInstalled = true;
+	}
+}
+
+/*
+=============
+R_PassTrace_EndFrame
+
+Right before each swap (GL_BlockingSwapBuffers, after the multi draw queue's last draws): the frame's last pass
+ends, every r_passTrace frames the report; the hooks go in and out with the cvar between frames.
+=============
+*/
+static void R_PassTrace_EndFrame()
+{
+	if( ptInstalled )
+	{
+		PT_EndPass( "swap" );
+		if( ptAngle )
+		{
+			PT_ReadAngle();
+		}
+		ptWindow_t& w = ptWin;
+		if( w.frames == 0 )
+		{
+			w.minPasses = w.maxPasses = ptFramePasses;
+			w.minLoads = w.maxLoads = ptFrameLoads;
+		}
+		w.frames++;
+		w.minPasses = Min( w.minPasses, ptFramePasses );
+		w.maxPasses = Max( w.maxPasses, ptFramePasses );
+		w.minLoads = Min( w.minLoads, ptFrameLoads );
+		w.maxLoads = Max( w.maxLoads, ptFrameLoads );
+		w.maxColorLoads = Max( w.maxColorLoads, ptFrameColorLoads );
+		w.maxDepthLoads = Max( w.maxDepthLoads, ptFrameDepthLoads );
+		w.loadMB += ptFrameLoadMB;
+		w.storeMB += ptFrameStoreMB;
+		if( ptFrameLoads > w.worstLoads )
+		{
+			w.worstLoads = ptFrameLoads;
+			w.worstText = ptFrameText;
+		}
+		w.lastText = ptFrameText;
+		if( w.frames >= r_passTrace.GetInteger() )
+		{
+			PT_Report();
+			w = ptWindow_t();
+		}
+		PT_ResetFrame();
+	}
+	const bool wanted = r_passTrace.GetInteger() > 0;
+	if( wanted != ptInstalled )
+	{
+		if( wanted )
+		{
+			PT_Begin();
+		}
+		else
+		{
+			PT_UnhookAll();
+			ptInstalled = false;
+		}
+	}
+}

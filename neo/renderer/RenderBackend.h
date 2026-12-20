@@ -429,11 +429,11 @@ private:
 		int					tileX[6];
 		int					tileY[6];
 		idRenderMatrix		worldToShadow[6];	// world space -> atlas texture coordinates and depth
-		idImage*			image;				// the atlas that holds the sides: the frame atlas or the shadow cache
+		idImage*			image;				// the atlas that holds the sides: a page of the frame atlas or the shadow cache
 		int					atlasSize;			// texels of that atlas, for the PCF taps
 	};
 
-	static const int	MAX_SHADOW_ATLAS_LIGHTS = 64;
+	static const int	MAX_SHADOW_ATLAS_LIGHTS = 128;	// shadowed lights of a frame in the atlas pages and the cache
 
 	void				ShadowAtlasPass( const emptyCommand_t* cmds );
 	const shadowAtlasLight_t* FindShadowAtlasLight( const viewLight_t* vLight ) const;

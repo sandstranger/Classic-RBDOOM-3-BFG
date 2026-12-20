@@ -249,7 +249,7 @@ public:
     static bool EnsureGeometryBufferTargets();			// geometryBufferFBO, the normals of SSAO / SSGI
     static bool EnsureSMAATargets();					// smaaEdgesFBO, smaaBlendFBO
     static bool EnsureShadowMapTargets( int lod );		// shadowFBO[lod], the per light shadow maps
-    static bool EnsureShadowAtlasTarget( int size );	// shadowAtlasFBO
+    static bool EnsureShadowAtlasTarget( int size, int page = 0 );	// shadowAtlasFBO, shadowAtlasPageFBO[page - 1]
     static bool EnsureShadowCacheTarget( int size );	// shadowCacheFBO
     static void ReleaseShadowCacheTarget();
 
@@ -377,6 +377,7 @@ struct globalFramebuffers_t
 {
     Framebuffer* shadowFBO[MAX_SHADOWMAP_RESOLUTIONS];
     Framebuffer* shadowAtlasFBO;
+    Framebuffer* shadowAtlasPageFBO[MAX_SHADOW_ATLAS_PAGES - 1];	// the frame atlas's further pages, see ShadowAtlasPass
     Framebuffer* shadowCacheFBO;		// the static casters of stationary lights, see ShadowAtlasPass
     Framebuffer* hdrFBO;
     Framebuffer* hdrResolveFBO;		// the color of hdrFBO single sampled, for reads when hdrFBO is multisampled (Android)

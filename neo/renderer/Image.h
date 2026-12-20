@@ -589,6 +589,10 @@ private:
 };
 #endif
 
+// pages of the frame shadow atlas: the lights the first one has no room for get the next ones, drawn before the
+// frame as well, rather than per light shadow maps in the middle of their view (idRenderBackend::ShadowAtlasPass)
+constexpr int MAX_SHADOW_ATLAS_PAGES = 4;
+
 class idImageManager
 {
 public:
@@ -664,6 +668,7 @@ public:
 	idImage*			shadowImage[5];
 	idImage*			shadowAtlasImage;			// shadow maps of all lights of a frame, see idRenderBackend::ShadowAtlasPass
 	idImage*			shadowCacheImage;			// shadow maps of the static casters of stationary lights, kept between frames
+	idImage*			shadowAtlasPageImages[MAX_SHADOW_ATLAS_PAGES - 1];	// the frame atlas's further pages (ShadowAtlasPass)
 	idImage*			jitterImage1;				// shadow jitter
 	idImage*			jitterImage4;
 	idImage*			jitterImage16;

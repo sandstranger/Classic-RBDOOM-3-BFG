@@ -62,6 +62,7 @@ the resolution never leaves storage behind and never allocates during normal fra
 	the same, without HDR		_post0, _currentDepth -> hdrFBO					the 3D views of a frame
 	SMAA						_smaaEdges, _smaaBlend -> smaa*FBO				PostProcess
 	shadow mapping				_shadowAtlas -> shadowAtlasFBO					ShadowAtlasPass -> the views of a frame
+	shadow mapping				_shadowAtlas1..3 -> shadowAtlasPageFBO[]		the same, the lights the first page has no room for
 	shadow mapping				_shadowCache -> shadowCacheFBO					static casters, kept between frames
 	shadow mapping				_shadowMapArray0..4 -> shadowFBO[]				lights that don't fit in the atlas
 
@@ -612,7 +613,8 @@ enum optionalTargetGroup_t
 	RTG_TILE_SSAO,
 	RTG_POST0,
 	RTG_POST1,
-	RTG_SHADOW_LOD0,
+	RTG_SHADOW_ATLAS_PAGE1,		// the frame atlas's further pages: RTG_SHADOW_ATLAS_PAGE1 + page - 1
+	RTG_SHADOW_LOD0 = RTG_SHADOW_ATLAS_PAGE1 + MAX_SHADOW_ATLAS_PAGES - 1,
 	RTG_NUM = RTG_SHADOW_LOD0 + MAX_SHADOWMAP_RESOLUTIONS
 };
 
@@ -776,6 +778,13 @@ static void R_ReleaseTargetGroup( optionalTargetGroup_t group )
 		}
 		default:
 		{
+			if( group >= RTG_SHADOW_ATLAS_PAGE1 && group < RTG_SHADOW_LOD0 )
+			{
+				const int i = group - RTG_SHADOW_ATLAS_PAGE1;
+				R_DetachFramebuffer( globalFramebuffers.shadowAtlasPageFBO[i] );
+				R_ReleaseImage( globalImages->shadowAtlasPageImages[i] );
+				break;
+			}
 			const int lod = group - RTG_SHADOW_LOD0;
 			R_DetachFramebuffer( globalFramebuffers.shadowFBO[lod] );
 			R_ReleaseImage( globalImages->shadowImage[lod] );
@@ -1266,9 +1275,18 @@ static bool R_EnsureShadowAtlasImage( idImage* image, Framebuffer* fbo, int size
 	return true;
 }
 
-bool Framebuffer::EnsureShadowAtlasTarget( int size )
+bool Framebuffer::EnsureShadowAtlasTarget( int size, int page )
 {
-	return R_EnsureShadowAtlasImage( globalImages->shadowAtlasImage, globalFramebuffers.shadowAtlasFBO, size, RTG_SHADOW_ATLAS );
+	if( page <= 0 )
+	{
+		return R_EnsureShadowAtlasImage( globalImages->shadowAtlasImage, globalFramebuffers.shadowAtlasFBO, size, RTG_SHADOW_ATLAS );
+	}
+	if( page >= MAX_SHADOW_ATLAS_PAGES )
+	{
+		return false;
+	}
+	return R_EnsureShadowAtlasImage( globalImages->shadowAtlasPageImages[page - 1], globalFramebuffers.shadowAtlasPageFBO[page - 1], size,
+									 ( optionalTargetGroup_t )( RTG_SHADOW_ATLAS_PAGE1 + page - 1 ) );
 }
 
 bool Framebuffer::EnsureShadowCacheTarget( int size )
@@ -1308,6 +1326,10 @@ void Framebuffer::UpdateOptionalTargets()
 		r_shadowMapDepth16.ClearModified();
 		R_ReleaseTargetGroup( RTG_SHADOW_ATLAS );
 		R_ReleaseTargetGroup( RTG_SHADOW_CACHE );
+		for( int i = 0; i < MAX_SHADOW_ATLAS_PAGES - 1; i++ )
+		{
+			R_ReleaseTargetGroup( ( optionalTargetGroup_t )( RTG_SHADOW_ATLAS_PAGE1 + i ) );
+		}
 		for( int i = 0; i < MAX_SHADOWMAP_RESOLUTIONS; i++ )
 		{
 			R_ReleaseTargetGroup( ( optionalTargetGroup_t )( RTG_SHADOW_LOD0 + i ) );
@@ -1372,6 +1394,15 @@ void Framebuffer::UpdateOptionalTargets()
 	{
 		R_ReleaseTargetGroup( RTG_SHADOW_ATLAS );
 	}
+	// the further pages only in frames with more shadowed lights than the first one holds
+	for( int i = 0; i < MAX_SHADOW_ATLAS_PAGES - 1; i++ )
+	{
+		const optionalTargetGroup_t group = ( optionalTargetGroup_t )( RTG_SHADOW_ATLAS_PAGE1 + i );
+		if( !shadowMapping || r_shadowAtlasSize.GetInteger() <= 0 || s_renderTargetFrame - s_targetGroups[group].lastUsedFrame > idleFrames )
+		{
+			R_ReleaseTargetGroup( group );
+		}
+	}
 	if( !shadowMapping || r_shadowCacheSize.GetInteger() <= 0 || s_renderTargetFrame - s_targetGroups[RTG_SHADOW_CACHE].lastUsedFrame > idleFrames )
 	{
 		R_ReleaseTargetGroup( RTG_SHADOW_CACHE );
@@ -1413,6 +1444,14 @@ void Framebuffer::Init()
 	globalFramebuffers.shadowAtlasFBO->Bind();
 	glDrawBuffers( 1, noDrawBuffers );
 	glReadBuffer( GL_NONE );
+
+	for( int i = 0; i < MAX_SHADOW_ATLAS_PAGES - 1; i++ )
+	{
+		globalFramebuffers.shadowAtlasPageFBO[i] = new Framebuffer( va( "_shadowAtlas%i", i + 1 ), shadowMapResolutions[0], shadowMapResolutions[0] );
+		globalFramebuffers.shadowAtlasPageFBO[i]->Bind();
+		glDrawBuffers( 1, noDrawBuffers );
+		glReadBuffer( GL_NONE );
+	}
 
 	globalFramebuffers.shadowCacheFBO = new Framebuffer( "_shadowCache", shadowMapResolutions[0], shadowMapResolutions[0] );
 	globalFramebuffers.shadowCacheFBO->Bind();
@@ -1785,7 +1824,7 @@ bool Framebuffer::EnsureHierarchicalDepthTargets() { return true; }
 bool Framebuffer::EnsureGeometryBufferTargets() { return true; }
 bool Framebuffer::EnsureSMAATargets() { return true; }
 bool Framebuffer::EnsureShadowMapTargets( int lod ) { return lod >= 0 && lod < MAX_SHADOWMAP_RESOLUTIONS; }
-bool Framebuffer::EnsureShadowAtlasTarget( int size ) { return false; }
+bool Framebuffer::EnsureShadowAtlasTarget( int size, int page ) { return false; }
 bool Framebuffer::EnsureShadowCacheTarget( int size ) { return false; }
 void Framebuffer::ReleaseShadowCacheTarget() {}
 void Framebuffer::UpdateOptionalTargets() {}
@@ -1881,6 +1920,10 @@ static int R_GatherRenderTargets( renderTargetInfo_t* targets, int maxTargets )
 	add( globalImages->smaaEdgesImage, "smaa", "per frame: PostProcess, aliased with _currentNormals" );
 	add( globalImages->smaaBlendImage, "smaa", "per frame: PostProcess" );
 	add( globalImages->shadowAtlasImage, "shadow atlas", "per frame: ShadowAtlasPass -> views" );
+	for( int i = 0; i < MAX_SHADOW_ATLAS_PAGES - 1; i++ )
+	{
+		add( globalImages->shadowAtlasPageImages[i], "shadow atlas", "per frame: the lights the first page has no room for" );
+	}
 	add( globalImages->shadowCacheImage, "shadow cache", "persistent: static casters of stationary lights" );
 	for( int i = 0; i < MAX_SHADOWMAP_RESOLUTIONS; i++ )
 	{
@@ -1903,7 +1946,18 @@ static int R_ImageLayers( const idImage* image )
 	if( opts.textureType == TT_2D_ARRAY )
 	{
 		// the atlases are one layer, a shadow map array has a layer per cube side
-		return ( image == globalImages->shadowAtlasImage || image == globalImages->shadowCacheImage ) ? 1 : 6;
+		if( image == globalImages->shadowAtlasImage || image == globalImages->shadowCacheImage )
+		{
+			return 1;
+		}
+		for( int i = 0; i < MAX_SHADOW_ATLAS_PAGES - 1; i++ )
+		{
+			if( image == globalImages->shadowAtlasPageImages[i] )
+			{
+				return 1;
+			}
+		}
+		return 6;
 	}
 	return 1;
 }

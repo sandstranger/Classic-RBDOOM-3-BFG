@@ -6130,7 +6130,10 @@ need no change: the atlas is a 2D array with a single layer, so the layer they
 pick from the side index is clamped to it, and each side's matrix already maps
 into that side's tile.
 
-Lights that don't fit keep the per light shadow maps.
+Lights the atlas has no room for go to its next page (MAX_SHADOW_ATLAS_PAGES, each a
+target of its own drawn before the frame too). Only a light that has no room even alone
+on a page, or the ones after the last page, keep the per light shadow maps, which end the
+main render pass in the middle of the view.
 
 ==============================================================================================
 */
@@ -6583,6 +6586,17 @@ static void R_AtlasTileMatrix( int side, const idRenderMatrix& lightViewRenderMa
 	idRenderMatrix::Multiply( tileMatrix, worldToWindow, worldToShadow );
 }
 
+// the frame atlas's pages: the first is _shadowAtlas, the others _shadowAtlas1.. (ShadowAtlasPass)
+static idImage* R_ShadowAtlasPageImage( int page )
+{
+	return ( page <= 0 ) ? globalImages->shadowAtlasImage : globalImages->shadowAtlasPageImages[page - 1];
+}
+
+static Framebuffer* R_ShadowAtlasPageFBO( int page )
+{
+	return ( page <= 0 ) ? globalFramebuffers.shadowAtlasFBO : globalFramebuffers.shadowAtlasPageFBO[page - 1];
+}
+
 /*
 =====================
 idRenderBackend::ShadowAtlasPass
@@ -6593,8 +6607,14 @@ render pass switch would have to write out.
 Admission: the lights are placed by priority (r_shadowedLightBudget's importance when it is on,
 else the screen area). When their sides at the resolution of their LOD don't fit, the tiles of
 the least important lights are halved, one step below their LOD at most, then the least important
-lights fall back to the per light shadow maps at their full resolution (they interrupt the main
-render pass) and the halved tiles of the others grow back into the room they left.
+lights move to the next page of the atlas at their full resolution and the halved tiles of the
+others grow back into the room they left; each page is fitted the same way. A light left to its
+per light shadow maps renders them in the middle of its view: that ends the view's render pass (the
+whole target written out and loaded again on a tile based GPU) and, with MSAA through
+EXT_multisampled_render_to_texture, ANGLE then loses the depth samples the EQUAL test of the
+interactions after it needs (its render-to-texture renderbuffers are single sampled images,
+RenderbufferVk). Only a light no page has room for even alone, or the ones after the last page,
+keep them.
 =====================
 */
 void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
@@ -6832,8 +6852,13 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 #endif
 
 	//-------------------------------------------------
-	// fit the frame atlas: halve the tiles of the least important lights, then drop lights
+	// fit the frame atlas: halve the tiles of the least important lights, then move lights to the next page
 	//-------------------------------------------------
+#if defined(ANDROID)
+	const int maxPages = MAX_SHADOW_ATLAS_PAGES;
+#else
+	const int maxPages = 1;
+#endif
 	const int cellsPerRow = atlasSize / minTileSize;
 	const int totalCells = cellsPerRow * cellsPerRow;
 	auto sideCells = [minTileSize]( int size ) -> int
@@ -6858,80 +6883,33 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		order[j + 1] = current;
 	}
 
-	int neededCells = 0;
-	bool wanted[MAX_SHADOW_ATLAS_LIGHTS];
-	for( int i = 0; i < numRequests; i++ )
-	{
-		atlasRequest_t& request = requests[i];
-		request.size = Min( request.lodSize, atlasSize );
-		wanted[i] = !request.cacheDirect && request.size > SHADOW_ATLAS_TILE_BORDER * 2;
-		if( wanted[i] )
-		{
-			neededCells += sideCells( request.size ) * request.numTiles;
-			pc.c_shadowMapSidesUnseen += request.numSides - request.numTiles;
-		}
-	}
 	// a tile goes at most one step below the resolution of the light's LOD: further down thin
-	// casters lose their shadows, the light rather keeps its per light shadow maps at full size
+	// casters lose their shadows, the light rather goes to the next page at full size
 	auto smallestSize = [minTileSize]( const atlasRequest_t& request ) -> int
 	{
 		return Max( minTileSize, request.lodSize / 2 );
 	};
-	while( neededCells > totalCells )
-	{
-		// the least important light whose tiles can still be halved
-		int victim = -1;
-		for( int k = numRequests - 1; k >= 0 && victim == -1; k-- )
-		{
-			const int i = order[k];
-			if( wanted[i] && requests[i].size > smallestSize( requests[i] ) )
-			{
-				victim = i;
-			}
-		}
-		if( victim != -1 )
-		{
-			atlasRequest_t& request = requests[victim];
-			neededCells -= ( sideCells( request.size ) - sideCells( request.size / 2 ) ) * request.numTiles;
-			request.size /= 2;
-			pc.c_shadowAtlasDowngrades += request.numTiles;
-			continue;
-		}
 
-		// all at the smallest size: the least important light keeps its per light shadow maps
-		bool dropped = false;
-		for( int k = numRequests - 1; k >= 0 && !dropped; k-- )
-		{
-			const int i = order[k];
-			if( wanted[i] )
-			{
-				wanted[i] = false;
-				neededCells -= sideCells( requests[i].size ) * requests[i].numTiles;
-				pc.c_shadowAtlasOverflow++;
-				dropped = true;
-			}
-		}
-		if( !dropped )
-		{
-			break;
-		}
-	}
-
-	// the lights that left made room: the most important halved tiles get their full size back
-	for( int k = 0; k < numRequests; k++ )
+	// the lights that want tiles in the frame atlas and have none yet. One whose sides don't fit a page even
+	// alone at their smallest (the cascades of a sun in a small atlas) keeps its per light shadow maps from
+	// the start: the fitting would otherwise move every less important light off the page before giving up on it
+	bool pending[MAX_SHADOW_ATLAS_LIGHTS];
+	int numPending = 0;
+	int numNoRoom = 0;
+	for( int i = 0; i < numRequests; i++ )
 	{
-		atlasRequest_t& request = requests[order[k]];
-		const int fullSize = Min( request.lodSize, atlasSize );
-		while( wanted[order[k]] && request.size < fullSize )
+		atlasRequest_t& request = requests[i];
+		request.size = Min( request.lodSize, atlasSize );
+		pending[i] = !request.cacheDirect && request.size > SHADOW_ATLAS_TILE_BORDER * 2;
+		if( pending[i] && sideCells( Min( smallestSize( request ), request.size ) ) * request.numTiles > totalCells )
 		{
-			const int extraCells = ( sideCells( request.size * 2 ) - sideCells( request.size ) ) * request.numTiles;
-			if( neededCells + extraCells > totalCells )
-			{
-				break;
-			}
-			neededCells += extraCells;
-			request.size *= 2;
-			pc.c_shadowAtlasDowngrades -= request.numTiles;
+			pending[i] = false;
+			numNoRoom++;
+		}
+		if( pending[i] )
+		{
+			numPending++;
+			pc.c_shadowMapSidesUnseen += request.numSides - request.numTiles;
 		}
 	}
 
@@ -6948,83 +6926,175 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 	}
 
 	//-------------------------------------------------
-	// place the tiles: largest first, so every tile lands aligned to its own size and Morton
-	// order packs them without gaps
+	// page by page: fit the lights still without tiles, then place the tiles largest first, so every tile
+	// lands aligned to its own size and Morton order packs them without gaps
 	//-------------------------------------------------
-	int placeOrder[MAX_SHADOW_ATLAS_LIGHTS];
-	int numPlace = 0;
-	for( int k = 0; k < numRequests; k++ )
-	{
-		if( wanted[order[k]] )
-		{
-			placeOrder[numPlace++] = order[k];
-		}
-	}
-	for( int i = 1; i < numPlace; i++ )
-	{
-		const int current = placeOrder[i];
-		int j = i - 1;
-		for( ; j >= 0 && requests[placeOrder[j]].size < requests[current].size; j-- )
-		{
-			placeOrder[j + 1] = placeOrder[j];
-		}
-		placeOrder[j + 1] = current;
-	}
-
 	int atlasLightOfRequest[MAX_SHADOW_ATLAS_LIGHTS];
+	int pageOfRequest[MAX_SHADOW_ATLAS_LIGHTS];
 	for( int i = 0; i < numRequests; i++ )
 	{
 		atlasLightOfRequest[i] = -1;
+		pageOfRequest[i] = -1;
 	}
 
-	int nextCell = 0;
-	int usedWidth = 0;
-	int usedHeight = 0;
+	int numPages = 0;
+	int numPlace = 0;
+	int pageUsedWidth[MAX_SHADOW_ATLAS_PAGES] = {};
+	int pageUsedHeight[MAX_SHADOW_ATLAS_PAGES] = {};
 	int usedTexels = 0;
-	for( int k = 0; k < numPlace; k++ )
+	for( int page = 0; page < maxPages && numPending > 0; page++ )
 	{
-		const int r = placeOrder[k];
-		atlasRequest_t& request = requests[r];
-		const int cellsPerSide = sideCells( request.size );
-		const int firstCell = ( ( nextCell + cellsPerSide - 1 ) / cellsPerSide ) * cellsPerSide;
-		if( firstCell + cellsPerSide * request.numTiles > totalCells )
+		bool wanted[MAX_SHADOW_ATLAS_LIGHTS];
+		int neededCells = 0;
+		for( int i = 0; i < numRequests; i++ )
 		{
-			// can't happen after the fitting above, the light keeps its per light shadow maps
-			pc.c_shadowAtlasOverflow++;
-			continue;
-		}
-		nextCell = firstCell + cellsPerSide * request.numTiles;
-		request.placed = true;
-
-		atlasLightOfRequest[r] = numShadowAtlasLights;
-		shadowAtlasLight_t& atlasLight = shadowAtlasLights[numShadowAtlasLights++];
-		atlasLight.vLight = request.vLight;
-		atlasLight.numSides = request.numSides;
-		atlasLight.sideMask = request.sideMask;
-		atlasLight.tileSize = request.size;
-		atlasLight.image = globalImages->shadowAtlasImage;
-		atlasLight.atlasSize = atlasSize;
-		// the sides without a tile point at one that has it (their matrices stay defined, nothing reads them)
-		int tile = 0;
-		for( int side = 0; side < request.numSides; side++ )
-		{
-			if( !( request.sideMask & ( 1 << side ) ) )
+			wanted[i] = pending[i];
+			if( wanted[i] )
 			{
-				atlasLight.tileX[side] = R_MortonCompactBits( firstCell ) * minTileSize;
-				atlasLight.tileY[side] = R_MortonCompactBits( firstCell >> 1 ) * minTileSize;
+				requests[i].size = Min( requests[i].lodSize, atlasSize );
+				neededCells += sideCells( requests[i].size ) * requests[i].numTiles;
+			}
+		}
+
+		while( neededCells > totalCells )
+		{
+			// the least important light whose tiles can still be halved
+			int victim = -1;
+			for( int k = numRequests - 1; k >= 0 && victim == -1; k-- )
+			{
+				const int i = order[k];
+				if( wanted[i] && requests[i].size > smallestSize( requests[i] ) )
+				{
+					victim = i;
+				}
+			}
+			if( victim != -1 )
+			{
+				atlasRequest_t& request = requests[victim];
+				neededCells -= ( sideCells( request.size ) - sideCells( request.size / 2 ) ) * request.numTiles;
+				request.size /= 2;
 				continue;
 			}
-			const int cell = firstCell + tile * cellsPerSide;
-			tile++;
-			atlasLight.tileX[side] = R_MortonCompactBits( cell ) * minTileSize;
-			atlasLight.tileY[side] = R_MortonCompactBits( cell >> 1 ) * minTileSize;
-			usedWidth = Max( usedWidth, atlasLight.tileX[side] + request.size );
-			usedHeight = Max( usedHeight, atlasLight.tileY[side] + request.size );
-			usedTexels += request.size * request.size;
+
+			// all at the smallest size: the least important light waits for the next page
+			bool moved = false;
+			for( int k = numRequests - 1; k >= 0 && !moved; k-- )
+			{
+				const int i = order[k];
+				if( wanted[i] )
+				{
+					wanted[i] = false;
+					neededCells -= sideCells( requests[i].size ) * requests[i].numTiles;
+					moved = true;
+				}
+			}
+			if( !moved )
+			{
+				break;
+			}
 		}
+
+		// the lights that left made room: the most important halved tiles get their full size back
+		for( int k = 0; k < numRequests; k++ )
+		{
+			atlasRequest_t& request = requests[order[k]];
+			const int fullSize = Min( request.lodSize, atlasSize );
+			while( wanted[order[k]] && request.size < fullSize )
+			{
+				const int extraCells = ( sideCells( request.size * 2 ) - sideCells( request.size ) ) * request.numTiles;
+				if( neededCells + extraCells > totalCells )
+				{
+					break;
+				}
+				neededCells += extraCells;
+				request.size *= 2;
+			}
+		}
+
+		int placeOrder[MAX_SHADOW_ATLAS_LIGHTS];
+		int numPagePlace = 0;
+		for( int k = 0; k < numRequests; k++ )
+		{
+			if( wanted[order[k]] )
+			{
+				placeOrder[numPagePlace++] = order[k];
+			}
+		}
+		for( int i = 1; i < numPagePlace; i++ )
+		{
+			const int current = placeOrder[i];
+			int j = i - 1;
+			for( ; j >= 0 && requests[placeOrder[j]].size < requests[current].size; j-- )
+			{
+				placeOrder[j + 1] = placeOrder[j];
+			}
+			placeOrder[j + 1] = current;
+		}
+
+		idImage* pageImage = R_ShadowAtlasPageImage( page );
+		int nextCell = 0;
+		int placedHere = 0;
+		for( int k = 0; k < numPagePlace; k++ )
+		{
+			const int r = placeOrder[k];
+			atlasRequest_t& request = requests[r];
+			const int cellsPerSide = sideCells( request.size );
+			const int firstCell = ( ( nextCell + cellsPerSide - 1 ) / cellsPerSide ) * cellsPerSide;
+			if( firstCell + cellsPerSide * request.numTiles > totalCells )
+			{
+				// can't happen after the fitting above, the light waits for the next page
+				continue;
+			}
+			nextCell = firstCell + cellsPerSide * request.numTiles;
+			request.placed = true;
+			pending[r] = false;
+			numPending--;
+			placedHere++;
+			pageOfRequest[r] = page;
+			if( request.size < Min( request.lodSize, atlasSize ) )
+			{
+				pc.c_shadowAtlasDowngrades += request.numTiles;
+			}
+
+			atlasLightOfRequest[r] = numShadowAtlasLights;
+			shadowAtlasLight_t& atlasLight = shadowAtlasLights[numShadowAtlasLights++];
+			atlasLight.vLight = request.vLight;
+			atlasLight.numSides = request.numSides;
+			atlasLight.sideMask = request.sideMask;
+			atlasLight.tileSize = request.size;
+			atlasLight.image = pageImage;
+			atlasLight.atlasSize = atlasSize;
+			// the sides without a tile point at one that has it (their matrices stay defined, nothing reads them)
+			int tile = 0;
+			for( int side = 0; side < request.numSides; side++ )
+			{
+				if( !( request.sideMask & ( 1 << side ) ) )
+				{
+					atlasLight.tileX[side] = R_MortonCompactBits( firstCell ) * minTileSize;
+					atlasLight.tileY[side] = R_MortonCompactBits( firstCell >> 1 ) * minTileSize;
+					continue;
+				}
+				const int cell = firstCell + tile * cellsPerSide;
+				tile++;
+				atlasLight.tileX[side] = R_MortonCompactBits( cell ) * minTileSize;
+				atlasLight.tileY[side] = R_MortonCompactBits( cell >> 1 ) * minTileSize;
+				pageUsedWidth[page] = Max( pageUsedWidth[page], atlasLight.tileX[side] + request.size );
+				pageUsedHeight[page] = Max( pageUsedHeight[page], atlasLight.tileY[side] + request.size );
+				usedTexels += request.size * request.size;
+			}
+		}
+		if( placedHere == 0 )
+		{
+			// none of them has room even alone on a page
+			break;
+		}
+		numPlace += placedHere;
+		numPages = page + 1;
 	}
+	// the lights without tiles render their per light shadow maps in the middle of their view
+	pc.c_shadowAtlasOverflow += numPending + numNoRoom;
 	pc.c_shadowAtlasUsedTexels += usedTexels;
-	pc.c_shadowAtlasTexels += atlasSize * atlasSize;
+	pc.c_shadowAtlasTexels += atlasSize * atlasSize * Max( 1, numPages );
 
 	// the lights read straight from the cache
 #if defined(ANDROID)
@@ -7153,45 +7223,46 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 #endif
 
 	//-------------------------------------------------
-	// the frame atlas: one render pass for every shadow map of the frame that isn't read from the cache
+	// the frame atlas: a render pass per page for every shadow map of the frame that isn't read from the cache
 	//-------------------------------------------------
-	bool anyPlaced = false;
-	for( int i = 0; i < numRequests; i++ )
+	shadowAtlasSize = atlasSize;
+	bool pageFailed[MAX_SHADOW_ATLAS_PAGES] = {};
+	bool anyPageFailed = false;
+	for( int page = 0; page < numPages; page++ )
 	{
-		anyPlaced = anyPlaced || requests[i].placed;
-	}
-
 #if defined(ANDROID)
-	const bool atlasReady = !anyPlaced || Framebuffer::EnsureShadowAtlasTarget( atlasSize );
+		const bool atlasReady = Framebuffer::EnsureShadowAtlasTarget( atlasSize, page );
 #else
-	idImage* atlasImage = globalImages->shadowAtlasImage;
-	if( anyPlaced && ( !atlasImage->IsLoaded() || atlasImage->GetUploadWidth() != atlasSize ) )
-	{
-		atlasImage->GenerateShadowArray( atlasSize, atlasSize, TF_LINEAR, TR_CLAMP_TO_ZERO_ALPHA, TD_SHADOW_ATLAS );
-	}
-	const bool atlasReady = true;
-	if( anyPlaced )
-	{
+		idImage* atlasImage = globalImages->shadowAtlasImage;
+		if( !atlasImage->IsLoaded() || atlasImage->GetUploadWidth() != atlasSize )
+		{
+			atlasImage->GenerateShadowArray( atlasSize, atlasSize, TF_LINEAR, TR_CLAMP_TO_ZERO_ALPHA, TD_SHADOW_ATLAS );
+		}
+		const bool atlasReady = true;
 		globalFramebuffers.shadowAtlasFBO->Bind();
 		globalFramebuffers.shadowAtlasFBO->AttachImageDepthLayer( atlasImage, 0 );
 		globalFramebuffers.shadowAtlasFBO->Check();
-	}
 #endif
-	shadowAtlasSize = atlasSize;
+		if( !atlasReady )
+		{
+			// no storage for the page: its lights render their per light shadow maps
+			pageFailed[page] = true;
+			anyPageFailed = true;
+			continue;
+		}
 
-	if( anyPlaced && atlasReady )
-	{
 		const uint64 frameStart = Sys_Microseconds();
 
-		globalFramebuffers.shadowAtlasFBO->Bind();
+		Framebuffer* atlasFBO = R_ShadowAtlasPageFBO( page );
+		atlasFBO->Bind();
 
 		// nothing of the previous frame is needed, so nothing gets loaded into the tiles
 		const GLenum depthAttachment[] = { GL_DEPTH_ATTACHMENT };
-		globalFramebuffers.shadowAtlasFBO->InvalidateAttachments( depthAttachment, 1 );
+		atlasFBO->InvalidateAttachments( depthAttachment, 1 );
 
 		// depth writes must be on for the clear, the guard borders keep the cleared depth
 		GL_State( GLS_DEFAULT );
-		GL_ViewportAndScissor( 0, 0, usedWidth, usedHeight );
+		GL_ViewportAndScissor( 0, 0, pageUsedWidth[page], pageUsedHeight[page] );
 		glClear( GL_DEPTH_BUFFER_BIT );
 
 #if defined(ANDROID)
@@ -7201,7 +7272,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		for( int i = 0; i < numRequests; i++ )
 		{
 			const atlasRequest_t& request = requests[i];
-			if( !request.placed || atlasLightOfRequest[i] < 0 || !request.cacheCopy )
+			if( !request.placed || atlasLightOfRequest[i] < 0 || pageOfRequest[i] != page || !request.cacheCopy )
 			{
 				continue;
 			}
@@ -7229,7 +7300,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		for( int i = 0; i < numRequests; i++ )
 		{
 			const atlasRequest_t& request = requests[i];
-			if( !request.placed || atlasLightOfRequest[i] < 0 )
+			if( !request.placed || atlasLightOfRequest[i] < 0 || pageOfRequest[i] != page )
 			{
 				continue;
 			}
@@ -7284,18 +7355,25 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 			renderLog.CloseBlock();
 		}
 
-		// the casters of every light and side above, an instanced draw per geometry
+		// the casters of every light and side of the page, an instanced draw per geometry
 		DrawTileCasters( atlasSize );
 
 		pc.shadowDynamicMicroSec += ( int )( Sys_Microseconds() - frameStart );
 	}
-	else if( anyPlaced )
+
+	if( anyPageFailed )
 	{
-		// no storage for the atlas: these lights render their per light shadow maps
+		// the lights of a page without storage render their per light shadow maps (after the drawing above:
+		// the indices of atlasLightOfRequest stay valid until here)
 		int kept = 0;
 		for( int i = 0; i < numShadowAtlasLights; i++ )
 		{
-			if( shadowAtlasLights[i].image != globalImages->shadowAtlasImage )
+			bool failed = false;
+			for( int page = 0; page < numPages; page++ )
+			{
+				failed = failed || ( pageFailed[page] && shadowAtlasLights[i].image == R_ShadowAtlasPageImage( page ) );
+			}
+			if( !failed )
 			{
 				shadowAtlasLights[kept++] = shadowAtlasLights[i];
 			}
@@ -7303,7 +7381,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		numShadowAtlasLights = kept;
 		for( int i = 0; i < numRequests; i++ )
 		{
-			if( requests[i].placed )
+			if( pageOfRequest[i] >= 0 && pageFailed[pageOfRequest[i]] )
 			{
 				atlasLightOfRequest[i] = -1;
 			}
@@ -7353,8 +7431,9 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 #if defined(ANDROID)
 	if( r_showShadowCache.GetBool() )
 	{
-		idLib::Printf( "shadow atlas: %d lights, %d in the frame atlas (%d%% of %d^2), %d from the cache, %d copies, %d cache misses, %d invalidations, %d smaller sides, %d overflow\n",
-					   numRequests, numPlace, ( int )( 100.0 * usedTexels / ( ( double )atlasSize * atlasSize ) ), atlasSize,
+		idLib::Printf( "shadow atlas: %d lights, %d in the frame atlas (%d page%s, %d%% of %d^2 each), %d from the cache, %d copies, %d cache misses, %d invalidations, %d smaller sides, %d overflow\n",
+					   numRequests, numPlace, numPages, numPages == 1 ? "" : "s",
+					   ( int )( 100.0 * usedTexels / ( ( double )atlasSize * atlasSize * Max( 1, numPages ) ) ), atlasSize,
 					   pc.c_shadowCacheHits, pc.c_shadowCacheCopies, pc.c_shadowCacheMisses, pc.c_shadowCacheInvalidations, pc.c_shadowAtlasDowngrades, pc.c_shadowAtlasOverflow );
 	}
 #endif
@@ -7395,7 +7474,7 @@ allocated besides, the view stays one render pass.
 
 Not batched, one light at a time as before: fog and blend lights, lights of an invisible ink
 spectrum, lights with stencil shadows (the stencil test is per light), lights whose shadow maps
-didn't get an atlas tile, translucent surfaces, surfaces of more than MAX_FORWARD_INTERACTIONS
+didn't get an atlas tile or got one on a further page of the frame atlas, translucent surfaces, surfaces of more than MAX_FORWARD_INTERACTIONS
 interactions, and the world surfaces WorldMergePass merged for a light with shadow maps (that is
 decided before the atlas exists).
 
@@ -7566,6 +7645,12 @@ bool idRenderBackend::LightBatchable( const viewLight_t* vLight ) const
 		{
 			return false;
 		}
+		// a slot reads the first page of the frame atlas or the cache (LightBatchBindShadowImages): a light on a
+		// further page is drawn alone, with its page bound
+		if( atlasLight->image != globalImages->shadowAtlasImage && atlasLight->image != globalImages->shadowCacheImage )
+		{
+			return false;
+		}
 	}
 	return true;
 }
@@ -7596,6 +7681,11 @@ int idRenderBackend::LightBatchAddEntries( const viewLight_t* vLight )
 	const bool useShadowMaps = r_useShadowMapping.GetBool() && vLight->globalShadows != NULL && !ambientLight;
 	const shadowAtlasLight_t* atlasLight = useShadowMaps ? FindShadowAtlasLight( vLight ) : NULL;
 	if( useShadowMaps && atlasLight == NULL )
+	{
+		return -1;
+	}
+	// a slot reads the first page of the frame atlas or the cache: a light on a further page is drawn alone
+	if( atlasLight != NULL && atlasLight->image != globalImages->shadowAtlasImage && atlasLight->image != globalImages->shadowCacheImage )
 	{
 		return -1;
 	}

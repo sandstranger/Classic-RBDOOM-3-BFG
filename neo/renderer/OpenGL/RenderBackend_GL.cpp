@@ -2332,14 +2332,21 @@ idRenderBackend::GL_StartFrame
 */
 void idRenderBackend::GL_StartFrame()
 {
-	if (gEnableGLSynchronization && glConfig.syncAvailable && glIsSync(renderSync[swapIndex]))
+	// the launcher's GL synchronization: the GPU done with the last frame before this one is recorded. Its fence went
+	// before the swap, which flushed it (one after the swap is in no command buffer yet: without a flush the wait
+	// could only time out); waited for until signalled, it was deleted after 16 + 50 ms whatever the GPU did
+	if( renderSync[swapIndex] != nullptr )
 	{
-		const auto glSync = renderSync[swapIndex];
-		const auto status = glClientWaitSync(glSync, 0, 1000 * 1000 * 16);
-		if (status == GL_TIMEOUT_EXPIRED) {
-			glClientWaitSync(glSync, 0, 1000 * 1000 * 50);
+		const GLsync glSync = renderSync[swapIndex];
+		for( ;; )
+		{
+			const GLenum status = glClientWaitSync( glSync, 0, 50 * 1000 * 1000 );
+			if( status != GL_TIMEOUT_EXPIRED )
+			{
+				break;		// signalled, or the context is gone
+			}
 		}
-		glDeleteSync(glSync);
+		glDeleteSync( glSync );
 		renderSync[swapIndex] = nullptr;
 	}
 
@@ -3614,17 +3621,21 @@ void idRenderBackend::GL_BlockingSwapBuffers()
 	// the frame's queued draws before the swap, which is no GL call
 	R_MDI_EndFrame();
 #endif
-	GLimp_SwapBuffers();
-	if (gEnableGLSynchronization && glConfig.syncAvailable) {
-		int nextIndex = swapIndex ^ 1;
-		if (glIsSync(renderSync[nextIndex])) {
-			glDeleteSync(renderSync[nextIndex]);
+	// the frame's fence before the swap, which flushes it (GL_StartFrame)
+	if( gEnableGLSynchronization && glConfig.syncAvailable )
+	{
+		const int nextIndex = swapIndex ^ 1;
+		if( renderSync[nextIndex] != nullptr )
+		{
+			glDeleteSync( renderSync[nextIndex] );
 			renderSync[nextIndex] = nullptr;
 		}
-
-		renderSync[nextIndex] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		renderSync[nextIndex] = glFenceSync( GL_SYNC_GPU_COMMANDS_COMPLETE, 0 );
 		swapIndex = nextIndex;
 	}
+	GLimp_SwapBuffers();
+	// the fences of the frames so far went to the GPU with it: waited for without a flush
+	g_frameFences.Presented();
 }
 /*
 =============

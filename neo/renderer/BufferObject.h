@@ -50,11 +50,18 @@ class idGLBufferRing;
 class idGLFrameFenceRing;
 extern idGLFrameFenceRing g_frameFences;
 
+/*
+A fence per backend frame, SLOT_COUNT frames deep: a ring slot of a frame (the instances, the light batches, the merged
+world indexes) is written again SLOT_COUNT frames later, after BeginFrame saw that frame's fence signalled; a streaming
+slot of the vertex cache waits for the frame that drew it last (WaitForFrame). A wait ends only when the fence is
+signalled: a slot is never written while the GPU may still read it, however long that frame takes (the old 16 + 50 ms
+timeouts went on and overwrote it). No flush: every fence waited for was flushed by the swap of its frame (Presented);
+one not yet presented is waited for with GL_SYNC_FLUSH_COMMANDS_BIT, which no frame does today.
+*/
 class idGLFrameFenceRing {
 public:
     static constexpr int SLOT_COUNT = RING_BUFFER_SIZE;
-    static constexpr GLuint64 WAIT_TIMEOUT_NS = 16'666'666;
-    static constexpr GLuint64 EMERGENCY_TIMEOUT_NS = 50'000'000;
+    static constexpr GLuint64 WAIT_STEP_NS = 50'000'000;		// a warning after 20 of them, the wait goes on
 
     idGLFrameFenceRing() = default;
     ~idGLFrameFenceRing() { Shutdown(); }
@@ -63,6 +70,8 @@ public:
     int  CurrentSlot() const;
     void BeginFrame();
     void EndFrame();
+    // the swap after EndFrame: the fences of the frames so far are flushed
+    void Presented() { presentedIndex = frameIndex; }
 
     // the backend frame that runs next: EndFrame fences its commands and counts on
     uint64_t FrameIndex() const { return frameIndex; }
@@ -70,9 +79,13 @@ public:
     void WaitForFrame(uint64_t frame);
 
 private:
+    // until the fence of slot is signalled (or the context is gone), then deletes it
+    void WaitAndRelease(int slot);
+
     GLsync fences[SLOT_COUNT]{};
     uint64_t fenceFrames[SLOT_COUNT]{};		// the frame of each fence
     uint64_t frameIndex = 0;
+    uint64_t presentedIndex = 0;			// the frames before it were swapped: their fences are flushed
 };
 
 class idGLBufferRing {

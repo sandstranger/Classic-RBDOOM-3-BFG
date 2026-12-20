@@ -33,6 +33,17 @@ If you have questions concerning this license or the applicable additional terms
 
 extern idCVar r_showBuffers;
 
+#if defined(ANDROID)
+// static vertex and index buffers are created, filled and mapped through the copy target: an index buffer bound as
+// GL_ELEMENT_ARRAY_BUFFER (and unbound to 0 after its creation) changed the bound VAO's index buffer behind the
+// backend's state cache (currentIndexBuffer), and the next draw of the cached buffer drew without it or with another's
+#define VB_UPLOAD_TARGET GL_COPY_WRITE_BUFFER
+#define IB_UPLOAD_TARGET GL_COPY_WRITE_BUFFER
+#else
+#define VB_UPLOAD_TARGET GL_ARRAY_BUFFER
+#define IB_UPLOAD_TARGET GL_ELEMENT_ARRAY_BUFFER
+#endif
+
 idGLFrameFenceRing g_frameFences;
 
 void idGLFrameFenceRing::Shutdown() {
@@ -48,45 +59,43 @@ int idGLFrameFenceRing::CurrentSlot() const {
     return static_cast<int>(frameIndex % SLOT_COUNT);
 }
 
-void idGLFrameFenceRing::BeginFrame() {
-    const int slot = CurrentSlot();
+void idGLFrameFenceRing::WaitAndRelease(int slot) {
     GLsync& fence = fences[slot];
-
-    if (!fence) return;
-
-
-    GLenum status = glClientWaitSync(fence, 0, WAIT_TIMEOUT_NS);
-
-    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
-        glDeleteSync(fence);
-        fence = nullptr;
+    if (fence == nullptr) {
         return;
     }
-
-    if (status == GL_TIMEOUT_EXPIRED) {
-        idLib::Warning("idGLFrameFenceRing: GPU fence timeout, waiting longer");
-        status = glClientWaitSync(fence, 0, EMERGENCY_TIMEOUT_NS);
+    // a fence of a frame not swapped yet is in no command buffer the GPU got: only a flush sends it
+    const GLbitfield flags = fenceFrames[slot] >= presentedIndex ? GL_SYNC_FLUSH_COMMANDS_BIT : 0;
+    int steps = 0;
+    for (;;) {
+        const GLenum status = glClientWaitSync(fence, flags, WAIT_STEP_NS);
+        if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
+            break;
+        }
+        if (status != GL_TIMEOUT_EXPIRED) {
+            // GL_WAIT_FAILED: the context is gone, nothing of it runs any more
+            idLib::Warning("idGLFrameFenceRing: the wait for frame %llu failed (0x%x)", (unsigned long long)fenceFrames[slot], status);
+            break;
+        }
+        if (++steps == 20) {
+            idLib::Warning("idGLFrameFenceRing: frame %llu still on the GPU after a second, waiting on", (unsigned long long)fenceFrames[slot]);
+        }
     }
-
-    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
-        glDeleteSync(fence);
-        fence = nullptr;
-        return;
-    }
-
-    idLib::Warning("idGLFrameFenceRing: fence wait failed or timed out");
     glDeleteSync(fence);
     fence = nullptr;
+}
+
+void idGLFrameFenceRing::BeginFrame() {
+    // the frame that used this slot SLOT_COUNT frames ago: its ring slots are written again in this one
+    WaitAndRelease(CurrentSlot());
 }
 
 void idGLFrameFenceRing::EndFrame() {
     const int slot = CurrentSlot();
     GLsync& fence = fences[slot];
 
-    if (fence) {
-        glDeleteSync(fence);
-        fence = nullptr;
-    }
+    // (BeginFrame of this frame released it; a backend frame of no BeginFrame waits for it here)
+    WaitAndRelease(slot);
 
     fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     fenceFrames[slot] = frameIndex;
@@ -100,25 +109,24 @@ void idGLFrameFenceRing::WaitForFrame(uint64_t frame) {
     }
     // BeginFrame waited for the fence and deleted it before EndFrame reused the slot: that frame is done
     const int slot = static_cast<int>(frame % SLOT_COUNT);
-    GLsync& fence = fences[slot];
-    if (fence == nullptr || fenceFrames[slot] != frame) {
+    if (fences[slot] == nullptr || fenceFrames[slot] != frame) {
         return;
     }
-
-    GLenum status = glClientWaitSync(fence, 0, WAIT_TIMEOUT_NS);
-    if (status == GL_TIMEOUT_EXPIRED) {
-        status = glClientWaitSync(fence, 0, EMERGENCY_TIMEOUT_NS);
-    }
-    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
-        glDeleteSync(fence);
-        fence = nullptr;
-    } else {
-        idLib::Warning("idGLFrameFenceRing: wait for frame %llu failed or timed out", (unsigned long long)frame);
-    }
+    WaitAndRelease(slot);
 }
 
 
+/*
+========================
+idGLBufferRing::Create
+
+A buffer per frame slot (g_frameFences.CurrentSlot). Persistently mapped where EXT_buffer_storage is: written by the
+CPU only and flushed explicitly (FlushRange), never coherent. A slot that can't be mapped makes every slot a buffer
+mapped every frame: all persistent or none (Destroy unmaps by persistent_).
+========================
+*/
 bool idGLBufferRing::Create(GLenum target, GLsizeiptr size, bool persistent) {
+    Destroy();
     target_ = target;
     size_ = size;
     persistent_ = false;
@@ -128,65 +136,68 @@ bool idGLBufferRing::Create(GLenum target, GLsizeiptr size, bool persistent) {
     lastSlot_ = -1;
 
     glGenBuffers(SLOT_COUNT, buffers);
-
-
-    bool canPersist = persistent && R_HasBufferStorage();
-
     for (int i = 0; i < SLOT_COUNT; ++i) {
         if (buffers[i] == 0) {
             Destroy();
             return false;
         }
+    }
 
-        glBindBuffer(target_, buffers[i]);
-
-        if (canPersist) {
+    if (persistent && R_HasBufferStorage()) {
+        const GLbitfield storageFlags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT;
+        const GLbitfield mapFlags = storageFlags | GL_MAP_FLUSH_EXPLICIT_BIT_EXT;
+        bool ok = true;
+        for (int i = 0; i < SLOT_COUNT && ok; ++i) {
             glBindBuffer(target_, buffers[i]);
-            glUnmapBuffer(target_);
-            glDeleteBuffers(1, &buffers[i]);
-            glGenBuffers(1, &buffers[i]);
-            glBindBuffer(target_, buffers[i]);
-
-            const GLbitfield storageFlags = GL_MAP_WRITE_BIT |
-                                            GL_MAP_PERSISTENT_BIT_EXT;
-            const GLbitfield mapFlags = storageFlags | GL_MAP_FLUSH_EXPLICIT_BIT_EXT;
             glBufferStorageEXT(target_, size_, nullptr, storageFlags);
             mapped[i] = glMapBufferRange(target_, 0, size_, mapFlags);
-
+            ok = (mapped[i] != nullptr);
+        }
+        if (ok) {
+            glBindBuffer(target_, 0);
+            persistent_ = true;
+            return true;
+        }
+        // immutable storage can't be respecified: new buffers for the path below
+        for (int i = 0; i < SLOT_COUNT; ++i) {
             if (mapped[i] != nullptr) {
-
-                persistent_ = true;
-                coherent_ = false;
-                continue;
+                glBindBuffer(target_, buffers[i]);
+                glUnmapBuffer(target_);
+                mapped[i] = nullptr;
             }
-            
-            glDeleteBuffers(1, &buffers[i]);
-            glGenBuffers(1, &buffers[i]);
-            glBindBuffer(target_, buffers[i]);
-            glBufferData(target_, size_, nullptr, GL_STREAM_DRAW);
-            mapped[i] = nullptr;
-            canPersist = false;
-            persistent_ = false;
-        } else {
-
-            glBufferData(target_, size_, nullptr, GL_STREAM_DRAW);
-            mapped[i] = nullptr;
+        }
+        glBindBuffer(target_, 0);
+        glDeleteBuffers(SLOT_COUNT, buffers);
+        memset(buffers, 0, sizeof(buffers));
+        glGenBuffers(SLOT_COUNT, buffers);
+        for (int i = 0; i < SLOT_COUNT; ++i) {
+            if (buffers[i] == 0) {
+                Destroy();
+                return false;
+            }
         }
     }
 
+    for (int i = 0; i < SLOT_COUNT; ++i) {
+        glBindBuffer(target_, buffers[i]);
+        glBufferData(target_, size_, nullptr, GL_STREAM_DRAW);
+        mapped[i] = nullptr;
+    }
     glBindBuffer(target_, 0);
     return true;
 }
 
 void idGLBufferRing::Destroy() {
     if (persistent_) {
+        // through the copy target: an index ring bound as element buffer would change the VAO
         for (int i = 0; i < SLOT_COUNT; ++i) {
             if (mapped[i]) {
-                glBindBuffer(target_, buffers[i]);
-                glUnmapBuffer(target_);
+                glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[i]);
+                glUnmapBuffer(GL_COPY_WRITE_BUFFER);
                 mapped[i] = nullptr;
             }
         }
+        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
     }
     glDeleteBuffers(SLOT_COUNT, buffers);
     memset(buffers, 0, sizeof(buffers));
@@ -466,9 +477,9 @@ bool idVertexBuffer::AllocBufferObject(const void* data, int allocSize, bufferUs
         if (apiObject == 0) {
             idLib::FatalError("idVertexBuffer::AllocBufferObject: failed");
         }
-        glBindBuffer(GL_ARRAY_BUFFER, apiObject);
-        glBufferData(GL_ARRAY_BUFFER, numBytes, NULL, GL_STATIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(VB_UPLOAD_TARGET, apiObject);
+        glBufferData(VB_UPLOAD_TARGET, numBytes, NULL, GL_STATIC_DRAW);
+        glBindBuffer(VB_UPLOAD_TARGET, 0);
     }
 #else
 
@@ -477,7 +488,7 @@ bool idVertexBuffer::AllocBufferObject(const void* data, int allocSize, bufferUs
         if (apiObject == 0) {
             idLib::FatalError("idVertexBuffer::AllocBufferObject: failed");
         }
-        glBindBuffer(GL_ARRAY_BUFFER, apiObject);
+        glBindBuffer(VB_UPLOAD_TARGET, apiObject);
         glBufferDataARB(GL_ARRAY_BUFFER, numBytes, NULL, GL_STREAM_DRAW);
     } else {
         glCreateBuffers(1, (GLuint*)&apiObject);
@@ -491,6 +502,8 @@ bool idVertexBuffer::AllocBufferObject(const void* data, int allocSize, bufferUs
     GLenum err = glGetError();
     if (err == GL_OUT_OF_MEMORY) {
         idLib::Warning("idVertexBuffer::AllocBufferObject: allocation failed");
+        // (the object it made, a ring's buffers too, are deleted: the buffer is left empty)
+        FreeBufferObject();
         return false;
     }
 
@@ -563,8 +576,8 @@ void idVertexBuffer::Update(const void* data, int updateSize, int offset) const 
         if (!glConfig.directStateAccess)
 #endif
         {
-            glBindBuffer(GL_ARRAY_BUFFER, apiObject);
-            glBufferSubData(GL_ARRAY_BUFFER, GetOffset() + offset, (GLsizeiptr)numBytes, data);
+            glBindBuffer(VB_UPLOAD_TARGET, apiObject);
+            glBufferSubData(VB_UPLOAD_TARGET, GetOffset() + offset, (GLsizeiptr)numBytes, data);
         }
 #ifndef ANDROID
         else {
@@ -581,7 +594,11 @@ void* idVertexBuffer::MapBuffer(bufferMapType_t mapType) {
     buffer = NULL;
 
 #ifdef ANDROID
-    if (isRingBuffer_ && mapType == BM_WRITE) {
+    if (isRingBuffer_ && mapType != BM_WRITE) {
+        // the CPU writes a ring, the GPU reads it: nothing maps it for reading (its storage is mapped for good)
+        idLib::FatalError("MapBuffer: a dynamic buffer mapped for reading");
+    }
+    if (isRingBuffer_) {
         currentSlot_ = ring_.AcquireSlot();
         apiObject = ring_.Buffer(currentSlot_);
 
@@ -600,22 +617,22 @@ void* idVertexBuffer::MapBuffer(bufferMapType_t mapType) {
     if (!glConfig.directStateAccess)
 #endif
     {
-        glBindBuffer(GL_ARRAY_BUFFER, apiObject);
+        glBindBuffer(VB_UPLOAD_TARGET, apiObject);
 
         if (mapType == BM_READ) {
 #ifndef ANDROID
             buffer = glMapBufferRange(GL_ARRAY_BUFFER_ARB, 0, GetAllocedSize(),
                 GL_MAP_READ_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
 #else
-            buffer = glMapBufferRange(GL_ARRAY_BUFFER, 0, GetAllocedSize(),
+            buffer = glMapBufferRange(VB_UPLOAD_TARGET, 0, GetAllocedSize(),
                                       GL_MAP_READ_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
 #endif
         } else if (mapType == BM_WRITE) {
 #ifdef ANDROID
-            glBufferData(GL_ARRAY_BUFFER, GetAllocedSize(), nullptr, GL_STREAM_DRAW);
-            buffer = glMapBufferRange(GL_ARRAY_BUFFER, 0, GetAllocedSize(),GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT );
+            glBufferData(VB_UPLOAD_TARGET, GetAllocedSize(), nullptr, GL_STREAM_DRAW);
+            buffer = glMapBufferRange(VB_UPLOAD_TARGET, 0, GetAllocedSize(),GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT );
 #else
-            buffer = glMapBufferRange(GL_ARRAY_BUFFER, 0, GetAllocedSize(),
+            buffer = glMapBufferRange(VB_UPLOAD_TARGET, 0, GetAllocedSize(),
                 GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
 #endif
         } else {
@@ -672,8 +689,8 @@ void idVertexBuffer::UnmapBuffer() {
     if (!glConfig.directStateAccess)
 #endif
     {
-        glBindBuffer(GL_ARRAY_BUFFER, apiObject);
-        if (!glUnmapBuffer(GL_ARRAY_BUFFER)) {
+        glBindBuffer(VB_UPLOAD_TARGET, apiObject);
+        if (!glUnmapBuffer(VB_UPLOAD_TARGET)) {
             idLib::Printf("idVertexBuffer::UnmapBuffer failed\n");
         }
     }
@@ -753,9 +770,9 @@ bool idIndexBuffer::AllocBufferObject(const void* data, int allocSize, bufferUsa
         if (apiObject == 0) {
             idLib::FatalError("idIndexBuffer::AllocBufferObject: failed");
         }
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, apiObject);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, numBytes, NULL, GL_STATIC_DRAW);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        glBindBuffer(IB_UPLOAD_TARGET, apiObject);
+        glBufferData(IB_UPLOAD_TARGET, numBytes, NULL, GL_STATIC_DRAW);
+        glBindBuffer(IB_UPLOAD_TARGET, 0);
     }
 #else
 
@@ -764,8 +781,8 @@ bool idIndexBuffer::AllocBufferObject(const void* data, int allocSize, bufferUsa
         if (apiObject == 0) {
             idLib::FatalError("idIndexBuffer::AllocBufferObject: failed");
         }
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, apiObject);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, numBytes, NULL, GL_STREAM_DRAW);
+        glBindBuffer(IB_UPLOAD_TARGET, apiObject);
+        glBufferData(IB_UPLOAD_TARGET, numBytes, NULL, GL_STREAM_DRAW);
     } else {
         glCreateBuffers(1, (GLuint*)&apiObject);
         if (apiObject == 0) {
@@ -778,6 +795,8 @@ bool idIndexBuffer::AllocBufferObject(const void* data, int allocSize, bufferUsa
     GLenum err = glGetError();
     if (err == GL_OUT_OF_MEMORY) {
         idLib::Warning("idIndexBuffer::AllocBufferObject: allocation failed");
+        // (the object it made, a ring's buffers too, are deleted: the buffer is left empty)
+        FreeBufferObject();
         return false;
     }
 
@@ -850,8 +869,8 @@ void idIndexBuffer::Update(const void* data, int updateSize, int offset) const {
         if (!glConfig.directStateAccess)
 #endif
         {
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, apiObject);
-            glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, GetOffset() + offset, (GLsizeiptr)numBytes, data);
+            glBindBuffer(IB_UPLOAD_TARGET, apiObject);
+            glBufferSubData(IB_UPLOAD_TARGET, GetOffset() + offset, (GLsizeiptr)numBytes, data);
         }
 #ifndef ANDROID
         else {
@@ -868,7 +887,11 @@ void* idIndexBuffer::MapBuffer(bufferMapType_t mapType) {
     buffer = NULL;
 
 #ifdef ANDROID
-    if (isRingBuffer_ && mapType == BM_WRITE) {
+    if (isRingBuffer_ && mapType != BM_WRITE) {
+        // the CPU writes a ring, the GPU reads it: nothing maps it for reading (its storage is mapped for good)
+        idLib::FatalError("MapBuffer: a dynamic buffer mapped for reading");
+    }
+    if (isRingBuffer_) {
         currentSlot_ = ring_.AcquireSlot();
         apiObject = ring_.Buffer(currentSlot_);
 
@@ -887,17 +910,17 @@ void* idIndexBuffer::MapBuffer(bufferMapType_t mapType) {
     if (!glConfig.directStateAccess)
 #endif
     {
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, apiObject);
+        glBindBuffer(IB_UPLOAD_TARGET, apiObject);
 
         if (mapType == BM_READ) {
-            buffer = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, GetAllocedSize(),
+            buffer = glMapBufferRange(IB_UPLOAD_TARGET, 0, GetAllocedSize(),
                                       GL_MAP_READ_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
         } else if (mapType == BM_WRITE) {
 #ifdef ANDROID
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, GetAllocedSize(), nullptr, GL_STREAM_DRAW);
-            buffer = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, GetAllocedSize(), GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+            glBufferData(IB_UPLOAD_TARGET, GetAllocedSize(), nullptr, GL_STREAM_DRAW);
+            buffer = glMapBufferRange(IB_UPLOAD_TARGET, 0, GetAllocedSize(), GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
 #else
-            buffer = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, GetAllocedSize(),
+            buffer = glMapBufferRange(IB_UPLOAD_TARGET, 0, GetAllocedSize(),
                 GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
 #endif
         } else {
@@ -954,8 +977,8 @@ void idIndexBuffer::UnmapBuffer() {
     if (!glConfig.directStateAccess)
 #endif
     {
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, apiObject);
-        if (!glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER)) {
+        glBindBuffer(IB_UPLOAD_TARGET, apiObject);
+        if (!glUnmapBuffer(IB_UPLOAD_TARGET)) {
             idLib::Printf("idIndexBuffer::UnmapBuffer failed\n");
         }
     }

@@ -816,6 +816,7 @@ void idSoundSystemLocal::EndLevelLoad(const char* mapstring)
 		common->Printf("sound: missing %s\n", efxname.c_str());
 		hardware->ShutdownReverbSystem();
 	}
+	hardware->PrintOutputStatus();
 
 
 	

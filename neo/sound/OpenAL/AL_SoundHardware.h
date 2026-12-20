@@ -66,6 +66,8 @@ public:
 	bool			IsReverbSupported() {
 		return hasEFX;
 	}
+
+	void			PrintOutputStatus();
 	
 	// OpenAL info
 	static void		PrintDeviceList( const char* list );

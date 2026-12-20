@@ -493,6 +493,69 @@ void idSoundHardware_OpenAL::Shutdown()
 	openalDevice = NULL;
 }
 
+/*
+========================
+idSoundHardware_OpenAL::PrintOutputStatus
+
+What the device really does, after OpenAL Soft read its config (ALSOFT_CONF: the launcher's alsoft.ini on Android,
+stereo-encoding = hrtf): the mixing rate, HRTF (ALC_SOFT_HRTF status and the data set) and the EFX sends. Printed at
+every level load, where the log keeps it (vivo drops the startup burst).
+========================
+*/
+void idSoundHardware_OpenAL::PrintOutputStatus()
+{
+	if( openalDevice == NULL )
+	{
+		common->Printf( "sound: no OpenAL device\n" );
+		return;
+	}
+	ALCint frequency = 0;
+	alcGetIntegerv( openalDevice, ALC_FREQUENCY, 1, &frequency );
+	ALCint sends = 0;
+	if( hasEFX )
+	{
+		alcGetIntegerv( openalDevice, ALC_MAX_AUXILIARY_SENDS, 1, &sends );
+	}
+	const char* hrtf = "not offered (no ALC_SOFT_HRTF)";
+	const ALCchar* hrtfName = NULL;
+	if( alcIsExtensionPresent( openalDevice, "ALC_SOFT_HRTF" ) )
+	{
+		ALCint status = 0;
+		alcGetIntegerv( openalDevice, ALC_HRTF_STATUS_SOFT, 1, &status );
+		switch( status )
+		{
+			case ALC_HRTF_ENABLED_SOFT:
+				hrtf = "on";
+				break;
+			case ALC_HRTF_REQUIRED_SOFT:
+				hrtf = "on (required)";
+				break;
+			case ALC_HRTF_HEADPHONES_DETECTED_SOFT:
+				hrtf = "on (headphones)";
+				break;
+			case ALC_HRTF_DENIED_SOFT:
+				hrtf = "off (denied by the config)";
+				break;
+			case ALC_HRTF_UNSUPPORTED_FORMAT_SOFT:
+				hrtf = "off (the output is not stereo)";
+				break;
+			default:
+				hrtf = "off";
+				break;
+		}
+		ALCint enabled = 0;
+		alcGetIntegerv( openalDevice, ALC_HRTF_SOFT, 1, &enabled );
+		if( enabled )
+		{
+			hrtfName = alcGetString( openalDevice, ALC_HRTF_SPECIFIER_SOFT );
+		}
+	}
+	const char* config = getenv( "ALSOFT_CONF" );
+	common->Printf( "sound: OpenAL %d Hz, HRTF %s%s%s%s, EFX %s (%d sends), config %s\n", frequency, hrtf,
+					hrtfName != NULL ? " '" : "", hrtfName != NULL ? hrtfName : "", hrtfName != NULL ? "'" : "",
+					hasEFX ? "on" : "off", sends, config != NULL ? config : "none (OpenAL defaults)" );
+}
+
 void idSoundHardware_OpenAL::ShutdownReverbSystem()
 {
 	if (!hasEFX) {

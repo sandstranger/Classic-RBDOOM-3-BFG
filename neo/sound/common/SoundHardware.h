@@ -61,6 +61,9 @@ public:
 
 	virtual bool			IsReverbSupported() = 0;
 
+	// one line on the console: what the output really does (OpenAL: rate, HRTF, EFX sends)
+	virtual void			PrintOutputStatus() {}
+
 protected:
 	friend class idSoundSample;
 	friend class idSoundVoice;

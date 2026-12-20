@@ -85,9 +85,7 @@ void RB_InitExposureReadback()
 		return;
 	}
 
-	GLint previousPackBuffer = 0;
-	glGetIntegerv( GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer );
-
+	// (nothing else binds GL_PIXEL_PACK_BUFFER: it is left at 0, no state query)
 	GLuint buffers[RB_EXPOSURE_READBACK_COUNT] = {};
 	glGenBuffers( RB_EXPOSURE_READBACK_COUNT, buffers );
 
@@ -111,7 +109,7 @@ void RB_InitExposureReadback()
 		}
 	}
 
-	glBindBuffer( GL_PIXEL_PACK_BUFFER, previousPackBuffer );
+	glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
 
 	if ( !success )
 	{
@@ -217,8 +215,7 @@ static bool RB_ReadExposurePixelsAsync( float* image )
 	if ( readyIndex >= 0 )
 	{
 		rbExposureReadbackSlot_t& slot = rbExposureReadbackSlots[readyIndex];
-		GLint previousPackBuffer = 0;
-		glGetIntegerv( GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer );
+		// (GL_PIXEL_PACK_BUFFER is this code's alone, left at 0: no state query a frame)
 		glBindBuffer( GL_PIXEL_PACK_BUFFER, slot.buffer );
 
 		const void* mapped = glMapBufferRange( GL_PIXEL_PACK_BUFFER, 0, RB_EXPOSURE_READBACK_BYTES, GL_MAP_READ_BIT );
@@ -229,7 +226,7 @@ static bool RB_ReadExposurePixelsAsync( float* image )
 			mapSucceeded = ( glUnmapBuffer( GL_PIXEL_PACK_BUFFER ) == GL_TRUE );
 		}
 
-		glBindBuffer( GL_PIXEL_PACK_BUFFER, previousPackBuffer );
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
 		glDeleteSync( slot.fence );
 		slot.fence = nullptr;
 		slot.sequence = 0;
@@ -251,12 +248,10 @@ static bool RB_ReadExposurePixelsAsync( float* image )
 	rbExposureReadbackSlot_t& writeSlot = rbExposureReadbackSlots[writeIndex];
 	if ( writeSlot.fence == nullptr && writeSlot.buffer != 0 )
 	{
-		GLint previousPackBuffer = 0;
-		glGetIntegerv( GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer );
 		glBindBuffer( GL_PIXEL_PACK_BUFFER, writeSlot.buffer );
 		glReadPixels( 0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, NULL );
 		GLsync fence = glFenceSync( GL_SYNC_GPU_COMMANDS_COMPLETE, 0 );
-		glBindBuffer( GL_PIXEL_PACK_BUFFER, previousPackBuffer );
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
 
 		if ( fence == nullptr )
 		{

@@ -874,6 +874,17 @@ void idRenderBackend::Shutdown()
 	}
 	shadowCacheSize = 0;
 #endif
+	// the frame fences and the swap fences while the context lives: g_frameFences is a global, its destructor ran
+	// glDeleteSync in exit() on a context already gone
+	g_frameFences.Shutdown();
+	for( int i = 0; i < 2; i++ )
+	{
+		if( renderSync[i] != nullptr )
+		{
+			glDeleteSync( renderSync[i] );
+			renderSync[i] = nullptr;
+		}
+	}
 	GLimp_Shutdown();
 }
 
@@ -1670,6 +1681,9 @@ GPU is done with the slot, instead of a new glBufferData allocation per draw.
 =============
 */
 static idGLBufferRing*	s_instanceRing = NULL;		// destroyed in idRenderBackend::Shutdown
+// the frame the ring's slot was last written in: a later frame starts it over (a slot compare missed a frame that comes
+// back to the same slot after frames that streamed nothing, and went on appending until the slot was full)
+static uint64_t			s_instanceRingFrame = ~( uint64_t )0;
 static int				s_instanceRingSlot = -1;
 static GLsizeiptr		s_instanceRingUsed = 0;
 static const GLsizeiptr	INSTANCE_RING_SIZE = 1024 * 1024;
@@ -1696,8 +1710,9 @@ static bool R_StreamInstanceData( const void* data, GLsizeiptr bytes, GLuint& bu
 	}
 
 	const int slot = g_frameFences.CurrentSlot();
-	if( slot != s_instanceRingSlot )
+	if( g_frameFences.FrameIndex() != s_instanceRingFrame )
 	{
+		s_instanceRingFrame = g_frameFences.FrameIndex();
 		s_instanceRingSlot = slot;
 		s_instanceRingUsed = 0;
 	}
@@ -1729,6 +1744,7 @@ static void R_ShutdownInstanceStream()
 		s_instanceRing = NULL;
 	}
 	s_instanceRingSlot = -1;
+	s_instanceRingFrame = ~( uint64_t )0;
 	s_instanceRingUsed = 0;
 }
 
@@ -1742,6 +1758,7 @@ EXT_buffer_storage; otherwise a buffer of its own that is orphaned for every upl
 =============
 */
 static idGLBufferRing*	s_lightBatchRing = NULL;
+static uint64_t			s_lightBatchRingFrame = ~( uint64_t )0;	// as s_instanceRingFrame
 static int				s_lightBatchRingSlot = -1;
 static GLsizeiptr		s_lightBatchRingUsed = 0;
 static GLuint			s_lightBatchBuffer = 0;
@@ -1766,8 +1783,9 @@ bool idRenderBackend::UploadLightBatchData( const float* data, int numVec4s, uns
 		if( s_lightBatchRing->IsPersistent() )
 		{
 			const int slot = g_frameFences.CurrentSlot();
-			if( slot != s_lightBatchRingSlot )
+			if( g_frameFences.FrameIndex() != s_lightBatchRingFrame )
 			{
+				s_lightBatchRingFrame = g_frameFences.FrameIndex();
 				s_lightBatchRingSlot = slot;
 				s_lightBatchRingUsed = 0;
 			}
@@ -1812,6 +1830,7 @@ static void R_ShutdownLightBatchStream()
 		s_lightBatchBuffer = 0;
 	}
 	s_lightBatchRingSlot = -1;
+	s_lightBatchRingFrame = ~( uint64_t )0;
 	s_lightBatchRingUsed = 0;
 }
 
@@ -1825,6 +1844,7 @@ with a slot per frame like the light data, or a buffer of its own orphaned for e
 =============
 */
 static idGLBufferRing*	s_lightBatchIndexRing = NULL;
+static uint64_t			s_lightBatchIndexRingFrame = ~( uint64_t )0;	// as s_instanceRingFrame
 static int				s_lightBatchIndexRingSlot = -1;
 static GLsizeiptr		s_lightBatchIndexRingUsed = 0;
 static GLuint			s_lightBatchIndexBuffer = 0;
@@ -1853,8 +1873,9 @@ bool idRenderBackend::UploadLightBatchIndexes( const uint32* indexes, int numInd
 		if( s_lightBatchIndexRing->IsPersistent() )
 		{
 			const int slot = g_frameFences.CurrentSlot();
-			if( slot != s_lightBatchIndexRingSlot )
+			if( g_frameFences.FrameIndex() != s_lightBatchIndexRingFrame )
 			{
+				s_lightBatchIndexRingFrame = g_frameFences.FrameIndex();
 				s_lightBatchIndexRingSlot = slot;
 				s_lightBatchIndexRingUsed = 0;
 			}
@@ -1899,6 +1920,7 @@ static void R_ShutdownLightBatchIndexStream()
 		s_lightBatchIndexBuffer = 0;
 	}
 	s_lightBatchIndexRingSlot = -1;
+	s_lightBatchIndexRingFrame = ~( uint64_t )0;
 	s_lightBatchIndexRingUsed = 0;
 }
 #endif

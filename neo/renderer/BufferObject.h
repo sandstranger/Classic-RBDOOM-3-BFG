@@ -64,8 +64,10 @@ public:
     static constexpr GLuint64 WAIT_STEP_NS = 50'000'000;		// a warning after 20 of them, the wait goes on
 
     idGLFrameFenceRing() = default;
-    ~idGLFrameFenceRing() { Shutdown(); }
+    // no GL here: a global, destroyed by exit() after the context is gone (idRenderBackend::Shutdown frees the fences)
+    ~idGLFrameFenceRing() = default;
 
+    // the fences deleted, while the context lives (idRenderBackend::Shutdown)
     void Shutdown();
     int  CurrentSlot() const;
     void BeginFrame();

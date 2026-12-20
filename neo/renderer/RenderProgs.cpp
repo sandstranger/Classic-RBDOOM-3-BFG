@@ -263,6 +263,7 @@ void idRenderProgManager::Init()
 		{ BUILTIN_MOTION_BLUR_FILMIC, "motionBlur.vfp", "_filmic", IDBIT( FILMIC_OUTPUT ), false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
 		{ BUILTIN_TONEMAP_FILMIC, "tonemap", "_filmic", IDBIT( FILMIC_OUTPUT ), false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
 		{ BUILTIN_SMAA_NEIGHBORHOOD_BLENDING_FILMIC, "SMAA_final", "_filmic", IDBIT( FILMIC_OUTPUT ), false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
+		{ BUILTIN_SCENE_RESTORE, "_engine_scenerestore", "", 0, false, SHADER_STAGE_DEFAULT, LAYOUT_DRAW_VERT },
 #endif
 	};
 	int numBuiltins = sizeof( builtins ) / sizeof( builtins[0] );

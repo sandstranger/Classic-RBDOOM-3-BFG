@@ -878,6 +878,31 @@ static const char* const tileSSAOApplyFragmentShader =
 	"}\n";
 
 /*
+================================================================================================
+
+THE SCENE GOING ON AFTER A CAPTURE
+
+A view's capture of _currentRender (idRenderBackend::RestartSceneForCapture) ended the scene's render pass: the next one,
+in fresh targets, begins with this draw over the whole target, texel for texel, the colour and the depth (gl_FragDepth)
+the ended pass stored. Nothing is loaded into the tiles; _currentRender and _currentDepth are those textures.
+
+================================================================================================
+*/
+
+static const char* const sceneRestoreFragmentShader =
+	"uniform highp sampler2D samp0;	// the colour of the ended pass (sRGB of the HDR scene: decoded here, encoded again by the target)\n"
+	"uniform highp sampler2D samp1;	// its depth stencil, the depth in .r\n"
+	"\n"
+	"layout( location = 0 ) out highp vec4 fo_Color;\n"
+	"\n"
+	"void main()\n"
+	"{\n"
+	"	ivec2 texel = ivec2( gl_FragCoord.xy );\n"
+	"	fo_Color = texelFetch( samp0, texel, 0 );\n"
+	"	gl_FragDepth = texelFetch( samp1, texel, 0 ).r;\n"
+	"}\n";
+
+/*
 ==================
 R_IsEngineShader
 ==================
@@ -1018,6 +1043,10 @@ static bool R_EngineShaderSource( const char* name, const char* suffix, rpStage_
 			parms = shadowCopyFragmentParms;
 			numParms = sizeof( shadowCopyFragmentParms ) / sizeof( shadowCopyFragmentParms[0] );
 		}
+	}
+	else if( idStr::Icmp( name, "_engine_scenerestore" ) == 0 )
+	{
+		body = ( stage == SHADER_STAGE_VERTEX ) ? screenQuadVertexShader : sceneRestoreFragmentShader;
 	}
 	else if( idStr::Icmp( name, "_engine_tilecasters" ) == 0 )
 	{

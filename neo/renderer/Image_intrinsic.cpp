@@ -1016,10 +1016,15 @@ void idImageManager::CreateIntrinsicImages()
 	ssaoImage[1] = ( this->*RenderTargetFromFunction )( "_ssao1", R_TileSSAOImage );
 	postImage[0] = ( this->*RenderTargetFromFunction )( "_post0", R_PostImage );
 	postImage[1] = ( this->*RenderTargetFromFunction )( "_post1", R_PostImage );
+	// the scene's colour and depth the view goes on in after a capture of _currentRender (Framebuffer::SwapSceneTargets)
+	currentRenderHDRTwinImage = ( this->*RenderTargetFromFunction )( "_currentRenderHDR_b", R_HDR_RGBA16FImage_ResNative );
+	postTwinImage = ( this->*RenderTargetFromFunction )( "_post0_b", R_PostImage );
+	currentDepthTwinImage = ( this->*RenderTargetFromFunction )( "_currentDepth_b", R_DepthImage );
 #else
 	ssaoDepthImage = NULL;
 	ssaoImage[0] = ssaoImage[1] = NULL;
 	postImage[0] = postImage[1] = NULL;
+	currentRenderHDRTwinImage = postTwinImage = currentDepthTwinImage = NULL;
 #endif
 	// RB end
 

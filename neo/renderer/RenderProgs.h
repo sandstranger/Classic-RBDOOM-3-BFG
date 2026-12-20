@@ -826,6 +826,14 @@ public:
 	{
 		BindShader_Builtin( BUILTIN_TILE_SSAO_APPLY );
 	}
+	void	BindShader_SceneRestore()
+	{
+		BindShader_Builtin( BUILTIN_SCENE_RESTORE );
+	}
+	bool	SceneRestoreShaderReady() const
+	{
+		return EngineProgramReady( BUILTIN_SCENE_RESTORE );
+	}
 	bool	TileSSAOShadersReady() const
 	{
 		return EngineProgramReady( BUILTIN_TILE_SSAO ) && EngineProgramReady( BUILTIN_TILE_SSAO_BLUR ) && EngineProgramReady( BUILTIN_TILE_SSAO_APPLY );
@@ -1030,6 +1038,8 @@ private:
 		BUILTIN_MOTION_BLUR_FILMIC,
 		BUILTIN_TONEMAP_FILMIC,
 		BUILTIN_SMAA_NEIGHBORHOOD_BLENDING_FILMIC,
+		// the colour and depth of the scene's render pass that a capture ended, into the next one (RestartSceneForCapture)
+		BUILTIN_SCENE_RESTORE,
 #endif
 
 		MAX_BUILTINS

@@ -427,6 +427,10 @@ public:
 	}
 	bool		EnsureAllocated();
 	void		ReleaseStorage();
+#if defined( ANDROID ) && !defined( USE_VULKAN )
+	// the GPU storage of two images of one description changes places (Framebuffer::SwapSceneTargets)
+	void		SwapStorage( idImage* other );
+#endif
 	GLuint				texnum;				// gl texture binding
 private:
 	friend class idImageManager;
@@ -697,6 +701,11 @@ public:
 	idImage*			ssaoImage[2];
 	// the finished frame of Android on its way through motion blur, SMAA and the filmic effects (SetupPostChain)
 	idImage*			postImage[2];
+	// the twins of the scene's colour (_currentRenderHDR, _post0) and depth (_currentDepth): a view's capture of
+	// _currentRender ends the scene's render pass and the view goes on in them (Framebuffer::SwapSceneTargets)
+	idImage*			currentRenderHDRTwinImage;
+	idImage*			postTwinImage;
+	idImage*			currentDepthTwinImage;
 	// RB end
 	idImage* 			scratchImage;
 	idImage* 			scratchImage2;

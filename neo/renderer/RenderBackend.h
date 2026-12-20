@@ -620,6 +620,9 @@ private:
 	void				BindFilmicGrain( int unit );
 	bool				MotionBlurWanted() const;
 	void				MotionBlurMask();
+	// a view's capture of _currentRender with no break of the scene's render pass (Framebuffer::SwapSceneTargets)
+	bool				RestartSceneForCapture( const viewDef_t* _viewDef, int x, int y, int w, int h );
+	bool				ViewCapturesRender( const viewDef_t* view ) const;
 #endif
 	void				DrawScreenSpaceGlobalIllumination( const viewDef_t* _viewDef );
 	

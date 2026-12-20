@@ -613,6 +613,7 @@ enum optionalTargetGroup_t
 	RTG_TILE_SSAO,
 	RTG_POST0,
 	RTG_POST1,
+	RTG_SCENE_TWIN,				// the twins of the scene's colour and depth (Framebuffer::SwapSceneTargets)
 	RTG_SHADOW_ATLAS_PAGE1,		// the frame atlas's further pages: RTG_SHADOW_ATLAS_PAGE1 + page - 1
 	RTG_SHADOW_LOD0 = RTG_SHADOW_ATLAS_PAGE1 + MAX_SHADOW_ATLAS_PAGES - 1,
 	RTG_NUM = RTG_SHADOW_LOD0 + MAX_SHADOWMAP_RESOLUTIONS
@@ -761,6 +762,12 @@ static void R_ReleaseTargetGroup( optionalTargetGroup_t group )
 			R_ReleaseImage( globalImages->ssaoImage[0] );
 			R_ReleaseImage( globalImages->ssaoImage[1] );
 			break;
+		case RTG_SCENE_TWIN:
+			// what a capture left: attached nowhere (hdrFBO, hdrResolveFBO and postFBO[0] went on in the scene's images)
+			R_ReleaseImage( globalImages->currentRenderHDRTwinImage );
+			R_ReleaseImage( globalImages->postTwinImage );
+			R_ReleaseImage( globalImages->currentDepthTwinImage );
+			break;
 		case RTG_POST0:
 		case RTG_POST1:
 		{
@@ -795,6 +802,9 @@ static void R_ReleaseTargetGroup( optionalTargetGroup_t group )
 
 // the MSAA samples of hdrFBO could not be used by the driver, the scene stays single sampled
 static bool s_sceneMultisampleFailed = false;
+// the driver refused the depth stencil texture of the multisampled scene (EXT_multisampled_render_to_texture2): the
+// renderbuffer, the captures of _currentRender copy then (Framebuffer::AttachImagesMultisample)
+static bool s_msaaDepthTextureRefused = false;
 
 /*
 ==================
@@ -819,7 +829,9 @@ static int R_SceneMultisamples( const char** whyNot )
 	// (CopySceneDepth), nothing draws into them after it. With HDR the tonemap comes between: a blit of its samples
 	// would read the buffer mid-scene, which EXT_multisampled_render_to_texture2 warns may downsample it before the
 	// following draws. SSAO has a depth pass of its own (the tile SSAO).
-	if( r_useHDR.GetBool() && r_motionBlur.GetInteger() > 0 )
+	// Now the depth stencil is a texture with the samples on the tile (AttachImagesMultisample): resolved when the scene's
+	// render pass ends, read by the motion blur as it is. Only a driver that refused that texture has the renderbuffer.
+	if( r_useHDR.GetBool() && r_motionBlur.GetInteger() > 0 && s_msaaDepthTextureRefused )
 	{
 		*whyNot = "r_motionBlur reads the scene depth from a texture";
 		return 0;
@@ -855,17 +867,17 @@ bool Framebuffer::EnsureSceneTargets( bool ldr )
 	color->Resize( w, h );
 	depth->Resize( w, h );
 
-	// a multisampled scene has its depth stencil in a renderbuffer of hdrFBO: the depth texture
-	// only gets storage for a single sampled one
+	// the depth stencil is the texture, a multisampled scene's samples on the tile (AttachImagesMultisample); a driver
+	// that refuses that has a renderbuffer of hdrFBO for it
 	const char* whyNot;
 	int samples = R_SceneMultisamples( &whyNot );
-	if( !color->EnsureAllocated() || ( samples == 0 && !depth->EnsureAllocated() ) )
+	if( !color->EnsureAllocated() || !depth->EnsureAllocated() )
 	{
 		return false;
 	}
 
 	Framebuffer* fbo = globalFramebuffers.hdrFBO;
-	const bool depthAttached = ( samples > 0 ) || ( fbo->GetDepthAttachment() == depth->texnum );
+	const bool depthAttached = ( fbo->GetDepthAttachment() == depth->texnum ) || ( samples > 0 && s_msaaDepthTextureRefused && fbo->msaaDepthStencil != 0 );
 	if( fbo->GetColorAttachment( 0 ) != color->texnum || !depthAttached || fbo->GetWidth() != w || fbo->GetHeight() != h
 		|| fbo->GetSamples() != samples )
 	{
@@ -886,13 +898,27 @@ bool Framebuffer::EnsureSceneTargets( bool ldr )
 			// which is complete all the same: the depth attachment is checked too
 			GLint depthType = GL_NONE;
 			GLint depthName = 0;
-			const GLenum error = glGetError();
-			const GLenum status = glCheckFramebufferStatus( GL_FRAMEBUFFER );
+			GLenum error = glGetError();
+			GLenum status = glCheckFramebufferStatus( GL_FRAMEBUFFER );
 			glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &depthType );
 			glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &depthName );
 
-			if( error != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE || depthType != GL_RENDERBUFFER || ( GLuint )depthName != fbo->msaaDepthStencil
-				|| fbo->msaaDepthStencil == 0 )
+			const bool depthTextureOK = depthType == GL_TEXTURE && ( GLuint )depthName == depth->texnum;
+			if( !s_msaaDepthTextureRefused && ( error != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE || !depthTextureOK ) )
+			{
+				// the depth stencil texture with samples on the tile refused: the renderbuffer
+				common->Printf( "HDR scene: the multisampled depth stencil texture is refused (error 0x%x, status 0x%x), a renderbuffer\n", error, status );
+				s_msaaDepthTextureRefused = true;
+				fbo->AttachImagesMultisample( color, depth, samples, w, h );
+				error = glGetError();
+				status = glCheckFramebufferStatus( GL_FRAMEBUFFER );
+				glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &depthType );
+				glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &depthName );
+			}
+			const bool depthOK = s_msaaDepthTextureRefused
+				? ( depthType == GL_RENDERBUFFER && ( GLuint )depthName == fbo->msaaDepthStencil && fbo->msaaDepthStencil != 0 )
+				: ( depthType == GL_TEXTURE && ( GLuint )depthName == depth->texnum );
+			if( error != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE || !depthOK )
 			{
 				common->Warning( "r_hdrMultisample: the HDR scene can't be rendered with %dx MSAA (error 0x%x, status 0x%x), it stays single sampled",
 								 samples, error, status );
@@ -906,7 +932,8 @@ bool Framebuffer::EnsureSceneTargets( bool ldr )
 			}
 			else
 			{
-				common->Printf( "HDR scene: %dx MSAA, the color resolved on the tile, the depth stencil in a multisampled renderbuffer\n", samples );
+				common->Printf( "HDR scene: %dx MSAA, the color and the depth stencil resolved on the tile%s\n", samples,
+								s_msaaDepthTextureRefused ? " (the depth stencil a multisampled renderbuffer)" : "" );
 			}
 		}
 		else if( whyNot != NULL )
@@ -920,6 +947,67 @@ bool Framebuffer::EnsureSceneTargets( bool ldr )
 	R_AttachColor( globalFramebuffers.hdrResolveFBO, color, w, h );
 
 	R_MarkTargetGroup( RTG_SCENE );
+	return true;
+}
+
+/*
+==================
+Framebuffer::SwapSceneTargets
+
+A view's capture of _currentRender (idRenderBackend::RestartSceneForCapture): the bound scene's render pass ends with its
+colour and depth stored, its stencil invalidated; the scene's images take the storage of their twins and hdrFBO goes on
+in it (hdrResolveFBO with it, postFBO[0] for a scene of _post0). The twins hold what the pass stored. No status check:
+the same formats and size as the attachments checked by EnsureSceneTargets.
+==================
+*/
+static void R_ReattachColor( Framebuffer* fbo, idImage* image )
+{
+	if( fbo == NULL || fbo->GetColorAttachment( 0 ) == image->texnum || fbo->GetNumAttachments() == 0 )
+	{
+		return;
+	}
+	idScopedFramebufferBind bind( fbo );
+	fbo->AttachImage2D( GL_TEXTURE_2D, image, 0, 0 );
+}
+
+bool Framebuffer::SwapSceneTargets( bool ldr, idImage*& oldColor, idImage*& oldDepth )
+{
+	Framebuffer* fbo = globalFramebuffers.hdrFBO;
+	idImage* color = ldr ? globalImages->postImage[0] : globalImages->currentRenderHDRImage;
+	idImage* colorTwin = ldr ? globalImages->postTwinImage : globalImages->currentRenderHDRTwinImage;
+	idImage* depth = globalImages->currentDepthImage;
+	idImage* depthTwin = globalImages->currentDepthTwinImage;
+	if( fbo == nullptr || !fbo->IsBound() || color == NULL || colorTwin == NULL || depthTwin == NULL || !color->IsLoaded() || !depth->IsLoaded()
+			|| fbo->GetColorAttachment( 0 ) != color->texnum || fbo->GetDepthAttachment() != depth->texnum )
+	{
+		return false;
+	}
+	const int w = fbo->GetWidth();
+	const int h = fbo->GetHeight();
+	colorTwin->Resize( w, h );
+	depthTwin->Resize( w, h );
+	if( !colorTwin->EnsureAllocated() || !depthTwin->EnsureAllocated()
+			|| colorTwin->GetOpts().format != color->GetOpts().format || depthTwin->GetOpts().format != depth->GetOpts().format
+			|| color->GetOpts().width != w || color->GetOpts().height != h )
+	{
+		return false;
+	}
+	R_MarkTargetGroup( RTG_SCENE_TWIN );
+
+	// the render pass ends: its colour and depth stored (read by the draw that starts the next one), its stencil not
+	const GLenum stencil[] = { GL_STENCIL_ATTACHMENT };
+	fbo->InvalidateAttachments( stencil, 1 );
+
+	color->SwapStorage( colorTwin );
+	depth->SwapStorage( depthTwin );
+	fbo->AttachImagesMultisample( color, depth, fbo->GetSamples(), w, h );
+	R_ReattachColor( globalFramebuffers.hdrResolveFBO, color );
+	if( ldr )
+	{
+		R_ReattachColor( globalFramebuffers.postFBO[0], color );
+	}
+	oldColor = colorTwin;
+	oldDepth = depthTwin;
 	return true;
 }
 
@@ -1336,12 +1424,21 @@ void Framebuffer::UpdateOptionalTargets()
 		}
 	}
 
-	if( !postEffects )
+	// (a frame without HDR and effects draws into _post0 too when a view captures _currentRender, see SetupPostChain:
+	// its targets stay while such frames come)
+	auto idle = [idleFrames]( optionalTargetGroup_t group )
+	{
+		return s_renderTargetFrame - s_targetGroups[group].lastUsedFrame > idleFrames;
+	};
+	if( !postEffects && idle( RTG_POST0 ) )
 	{
 		R_ReleaseTargetGroup( RTG_POST0 );
+	}
+	if( !postEffects )
+	{
 		R_ReleaseTargetGroup( RTG_POST1 );
 	}
-	if( !r_useHDR.GetBool() && !postEffects )
+	if( !r_useHDR.GetBool() && !postEffects && idle( RTG_SCENE ) )
 	{
 		R_ReleaseTargetGroup( RTG_SCENE );
 	}
@@ -1354,6 +1451,15 @@ void Framebuffer::UpdateOptionalTargets()
 			R_DetachFramebuffer( globalFramebuffers.hdrResolveFBO );
 		}
 		R_ReleaseImage( globalImages->currentRenderHDRImage );
+	}
+	if( idle( RTG_SCENE_TWIN ) )
+	{
+		R_ReleaseTargetGroup( RTG_SCENE_TWIN );
+	}
+	else
+	{
+		// the twin of the scene's colour that this setting does not use
+		R_ReleaseImage( r_useHDR.GetBool() ? globalImages->postTwinImage : globalImages->currentRenderHDRTwinImage );
 	}
 	if( !r_useHDR.GetBool() )
 	{
@@ -2586,21 +2692,36 @@ void Framebuffer::AttachImagesMultisample(const idImage* color, const idImage* d
     if (samples > 0 && glConfig.hasMSAAEXT && glRenderbufferStorageMultisampleEXT != nullptr)
     {
         // The color keeps its single sample storage, its samples only exist on the tile and are resolved into it.
-        // The depth stencil is a renderbuffer: EXT_multisampled_render_to_texture2 discards a multisampled depth
-        // stencil texture at every resolve (any break of the render pass: a shadow map outside the atlas, the copy
-        // of _currentRender), while a depth stencil renderbuffer keeps its samples, so the depth tests (EQUAL of the
-        // interactions) and the stencil shadows after a break still see every sample.
-        if (msaaDepthStencil == 0)
-        {
-            glGenRenderbuffers(1, &msaaDepthStencil);
-        }
-        glBindRenderbuffer(GL_RENDERBUFFER, msaaDepthStencil);
-        glRenderbufferStorageMultisampleEXT(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width_, height_);
-        glBindRenderbuffer(GL_RENDERBUFFER, 0);
-
+        // So does the depth stencil (EXT_multisampled_render_to_texture2): its texture gets the resolved depth when the
+        // render pass ends, which a capture of _currentRender reads to go on in fresh targets without a break of the
+        // render pass (idRenderBackend::RestartSceneForCapture) and the motion blur reads after the view (_currentDepth).
+        // A break of the render pass would discard its samples (a renderbuffer kept them across one): the view's render
+        // pass has none. A driver that refuses the texture (EnsureSceneTargets) has the renderbuffer.
         glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color->texnum, 0, samples);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, msaaDepthStencil);
-        TrackDepthAttachment(0, 0);
+        const bool useDepthTexture = !s_msaaDepthTextureRefused && GLAD_GL_EXT_multisampled_render_to_texture2
+            && depthStencil != nullptr && depthStencil->IsLoaded();
+        if (useDepthTexture)
+        {
+            glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, depthStencil->texnum, 0, samples);
+            TrackDepthAttachment(depthStencil->texnum, GL_DEPTH_STENCIL_ATTACHMENT);
+            if (msaaDepthStencil != 0)
+            {
+                glDeleteRenderbuffers(1, &msaaDepthStencil);
+                msaaDepthStencil = 0;
+            }
+        }
+        else
+        {
+            if (msaaDepthStencil == 0)
+            {
+                glGenRenderbuffers(1, &msaaDepthStencil);
+            }
+            glBindRenderbuffer(GL_RENDERBUFFER, msaaDepthStencil);
+            glRenderbufferStorageMultisampleEXT(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width_, height_);
+            glBindRenderbuffer(GL_RENDERBUFFER, 0);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, msaaDepthStencil);
+            TrackDepthAttachment(0, 0);
+        }
     }
     else
     {
@@ -2622,7 +2743,7 @@ void Framebuffer::AttachImagesMultisample(const idImage* color, const idImage* d
         R_DirectDeleteTextures(1, &colorTextures[0]);
         colorTextures[0] = 0;
     }
-    if (depthTexture != 0 && (samples > 0 || depthTexture != depthStencil->texnum))
+    if (depthTexture != 0 && depthTexture != depthStencil->texnum)
     {
         R_DirectDeleteTextures(1, &depthTexture);
         depthTexture = 0;

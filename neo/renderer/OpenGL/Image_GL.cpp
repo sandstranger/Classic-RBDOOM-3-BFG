@@ -491,10 +491,84 @@ Bind
 Automatically enables 2D mapping or cube mapping if needed
 ==============
 */
+#if defined( ANDROID ) && !defined( USE_VULKAN )
+/*
+====================
+R_SetImageBindAlias / R_ClearImageBindAliases
+
+idRenderBackend::RestartSceneForCapture: for the rest of a view, _currentRender and _currentDepth are the textures the
+scene's render pass stored at the capture (Framebuffer::SwapSceneTargets), bound in their place: no copy. A texture
+sampled nearest as the scene (the HDR scene) is filtered linearly as the copy was while it stands for _currentRender.
+====================
+*/
+static const idImage*	s_bindAliasImage[2] = { NULL, NULL };
+static GLuint			s_bindAliasTexture[2] = { 0, 0 };
+static bool				s_bindAliasLinear[2] = { false, false };
+
+static void R_SetAliasFilter( GLuint texture, GLint filter ) {
+    R_DirectBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+}
+
+static void R_DropImageBindAlias( int slot ) {
+    if (s_bindAliasImage[slot] == NULL) {
+        return;
+    }
+    if (s_bindAliasLinear[slot]) {
+        R_SetAliasFilter(s_bindAliasTexture[slot], GL_NEAREST);
+    }
+    s_bindAliasImage[slot] = NULL;
+    s_bindAliasTexture[slot] = 0;
+    s_bindAliasLinear[slot] = false;
+}
+
+void R_SetImageBindAlias( int slot, const idImage* image, GLuint texture, bool linear ) {
+    R_DropImageBindAlias(slot);
+    if (image == NULL || texture == 0) {
+        return;
+    }
+    if (linear) {
+        R_SetAliasFilter(texture, GL_LINEAR);
+    }
+    s_bindAliasImage[slot] = image;
+    s_bindAliasTexture[slot] = texture;
+    s_bindAliasLinear[slot] = linear;
+}
+
+void R_ClearImageBindAliases() {
+    R_DropImageBindAlias(0);
+    R_DropImageBindAlias(1);
+}
+
+template< class T > static void R_SwapField( T& a, T& b ) {
+    const T t = a;
+    a = b;
+    b = t;
+}
+
+void idImage::SwapStorage( idImage* other ) {
+    // render targets of one generator and size: their options are the same, their GL objects change places
+    R_SwapField(texnum, other->texnum);
+    R_SwapField(internalFormat, other->internalFormat);
+    R_SwapField(dataFormat, other->dataFormat);
+    R_SwapField(dataType, other->dataType);
+    R_SwapField(renderTargetPoolAllocated, other->renderTargetPoolAllocated);
+    R_SwapField(actuallyloaded, other->actuallyloaded);
+}
+#endif
+
 void idImage::Bind() {
     RENDERLOG_PRINTF("idImage::Bind( %s )\n", GetName());
 
-
+    GLuint bound = TEXTURE_NOT_LOADED;
+#if defined( ANDROID ) && !defined( USE_VULKAN )
+    // _currentRender / _currentDepth where a capture left them (R_SetImageBindAlias): no load of the copy image
+    if (this == s_bindAliasImage[0] || this == s_bindAliasImage[1]) {
+        bound = (this == s_bindAliasImage[0]) ? s_bindAliasTexture[0] : s_bindAliasTexture[1];
+    } else
+#endif
+    {
 #if ANDROID
     // (a load of LoadLevelImages still on the image loader's threads is finished first)
     const bool needsLoad = !IsLoaded() || pendingLoad != nullptr;
@@ -503,6 +577,8 @@ void idImage::Bind() {
 #endif
     if (needsLoad) {
         ActuallyLoadImage(true);
+    }
+    bound = texnum;
     }
 
     const int texUnit = tr.backend.GetCurrentTextureUnit();
@@ -522,12 +598,12 @@ void idImage::Bind() {
             currentMap = &tmu->current2DMap;
         }
     }
-    if (*currentMap != texnum || currentMap == &uncachedMap || !r_useStateCaching.GetBool()) {
+    if (*currentMap != bound || currentMap == &uncachedMap || !r_useStateCaching.GetBool()) {
 
 #if !defined(USE_GLES2) && !defined(USE_GLES3) && !ANDROID
         if( glConfig.directStateAccess )
         {
-            glBindTextureUnit( texUnit, texnum );
+            glBindTextureUnit( texUnit, bound );
         }
         else
 #endif
@@ -553,9 +629,9 @@ void idImage::Bind() {
                 glActiveTexture(GL_TEXTURE0 + texUnit);
                 glcontext.activeTextureUnit = texUnit;
             }
-            glBindTexture(target, texnum);
+            glBindTexture(target, bound);
         }
-        *currentMap = texnum;
+        *currentMap = bound;
     }
 
 }
@@ -673,6 +749,14 @@ void idImage::CopyFramebuffer(int x, int y, int imageWidth, int imageHeight, boo
         CopyFramebufferDSA(x, y, imageWidth, imageHeight, forceLDR);
     }
 #else
+#if !defined( USE_VULKAN )
+    // a copy into the image: it is itself again, no texture of a capture stands for it
+    for (int slot = 0; slot < 2; slot++) {
+        if (s_bindAliasImage[slot] == this) {
+            R_DropImageBindAlias(slot);
+        }
+    }
+#endif
     // the multisampled HDR scene is read single sampled, see Framebuffer::BeginSceneRead
     const bool sceneRead = Framebuffer::BeginSceneRead();
     CopyFramebufferLegacy(x, y, imageWidth, imageHeight, forceLDR);

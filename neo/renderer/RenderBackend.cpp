@@ -1094,6 +1094,10 @@ void idRenderBackend::ResetViewportAndScissorToDefaultCamera( const viewDef_t* _
 extern idCVar rs_enable;
 static idCVar r_postEffectTargets( "r_postEffectTargets", "1", CVAR_RENDERER | CVAR_BOOL, "motion blur, SMAA and the filmic effects read the frame as it was drawn, 0: copies of the back buffer" );
 static idCVar r_postEffectFolding( "r_postEffectFolding", "1", CVAR_RENDERER | CVAR_BOOL, "the filmic effects in the pass of the frame's last effect (the tonemap, the motion blur or SMAA): no pass of their own (0: a pass)" );
+static idCVar r_sceneRestart( "r_sceneRestart", "1", CVAR_RENDERER | CVAR_BOOL, "a view's capture of _currentRender ends the scene's render pass and the view goes on in fresh targets one draw starts from the old ones (nothing loaded, no copy); 0: the copy, the render pass resumed" );
+// Image_GL.cpp: _currentRender / _currentDepth bound as the textures a capture left (RestartSceneForCapture)
+void R_SetImageBindAlias( int slot, const idImage* image, GLuint texture, bool linear );
+void R_ClearImageBindAliases();
 #endif
 
 /*
@@ -11624,6 +11628,7 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 	// (the stereo path too)
 	memset( &postChain, 0, sizeof( postChain ) );
 	tileSSAOView = NULL;
+	R_ClearImageBindAliases();
 	if( renderSystem->GetStereo3DMode() == STEREO3D_OFF )
 	{
 		SetupPostChain( cmds );
@@ -12033,8 +12038,8 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 
 	// the motion blur reads the depth of the view from _currentDepth: a single sampled scene of hdrFBO renders into it,
 	// the back buffer's depth is copied into it (CopyBackBufferDepth)
-	viewDepthReady = useSceneFBO && globalFramebuffers.hdrFBO->GetSamples() == 0
-					 && globalFramebuffers.hdrFBO->GetDepthAttachment() == globalImages->currentDepthImage->texnum;
+	// (a multisampled scene's depth texture holds the resolved depth when the render pass ends, AttachImagesMultisample)
+	viewDepthReady = useSceneFBO && globalFramebuffers.hdrFBO->GetDepthAttachment() == globalImages->currentDepthImage->texnum;
 
 	// SetBuffer only clears the back buffer, the first HDR view of the frame clears the HDR color.
 	// Later views keep it, a mirror's subview leaves its image there.
@@ -12211,7 +12216,13 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 		GL_SelectTexture( 0 );
 		
 		// resolve the screen
-		globalImages->currentRenderImage->CopyFramebuffer( x, y, w, h );
+#if defined(ANDROID) && !defined(USE_VULKAN)
+		// (Android: the scene's render pass ends and goes on in fresh targets, _currentRender is what it stored)
+		if( !RestartSceneForCapture( _viewDef, x, y, w, h ) )
+#endif
+		{
+			globalImages->currentRenderImage->CopyFramebuffer( x, y, w, h );
+		}
 		currentRenderCopied = true;
 		
 		// RENDERPARM_SCREENCORRECTIONFACTOR amd RENDERPARM_WINDOWCOORD overlap
@@ -12238,6 +12249,10 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 		DrawShaderPasses( drawSurfs + processed, numDrawSurfs - processed, 0.0f /* definitely not a gui */, stereoEye );
 		renderLog.CloseMainBlock();
 	}
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// _currentRender and _currentDepth are their own images again (the motion blur after the view reads the scene's depth)
+	R_ClearImageBindAliases();
+#endif
 	
 	//-------------------------------------------------
 	// render debug tools
@@ -12383,6 +12398,87 @@ Experimental feature
 ==================
 */
 #if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+==================
+idRenderBackend::ViewCapturesRender
+
+The view has post process surfaces (sorted last): DrawViewInternal captures _currentRender for them
+==================
+*/
+bool idRenderBackend::ViewCapturesRender( const viewDef_t* view ) const
+{
+	return view != NULL && view->numDrawSurfs > 0 && !r_skipPostProcess.GetBool()
+		   && view->drawSurfs[view->numDrawSurfs - 1]->material->GetSort() >= SS_POST_PROCESS;
+}
+
+/*
+==================
+idRenderBackend::RestartSceneForCapture
+
+A view's post process surfaces read _currentRender (and _currentDepth): the view's region of the scene was copied out,
+which ended the scene's render pass, and the pass resumed after the copy, its colour and depth loaded back into the
+tiles (with MSAA into every sample): a break of the view's render pass, under ANGLE too.
+
+Here the pass ends for good: the scene's images take the storage of their twins (Framebuffer::SwapSceneTargets), the
+next pass begins with one draw that writes the old colour and depth into it texel for texel, its stencil cleared (no
+stencil test after the capture), and _currentRender and _currentDepth are the old textures for the rest of the view
+(idImage::Bind, R_SetImageBindAlias). Nothing loaded, nothing copied: a copy of the scene less than before. A view short
+of the whole target, the back buffer (a frame without HDR gets _post0 for such a view, SetupPostChain), a renderbuffer
+depth (the driver refused the multisampled depth texture), r_sceneRestart 0: the copy.
+==================
+*/
+bool idRenderBackend::RestartSceneForCapture( const viewDef_t* _viewDef, int x, int y, int w, int h )
+{
+	Framebuffer* scene = globalFramebuffers.hdrFBO;
+	if( !r_sceneRestart.GetBool() || !renderProgManager.SceneRestoreShaderReady() || _viewDef->is2Dgui || scene == NULL || !scene->IsBound()
+			|| x != 0 || y != 0 || w != scene->GetWidth() || h != scene->GetHeight() )
+	{
+		return false;
+	}
+	const idImage* hdrColor = globalImages->currentRenderHDRImage;
+	const idImage* ldrColor = globalImages->postImage[0];
+	const bool hdrScene = hdrColor->IsLoaded() && scene->GetColorAttachment( 0 ) == hdrColor->texnum;
+	const bool ldrScene = ldrColor != NULL && ldrColor->IsLoaded() && scene->GetColorAttachment( 0 ) == ldrColor->texnum;
+	idImage* oldColor = NULL;
+	idImage* oldDepth = NULL;
+	if( ( !hdrScene && !ldrScene ) || !Framebuffer::SwapSceneTargets( ldrScene, oldColor, oldDepth ) )
+	{
+		return false;
+	}
+
+	// the next pass from nothing: invalidated, its stencil cleared, the old colour and depth drawn into it
+	renderLog.OpenBlock( "RestartSceneForCapture" );
+	const GLenum attachments[] = { GL_COLOR_ATTACHMENT0, GL_DEPTH_STENCIL_ATTACHMENT };
+	scene->InvalidateAttachments( attachments, 2 );
+	GL_Viewport( 0, 0, w, h );
+	GL_Scissor( 0, 0, w, h );
+	GL_State( GLS_DEFAULT );
+	GL_Clear( false, false, true, STENCIL_SHADOW_TEST_VALUE, 0.0f, 0.0f, 0.0f, 0.0f, false );
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+	renderProgManager.BindShader_SceneRestore();
+	GL_SelectTexture( 1 );
+	oldDepth->Bind();
+	GL_SelectTexture( 0 );
+	oldColor->Bind();
+	DrawElementsWithCounters( &unitSquareSurface );
+	renderProgManager.Unbind();
+	GL_State( GLS_DEFAULT );
+
+	// the post process surfaces of the view read what the ended pass stored (the HDR scene is sampled nearest, the copy
+	// linearly: so is its texture while it stands for _currentRender)
+	R_SetImageBindAlias( 0, globalImages->currentRenderImage, oldColor->texnum, hdrScene );
+	R_SetImageBindAlias( 1, globalImages->currentDepthImage, oldDepth->texnum, false );
+	renderLog.CloseBlock();
+
+	static bool logged = false;
+	if( !logged )
+	{
+		logged = true;
+		common->Printf( "a view's capture of _currentRender goes on in fresh scene targets: no copy, nothing loaded (r_sceneRestart)\n" );
+	}
+	return true;
+}
+
 void idRenderBackend::MotionBlurMask()
 {
 	ResetViewportAndScissorToDefaultCamera( viewDef );
@@ -12989,8 +13085,11 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	const bool filmic = r_useFilmicPostProcessEffects.GetBool();
 	// MSAA without HDR: the samples are the scene target's, the chain takes the frame into the window with no effect too
 	const bool msaaScene = !r_useHDR.GetBool() && glConfig.multisamples > 1;
-	if( !r_postEffectTargets.GetBool() || ( !motionBlur && !smaa && !filmic && !msaaScene ) || rs_enable.GetInteger() != 0 || r_skipRender.GetBool()
-			|| r_ssaoDebug.GetInteger() > 0 || r_ssgiDebug.GetInteger() > 0 )
+	// without HDR a view that captures _currentRender draws into _post0 too: the capture goes on in fresh targets there
+	// (RestartSceneForCapture), the back buffer would have its render pass broken by the copy
+	const bool restartWanted = !r_useHDR.GetBool() && r_sceneRestart.GetBool() && renderProgManager.SceneRestoreShaderReady();
+	if( !r_postEffectTargets.GetBool() || ( !motionBlur && !smaa && !filmic && !msaaScene && !restartWanted ) || rs_enable.GetInteger() != 0
+			|| r_skipRender.GetBool() || r_ssaoDebug.GetInteger() > 0 || r_ssgiDebug.GetInteger() > 0 )
 	{
 		return;
 	}
@@ -13036,6 +13135,11 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	{
 		return;
 	}
+	const bool captureScene = restartWanted && ViewCapturesRender( mainView );
+	if( !motionBlur && !smaa && !filmic && !msaaScene && !captureScene )
+	{
+		return;
+	}
 
 	postChain.motionBlur = motionBlur && mainView->viewEntitys != NULL;
 	postChain.smaa = smaa && Framebuffer::EnsureSMAATargets();
@@ -13058,7 +13162,7 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	const bool sceneLDR = !hdr;
 	// (HDR with the filmic effects alone: no effect has a pass, the tonemap draws the back buffer; _post0 for the
 	// filmic effects' own pass after a tonemap that has to keep its glare)
-	if( ( postChain.remaining == 0 && filmicHost != POST_FILMIC_TONEMAP && !( sceneLDR && msaaScene ) )
+	if( ( postChain.remaining == 0 && filmicHost != POST_FILMIC_TONEMAP && !( sceneLDR && ( msaaScene || captureScene ) ) )
 			|| !Framebuffer::EnsurePostTargets( postChain.remaining > 1 )
 			|| ( sceneLDR && !Framebuffer::EnsureSceneTargets( true ) ) )
 	{
@@ -13153,7 +13257,13 @@ void idRenderBackend::PostProcess( const void* data )
 {
 	// only do the post process step if resolution scaling is enabled. Prevents the unnecessary copying of the framebuffer and
 	// corresponding full screen quad pass.
-	if( rs_enable.GetInteger() == 0 && !r_useFilmicPostProcessEffects.GetBool() && r_antiAliasing.GetInteger() == 0 )
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// the chain of this view (a scene of _post0 for its capture alone) is drawn into the window here, before the guis
+	const bool chainOfView = ( postChain.view == ( ( const postProcessCommand_t* )data )->viewDef && postChain.source >= 0 );
+#else
+	const bool chainOfView = false;
+#endif
+	if( rs_enable.GetInteger() == 0 && !r_useFilmicPostProcessEffects.GetBool() && r_antiAliasing.GetInteger() == 0 && !chainOfView )
 	{
 		return;
 	}

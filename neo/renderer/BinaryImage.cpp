@@ -491,7 +491,7 @@ ID_TIME_T idBinaryImage::WriteGeneratedFile( ID_TIME_T sourceFileTime )
 {
 	idStr binaryFileName;
 	MakeGeneratedFileName( binaryFileName );
-	idFileLocal file( fileSystem->OpenFileWrite( binaryFileName, "fs_basepath" ) );
+	idFileLocal file( fileSystem->OpenFileWrite( binaryFileName, "fs_cachepath" ) );
 	if( file == NULL )
 	{
 		idLib::Warning( "idBinaryImage: Could not open file '%s'", binaryFileName.c_str() );

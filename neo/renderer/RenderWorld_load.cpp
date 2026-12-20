@@ -933,7 +933,7 @@ bool idRenderWorldLocal::InitFromMap( const char* name )
 		}
 		
 		int numEntries = 0;
-		idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_basepath" ) );
+		idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_cachepath" ) );
 		if( outputFile != NULL )
 		{
 			int magic = BPROC_MAGIC;

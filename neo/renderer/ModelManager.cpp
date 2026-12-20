@@ -390,7 +390,7 @@ idRenderModel* idRenderModelManagerLocal::GetModel( const char* _modelName, bool
 				// RB: default models shouldn't be cached as binary models
 				if( !model->IsDefaultModel() )
 				{
-					idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_basepath" ) );
+					idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_cachepath" ) );
 					idLib::Printf( "Writing %s\n", generatedFileName.c_str() );
 					model->WriteBinaryModel( outputFile );
 				}

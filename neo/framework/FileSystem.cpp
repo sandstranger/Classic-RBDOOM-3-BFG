@@ -44,6 +44,9 @@ If you have questions concerning this license or the applicable additional terms
 #include <sys/stat.h>
 #endif
 #include <unistd.h>
+#if defined(__ANDROID__)
+	#include "SDL3/SDL_system.h"	// SDL_GetAndroidCachePath: fs_cachepath
+#endif
 #include <string>
 #endif
 
@@ -321,6 +324,11 @@ idCVar  idFileSystemLocal::fs_game_base( "fs_game_base", "", CVAR_SYSTEM | CVAR_
 idCVar	fs_basepath( "fs_basepath", "", CVAR_SYSTEM | CVAR_INIT, "" );
 idCVar	fs_apppath("fs_apppath", "", CVAR_SYSTEM | CVAR_INIT, "");
 idCVar	fs_savepath( "fs_savepath", "", CVAR_SYSTEM | CVAR_INIT, "" );
+// what the engine makes again whenever it is gone: the converted shaders (renderprogs/hlsl, renderprogs/glsles-3_20 and
+// their uniform layouts) and the generated/ binaries (models, collision, animations, particles, images). On Android the
+// app's cache (SDL_GetAndroidCachePath), elsewhere fs_savepath. Searched first, so a fresh file there wins over an older
+// one in the save or base folder.
+idCVar	fs_cachepath( "fs_cachepath", "", CVAR_SYSTEM | CVAR_INIT, "the regenerable caches: converted shaders, generated/ binaries" );
 idCVar	fs_resourceLoadPriority( "fs_resourceLoadPriority", "0", CVAR_SYSTEM , "if 1, open requests will be honored from resource files first; if 0, the resource files are checked after normal search paths" );
 idCVar	fs_enableBackgroundCaching( "fs_enableBackgroundCaching", "1", CVAR_SYSTEM , "if 1 allow the 360 to precache game files in the background" );
 
@@ -3159,6 +3167,11 @@ void idFileSystemLocal::SetupGameDirectories( const char* gameName )
 	{
 		AddGameDirectory( fs_savepath.GetString(), gameName );
 	}
+	// the caches last: searched first
+	if( fs_cachepath.GetString()[0] && idStr::Cmp( fs_cachepath.GetString(), fs_savepath.GetString() ) != 0 )
+	{
+		AddGameDirectory( fs_cachepath.GetString(), gameName );
+	}
 }
 
 /*
@@ -3285,6 +3298,22 @@ void idFileSystemLocal::Init()
 	{
 		fs_savepath.SetString( Sys_DefaultSavePath() );
 	}
+	if( fs_cachepath.GetString()[0] == '\0' )
+	{
+#if defined(__ANDROID__)
+		// the app's cache (context.cacheDir)
+		const char* appCache = SDL_GetAndroidCachePath();
+		if( appCache != NULL && appCache[0] == '/' )
+		{
+			fs_cachepath.SetString( va( "%s/doom3_cache", appCache ) );
+		}
+#endif
+		if( fs_cachepath.GetString()[0] == '\0' )
+		{
+			fs_cachepath.SetString( fs_savepath.GetString() );
+		}
+	}
+	common->Printf( "fs_cachepath: %s\n", fs_cachepath.GetString() );
 	
 	// try to start up normally
 	Startup();

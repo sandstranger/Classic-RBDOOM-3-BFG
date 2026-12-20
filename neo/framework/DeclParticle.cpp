@@ -627,7 +627,7 @@ bool idDeclParticle::Parse( const char* text, const int textLength, bool allowBi
 	if( allowBinaryVersion && binaryLoadParticles.GetBool() )
 	{
 		idLib::Printf( "Writing %s\n", generatedFileName.c_str() );
-		idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_basepath" ) );
+		idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_cachepath" ) );
 		WriteBinary( outputFile, sourceChecksum );
 	}
 	

@@ -266,7 +266,8 @@ void idCollisionModelManagerLocal::WriteCollisionModelsToFile( const char* filen
 	name.SetFileExtension( CM_FILE_EXT );
 	
 	common->Printf( "writing %s\n", name.c_str() );
-	fp = fileSystem->OpenFileWrite( name, "fs_basepath" );
+	// made again from the map whenever it is gone: a cache (fs_cachepath, the app's cache on Android), searched first
+	fp = fileSystem->OpenFileWrite( name, "fs_cachepath" );
 	if( !fp )
 	{
 		common->Warning( "idCollisionModelManagerLocal::WriteCollisionModelsToFile: Error opening file %s\n", name.c_str() );
@@ -673,7 +674,7 @@ bool idCollisionModelManagerLocal::LoadCollisionModelFile( const char* name, uns
 		}
 		
 		int numEntries = 0;
-		idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_basepath" ) );
+		idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_cachepath" ) );
 		if( outputFile != NULL )
 		{
 			outputFile->WriteBig( numEntries );

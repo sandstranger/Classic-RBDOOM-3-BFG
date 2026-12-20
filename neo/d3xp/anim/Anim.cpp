@@ -397,7 +397,7 @@ bool idMD5Anim::LoadAnim( const char* filename )
 	if( binaryLoadAnim.GetBool() )
 	{
 		idLib::Printf( "Writing %s\n", generatedFileName.c_str() );
-		idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_basepath" ) );
+		idFileLocal outputFile( fileSystem->OpenFileWrite( generatedFileName, "fs_cachepath" ) );
 		WriteBinary( outputFile, sourceTimeStamp );
 	}
 	

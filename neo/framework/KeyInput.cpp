@@ -283,6 +283,17 @@ keyname_t keynames[] =
 	ALIASKEY( "/", SLASH ),
 	ALIASKEY( ",", COMMA ),
 	ALIASKEY( ".", PERIOD ),
+	// by name too: the punctuation keys have no NAMEKEY (commented out above), and "bind PERIOD ..." in default.cfg
+	// (the arrow key mapping: PERIOD, BACKSLASH) was "not a valid key", those bindings never made. Configs are
+	// still written with the characters (KeyNumToString: the first entry of a key)
+	ALIASKEY( "MINUS", MINUS ),
+	ALIASKEY( "EQUALS", EQUALS ),
+	ALIASKEY( "LBRACKET", LBRACKET ),
+	ALIASKEY( "RBRACKET", RBRACKET ),
+	ALIASKEY( "BACKSLASH", BACKSLASH ),
+	ALIASKEY( "SLASH", SLASH ),
+	ALIASKEY( "COMMA", COMMA ),
+	ALIASKEY( "PERIOD", PERIOD ),
 	
 	{K_NONE, NULL, NULL}
 };

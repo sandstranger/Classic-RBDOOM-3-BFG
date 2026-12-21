@@ -10699,6 +10699,7 @@ void idRenderBackend::Tonemap( const viewDef_t* _viewDef )
 
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	bool filmicHere = false;
+	subviewCaptureInPost = false;	// only for the view tonemapped here, see below
 	if( postChain.view == _viewDef )
 	{
 		// The glare is added after the tonemap and before the filmic effects: with it, the filmic effects have their own
@@ -10723,6 +10724,17 @@ void idRenderBackend::Tonemap( const viewDef_t* _viewDef )
 			postChain.view = NULL;
 		}
 	}
+	else if( _viewDef->isSubview && !subviewInPlace && Framebuffer::EnsurePostTargets( false ) )
+	{
+		// A subview captured into an image (x-ray, remote camera): its image into _post0, which the copy reads
+		// (RC_COPY_RENDER) and the main view's effects overwrite later in the frame. Into the back buffer it was a
+		// screen wide pass of the window for a 512x512 view, and the copy read the window: ANGLE copies from its
+		// pre-rotated swapchain image with a draw of its own, which loaded its target.
+		const GLenum colorAttachment[] = { GL_COLOR_ATTACHMENT0 };
+		globalFramebuffers.postFBO[0]->Bind();
+		globalFramebuffers.postFBO[0]->InvalidateAttachments( colorAttachment, 1 );
+		subviewCaptureInPost = true;
+	}
 	else
 #endif
 	{
@@ -10738,6 +10750,13 @@ void idRenderBackend::Tonemap( const viewDef_t* _viewDef )
 	// set the window clipping
 	GL_Viewport( 0, 0, screenWidth, screenHeight );
 	GL_Scissor( 0, 0, screenWidth, screenHeight );
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	if( subviewCaptureInPost && postChain.view != _viewDef )
+	{
+		// the full screen quad maps the scene target texel for texel; only the subview's rectangle is copied
+		GL_Scissor( _viewDef->viewport.x1, _viewDef->viewport.y1, _viewDef->viewport.GetWidth(), _viewDef->viewport.GetHeight() );
+	}
+#endif
 	
 	GL_SelectTexture( 0 );
 	
@@ -11008,6 +11027,10 @@ void idRenderBackend::BloomComposite( const viewDef_t* _viewDef )
 	if( postChain.view == _viewDef )
 	{
 		globalFramebuffers.postFBO[postChain.source]->Bind();	// where Tonemap drew, its pass goes on
+	}
+	else if( subviewCaptureInPost )
+	{
+		globalFramebuffers.postFBO[0]->Bind();	// a captured subview's image, see Tonemap
 	}
 	else
 #endif
@@ -11776,6 +11799,7 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 	numShadowAtlasLights = 0;
 	hdrTargetClearedThisFrame = false;
 	sceneHoldsInPlaceSubview = false;
+	subviewCaptureInPost = false;
 	skipBackBufferClear = false;
 #endif
 	
@@ -13011,8 +13035,17 @@ void idRenderBackend::CopyRender( const void* data )
 	
 	if( cmd->image )
 	{
+#if defined(ANDROID) && !defined(USE_VULKAN)
+		if( subviewCaptureInPost )
+		{
+			globalFramebuffers.postFBO[0]->Bind();	// the subview's tonemapped image (Tonemap), not the back buffer
+		}
+#endif
 		cmd->image->CopyFramebuffer( cmd->x, cmd->y, cmd->imageWidth, cmd->imageHeight );
 	}
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	subviewCaptureInPost = false;
+#endif
 	
 	if( cmd->clearColorAfterCopy )
 	{

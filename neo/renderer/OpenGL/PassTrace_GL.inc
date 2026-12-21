@@ -1153,6 +1153,24 @@ namespace
 		win.att[PT_C0].invalid = win.att[PT_DS].invalid = true;
 	}
 
+	// a frame's listing line by line: common->Printf cuts a message at 4094 characters, and a listing with the ANGLE
+	// lines of r_passTraceAngle is longer (the x-ray view of erebus3 lost everything after its first window pass)
+	void PT_PrintListing( const char* header, const std::string& text )
+	{
+		common->Printf( "%s\n", header );
+		size_t start = 0;
+		while( start < text.size() )
+		{
+			size_t end = text.find( '\n', start );
+			if( end == std::string::npos )
+			{
+				end = text.size();
+			}
+			common->Printf( "%s\n", text.substr( start, end - start ).c_str() );
+			start = end + 1;
+		}
+	}
+
 	void PT_Report()
 	{
 		const ptWindow_t& w = ptWin;
@@ -1177,16 +1195,16 @@ namespace
 		common->Printf( "%s\n", line.c_str() );
 		if( w.maxLoads > 0 )
 		{
-			common->Printf( "the passes of the frame with the most LOADs:\n%s", w.worstText.c_str() );
+			PT_PrintListing( "the passes of the frame with the most LOADs:", w.worstText );
 		}
 		else if( w.maxPasses != w.minPasses && !ptAngleCalls )
 		{
 			// what the frames with a pass more than the others draw
-			common->Printf( "the passes of the frame with the most passes (%d, others %d):\n%s", w.maxPasses, w.minPasses, w.mostText.c_str() );
+			PT_PrintListing( va( "the passes of the frame with the most passes (%d, others %d):", w.maxPasses, w.minPasses ), w.mostText );
 		}
 		else if( w.maxPasses != ptLastReportedPasses || ptAngleCalls )
 		{
-			common->Printf( "the passes of a frame:\n%s", w.lastText.c_str() );
+			PT_PrintListing( "the passes of a frame:", w.lastText );
 		}
 		ptLastReportedPasses = w.maxPasses;
 	}

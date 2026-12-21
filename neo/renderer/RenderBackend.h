@@ -445,6 +445,7 @@ private:
 	bool				hdrTargetClearedThisFrame;	// the first HDR view of a frame clears the HDR color
 	bool				sceneHoldsInPlaceSubview;	// a mirror's or a portal's subview drew into the scene target this frame,
 												// for its parent to go on over: the target's colour has to be kept
+	bool				subviewCaptureInPost;		// a captured subview's HDR end drew into _post0, RC_COPY_RENDER reads it
 	bool				subviewInPlace;				// a mirror's or a portal's subview drawn into the scene for its parent
 												// to go on over (no RC_COPY_RENDER after it): no HDR end of its own
 	bool				viewDepthReady;				// _currentDepth holds the depth of the view: the motion blur

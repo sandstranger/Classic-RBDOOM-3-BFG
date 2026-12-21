@@ -553,8 +553,8 @@ idStr::FloatArrayToString
 */
 const char* idStr::FloatArrayToString( const float* array, const ID_INT length, const int precision )
 {
-	static ID_INT index = 0;
-	static char str[4][16384];	// in case called by nested functions
+	static thread_local ID_INT index = 0;
+	static thread_local char str[4][16384];	// in case called by nested functions
 	ID_INT i, n;
 	char format[16], *s;
 	
@@ -589,8 +589,8 @@ idStr::CStyleQuote
 */
 const char* idStr::CStyleQuote( const char* str )
 {
-	static int index = 0;
-	static char buffers[4][16384];	// in case called by nested functions
+	static thread_local int index = 0;
+	static thread_local char buffers[4][16384];	// in case called by nested functions
 	unsigned int i;
 	char* buf;
 	
@@ -673,8 +673,8 @@ const char* idStr::CStyleUnQuote( const char* str )
 		return str;
 	}
 	
-	static int index = 0;
-	static char buffers[4][16384];	// in case called by nested functions
+	static thread_local int index = 0;
+	static thread_local char buffers[4][16384];	// in case called by nested functions
 	unsigned int i;
 	char* buf;
 	
@@ -2399,8 +2399,10 @@ NOTE: not thread safe
 char* va( const char* fmt, ... )
 {
 	va_list argptr;
-	static int index = 0;
-	static char string[4][16384];	// in case called by nested functions
+	// (thread_local: the game thread and the renderer's call these at the same time, and a shared ring handed both the
+	// same buffer - a string overwritten while idDict::Set put it into the global string pool, which then crashed)
+	static thread_local int index = 0;
+	static thread_local char string[4][16384];	// in case called by nested functions
 	char* buf;
 	
 	buf = string[index];

@@ -1185,8 +1185,8 @@ const char* Sys_NetAdrToString( const netadr_t a )
 	// DG: FIXME: those static buffers look fishy - I would feel better if they were
 	//            at least thread-local - so /maybe/ use ID_TLS here?
 	//            or maybe return an idStr and change calling code accordingly
-	static int index = 0;
-	static char buf[ 4 ][ 64 ];	// flip/flop
+	static thread_local int index = 0;
+	static thread_local char buf[ 4 ][ 64 ];	// flip/flop (per thread: see va())
 	char* s;
 	
 	s = buf[index];

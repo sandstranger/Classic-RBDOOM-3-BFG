@@ -1022,8 +1022,8 @@ idRectangle::String
 */
 char* idRectangle::String() const
 {
-	static	int		index = 0;
-	static	char	str[ 8 ][ 48 ];
+	static thread_local int		index = 0;
+	static thread_local char	str[ 8 ][ 48 ];	// (per thread: see va())
 	char*	s;
 	
 	// use an array so that multiple toString's won't collide

@@ -595,7 +595,9 @@ private:
 
 // pages of the frame shadow atlas: the lights the first one has no room for get the next ones, drawn before the
 // frame as well, rather than per light shadow maps in the middle of their view (idRenderBackend::ShadowAtlasPass)
-constexpr int MAX_SHADOW_ATLAS_PAGES = 4;
+// (the delta3 monitor with its camera's view: 265 shadowed lights in a frame; with 4 pages and 128 lights 137 of them
+// drew their shadow maps in the middle of the view, 700 render passes and their loads a frame on the phone)
+constexpr int MAX_SHADOW_ATLAS_PAGES = 8;
 
 class idImageManager
 {

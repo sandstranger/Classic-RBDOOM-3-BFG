@@ -434,7 +434,7 @@ private:
 		int					atlasSize;			// texels of that atlas, for the PCF taps
 	};
 
-	static const int	MAX_SHADOW_ATLAS_LIGHTS = 128;	// shadowed lights of a frame in the atlas pages and the cache
+	static const int	MAX_SHADOW_ATLAS_LIGHTS = 512;	// shadowed lights of a frame in the atlas pages and the cache
 
 	void				ShadowAtlasPass( const emptyCommand_t* cmds );
 	const shadowAtlasLight_t* FindShadowAtlasLight( const viewLight_t* vLight ) const;

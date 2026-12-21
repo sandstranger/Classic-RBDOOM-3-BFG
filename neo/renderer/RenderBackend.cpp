@@ -6130,9 +6130,11 @@ pick from the side index is clamped to it, and each side's matrix already maps
 into that side's tile.
 
 Lights the atlas has no room for go to its next page (MAX_SHADOW_ATLAS_PAGES, each a
-target of its own drawn before the frame too). Only a light that has no room even alone
-on a page, or the ones after the last page, keep the per light shadow maps, which end the
-main render pass in the middle of the view.
+target of its own drawn before the frame too). On the last page the least important lights'
+tiles go down to SHADOW_ATLAS_MIN_TILE, not only to half of their LOD's: a smaller shadow map
+of a far light costs nothing next to the per light shadow maps, which end the main render pass
+in the middle of the view and load the whole scene back, for every light. Only a light that has
+no room even alone on a page, or the ones after the last page, keep them.
 
 ==============================================================================================
 */
@@ -6895,9 +6897,9 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 
 	// a tile goes at most one step below the resolution of the light's LOD: further down thin
 	// casters lose their shadows, the light rather goes to the next page at full size
-	auto smallestSize = [minTileSize]( const atlasRequest_t& request ) -> int
+	auto smallestSize = [minTileSize]( const atlasRequest_t& request, bool lastPage ) -> int
 	{
-		return Max( minTileSize, request.lodSize / 2 );
+		return lastPage ? minTileSize : Max( minTileSize, request.lodSize / 2 );
 	};
 
 	// the lights that want tiles in the frame atlas and have none yet. One whose sides don't fit a page even
@@ -6911,7 +6913,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 		atlasRequest_t& request = requests[i];
 		request.size = Min( request.lodSize, atlasSize );
 		pending[i] = !request.cacheDirect && request.size > SHADOW_ATLAS_TILE_BORDER * 2;
-		if( pending[i] && sideCells( Min( smallestSize( request ), request.size ) ) * request.numTiles > totalCells )
+		if( pending[i] && sideCells( Min( smallestSize( request, false ), request.size ) ) * request.numTiles > totalCells )
 		{
 			pending[i] = false;
 			numNoRoom++;
@@ -6973,7 +6975,7 @@ void idRenderBackend::ShadowAtlasPass( const emptyCommand_t* cmds )
 			for( int k = numRequests - 1; k >= 0 && victim == -1; k-- )
 			{
 				const int i = order[k];
-				if( wanted[i] && requests[i].size > smallestSize( requests[i] ) )
+				if( wanted[i] && requests[i].size > smallestSize( requests[i], page == maxPages - 1 ) )
 				{
 					victim = i;
 				}

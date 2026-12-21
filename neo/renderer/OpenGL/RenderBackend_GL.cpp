@@ -3679,6 +3679,7 @@ idRenderBackend::idRenderBackend()
 	numShadowAtlasLights = 0;
 	shadowAtlasSize = 0;
 	hdrTargetClearedThisFrame = false;
+	subviewInPlace = false;
 	skipBackBufferClear = false;
 	bloomResultImage = NULL;
 #if defined(ANDROID)

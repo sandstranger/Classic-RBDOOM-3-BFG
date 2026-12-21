@@ -658,9 +658,9 @@ bool R_GenerateSurfaceSubview( const drawSurf_t* drawSurf )
 
 		// triangle culling order changes with mirroring
 		parms->isMirror = (((int)parms->isMirror ^ (int)tr.viewDef->isMirror) != 0);
-		R_RenderView(parms);
 
-		// generate render commands for it
+		// generate render commands for it (once: the merge of the portal subviews, 2eb9a73a, called it twice, the
+		// portal's view was built and drawn twice a frame)
 		R_RenderView(parms);
 		return true;
 	}

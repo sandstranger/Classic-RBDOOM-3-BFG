@@ -12409,8 +12409,8 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	}
 #endif
 #if !defined(USE_VULKAN)
-	// RB: convert back from HDR to LDR range
-	if( useHDR && Framebuffer::EnsureExposureTargets() )
+	// RB: convert back from HDR to LDR range (not for a subview drawn into the scene for its parent, see DrawView)
+	if( useHDR && !( _viewDef->isSubview && subviewInPlace ) && Framebuffer::EnsureExposureTargets() )
 	{
 		// Nothing reads the depth and stencil of the view once it is drawn, but the motion blur after it
 		// (_currentDepth): don't let the end of the render pass write them out to memory.
@@ -12930,6 +12930,23 @@ void idRenderBackend::DrawView( const void* data, const int stereoEye )
 #ifndef ANDROID
 	DBG_ShowOverdraw();
 #endif
+	// A mirror's or a portal's subview draws its image into the scene target where its parent goes on over it (the
+	// parent keeps the colour: DrawViewInternal). It had an HDR end of its own all the same: the exposure blit, the
+	// glare, the tonemap into the back buffer, whose result the parent's tonemap overwrote - and which ended the
+	// scene's render pass, so the parent loaded the scene's colour back (the phone, ANGLE: one colour load a frame with
+	// HDR in front of a mirror). A subview captured into an image (RC_COPY_RENDER after it and its post process: remote
+	// cameras, mirror render maps, x-ray) keeps its end: the copy reads what its tonemap drew
+	subviewInPlace = false;
+	if( viewDef->isSubview )
+	{
+		const emptyCommand_t* next = ( const emptyCommand_t* )cmd->next;
+		while( next != NULL && ( next->commandId == RC_NOP
+								 || ( next->commandId == RC_POST_PROCESS && ( ( const postProcessCommand_t* )next )->viewDef == viewDef ) ) )
+		{
+			next = ( const emptyCommand_t* )next->next;
+		}
+		subviewInPlace = ( next == NULL || next->commandId != RC_COPY_RENDER );
+	}
 	// render the scene
 	DrawViewInternal( cmd->viewDef, stereoEye );
 	

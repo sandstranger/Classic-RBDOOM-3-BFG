@@ -443,6 +443,8 @@ private:
 	int					numShadowAtlasLights;
 	int					shadowAtlasSize;
 	bool				hdrTargetClearedThisFrame;	// the first HDR view of a frame clears the HDR color
+	bool				subviewInPlace;				// a mirror's or a portal's subview drawn into the scene for its parent
+												// to go on over (no RC_COPY_RENDER after it): no HDR end of its own
 	bool				viewDepthReady;				// _currentDepth holds the depth of the view: the motion blur
 	const viewDef_t*	tileSSAOView;				// the view TileSSAOPrepass made the occlusion of, TileSSAOApply takes it
 	bool				skipBackBufferClear;		// the tonemap of a HDR view or the last post process effect replaces the whole back buffer this frame

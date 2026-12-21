@@ -45,6 +45,7 @@ namespace
 	{
 		bool	present = false;
 		bool	invalid = false;	// invalidated (or never drawn) since its last pass: the next one need not load it
+		int		bytes = 4;			// a pixel of it in memory (its format; a multisampled renderbuffer's samples too)
 	};
 	struct ptFrameBuffer_t
 	{
@@ -64,7 +65,7 @@ namespace
 	{
 		int			frames = 0;
 		int			minPasses = 0, maxPasses = 0, minLoads = 0, maxLoads = 0, maxColorLoads = 0, maxDepthLoads = 0;
-		double		loadMB = 0, storeMB = 0;
+		double		loadMB = 0, storeMB = 0, copyMB = 0;
 		std::string	worstText;	// the passes of the frame with the most loads
 		int			worstLoads = -1;
 		std::string	lastText;
@@ -83,7 +84,7 @@ namespace
 	ptPass_t								ptPass;
 	std::string								ptFrameText;
 	int										ptFramePasses, ptFrameLoads, ptFrameColorLoads, ptFrameDepthLoads;
-	double									ptFrameLoadMB, ptFrameStoreMB;
+	double									ptFrameLoadMB, ptFrameStoreMB, ptFrameCopyMB;
 	ptWindow_t								ptWin;
 	int										ptLastReportedPasses = -1;
 	bool									ptAngleCalls;	// r_passTraceAngle in effect (ANGLE's counters found)
@@ -91,6 +92,84 @@ namespace
 	inline bool PT_Ours()
 	{
 		return pthread_equal( pthread_self(), ptThread ) != 0;
+	}
+
+	// the bytes a pixel of what is attached at k of the frame buffer bound to target: its components' bits rounded up to
+	// a power of two, times the samples of a renderbuffer stored with them (glRenderbufferStorageMultisample: only
+	// where EXT_multisampled_render_to_texture is missing, which keeps the samples on the tile); 0 nothing attached
+	int PT_AttachmentBytes( GLenum target, int k )
+	{
+		if( glad_glGetFramebufferAttachmentParameteriv == NULL )
+		{
+			return 4;
+		}
+		GLenum point = k == PT_DS ? GL_DEPTH_ATTACHMENT : GLenum( GL_COLOR_ATTACHMENT0 + k );
+		GLint type = GL_NONE;
+		glad_glGetFramebufferAttachmentParameteriv( target, point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type );
+		GLint stencilType = GL_NONE;
+		if( k == PT_DS )
+		{
+			glad_glGetFramebufferAttachmentParameteriv( target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &stencilType );
+			if( type == GL_NONE )
+			{
+				type = stencilType;
+				point = GL_STENCIL_ATTACHMENT;
+			}
+		}
+		if( type == GL_NONE )
+		{
+			return 0;
+		}
+		GLint bits = 0, v = 0;
+		if( k == PT_DS )
+		{
+			if( point == GL_DEPTH_ATTACHMENT )
+			{
+				glad_glGetFramebufferAttachmentParameteriv( target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &v );
+				bits += v;
+			}
+			if( stencilType != GL_NONE )
+			{
+				v = 0;
+				glad_glGetFramebufferAttachmentParameteriv( target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &v );
+				bits += v;
+			}
+		}
+		else
+		{
+			static const GLenum sizes[] = { GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
+											GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE };
+			for( GLenum q : sizes )
+			{
+				v = 0;
+				glad_glGetFramebufferAttachmentParameteriv( target, point, q, &v );
+				bits += v;
+			}
+		}
+		int bytes = 1;
+		while( bytes * 8 < bits )
+		{
+			bytes *= 2;
+		}
+		if( type == GL_RENDERBUFFER && !glConfig.hasMSAAEXT && glad_glGetRenderbufferParameteriv != NULL )
+		{
+			GLint name = 0, bound = 0, samples = 0;
+			glad_glGetFramebufferAttachmentParameteriv( target, point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name );
+			glad_glGetIntegerv( GL_RENDERBUFFER_BINDING, &bound );
+			glad_glBindRenderbuffer( GL_RENDERBUFFER, GLuint( name ) );
+			glad_glGetRenderbufferParameteriv( GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &samples );
+			glad_glBindRenderbuffer( GL_RENDERBUFFER, GLuint( bound ) );
+			bytes *= Max( 1, int( samples ) );
+		}
+		return bytes;
+	}
+
+	// a texture's bytes a texel: the render target pool's description, else 4
+	int PT_TextureBytes( GLuint texture )
+	{
+		const RenderTarget* rt = Framebuffer::renderTargetPool.FindTexture( texture );
+		const int bytes = rt != NULL ? R_InternalFormatBytes( rt->desc.internalFormat ) : 0;
+		return bytes > 0 ? bytes : 4;
 	}
 
 	ptFrameBuffer_t& PT_Lookup( GLuint fb )
@@ -120,6 +199,10 @@ namespace
 					glad_glGetFramebufferAttachmentParameteriv( GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type );
 				}
 				entry.att[i].present = type != GL_NONE;
+				if( entry.att[i].present )
+				{
+					entry.att[i].bytes = Max( 1, PT_AttachmentBytes( GL_DRAW_FRAMEBUFFER, i ) );
+				}
 			}
 		}
 		return entry;
@@ -137,7 +220,7 @@ namespace
 			return;
 		}
 		ptFrameBuffer_t& fb = PT_Lookup( ptPass.fb );
-		const double mb = double( ptPass.w ) * ptPass.h * 4 / 1e6;	// (4 bytes a pixel assumed)
+		const double pixels = double( ptPass.w ) * ptPass.h / 1e6;
 		char line[256];
 		int n = idStr::snPrintf( line, sizeof( line ), "  fbo %u %dx%d draws %d", ptPass.fb, ptPass.w, ptPass.h, ptPass.draws );
 		for( int i = 0; i < PT_NUM_ATT; i++ )
@@ -148,15 +231,15 @@ namespace
 			}
 			if( ptPass.load[i] )
 			{
-				n += idStr::snPrintf( line + n, sizeof( line ) - n, " LOAD-%s", ptAttName[i] );
+				n += idStr::snPrintf( line + n, sizeof( line ) - n, " LOAD-%s/%d", ptAttName[i], fb.att[i].bytes );
 				ptFrameLoads++;
 				( i == PT_DS ? ptFrameDepthLoads : ptFrameColorLoads )++;
-				ptFrameLoadMB += mb;
+				ptFrameLoadMB += pixels * fb.att[i].bytes;
 			}
 			if( ptPass.store[i] )
 			{
-				n += idStr::snPrintf( line + n, sizeof( line ) - n, " store-%s", ptAttName[i] );
-				ptFrameStoreMB += mb;
+				n += idStr::snPrintf( line + n, sizeof( line ) - n, " store-%s/%d", ptAttName[i], fb.att[i].bytes );
+				ptFrameStoreMB += pixels * fb.att[i].bytes;
 			}
 		}
 		idStr::snPrintf( line + n, sizeof( line ) - n, " (%s)\n", why );
@@ -259,6 +342,29 @@ namespace
 			{
 				ptPass.load[k] = false;
 			}
+		}
+	}
+
+	// after the attach call: the bytes of what is attached now
+	void PT_AttachBytes( GLenum target, GLenum attachment )
+	{
+		if( !PT_Ours() )
+		{
+			return;
+		}
+		const GLuint id = target == GL_READ_FRAMEBUFFER ? ptReadFB : ptDrawFB;
+		const bool depth = attachment == GL_DEPTH_ATTACHMENT || attachment == GL_STENCIL_ATTACHMENT || attachment == GL_DEPTH_STENCIL_ATTACHMENT;
+		const int k = depth ? int( PT_DS ) : int( attachment - GL_COLOR_ATTACHMENT0 );
+		if( k < 0 || k >= PT_NUM_ATT || ( !depth && k >= PT_DS ) )
+		{
+			return;
+		}
+		const int bytes = PT_AttachmentBytes( target, k );
+		ptFrameBuffer_t& fb = PT_Lookup( id );
+		fb.att[k].present = bytes > 0;
+		if( bytes > 0 )
+		{
+			fb.att[k].bytes = bytes;
 		}
 	}
 
@@ -613,6 +719,7 @@ namespace
 		PT_AngleCall( "glFramebufferTexture2D", false );
 		pt_real_glFramebufferTexture2D( t, a, tt, tex, l );
 		PT_AngleCall( "glFramebufferTexture2D", true );
+		PT_AttachBytes( t, a );
 	}
 	static decltype( glad_glFramebufferTextureLayer ) pt_real_glFramebufferTextureLayer;
 	static void APIENTRY pt_glFramebufferTextureLayer( GLenum t, GLenum a, GLuint tex, GLint l, GLint layer )
@@ -621,6 +728,7 @@ namespace
 		PT_AngleCall( "glFramebufferTextureLayer", false );
 		pt_real_glFramebufferTextureLayer( t, a, tex, l, layer );
 		PT_AngleCall( "glFramebufferTextureLayer", true );
+		PT_AttachBytes( t, a );
 	}
 	static decltype( glad_glFramebufferRenderbuffer ) pt_real_glFramebufferRenderbuffer;
 	static void APIENTRY pt_glFramebufferRenderbuffer( GLenum t, GLenum a, GLenum rt, GLuint rb )
@@ -629,6 +737,7 @@ namespace
 		PT_AngleCall( "glFramebufferRenderbuffer", false );
 		pt_real_glFramebufferRenderbuffer( t, a, rt, rb );
 		PT_AngleCall( "glFramebufferRenderbuffer", true );
+		PT_AttachBytes( t, a );
 	}
 	static decltype( glad_glFramebufferTexture2DMultisampleEXT ) pt_real_glFramebufferTexture2DMultisampleEXT;
 	static void APIENTRY pt_glFramebufferTexture2DMultisampleEXT( GLenum t, GLenum a, GLenum tt, GLuint tex, GLint l, GLsizei s )
@@ -637,6 +746,7 @@ namespace
 		PT_AngleCall( "glFramebufferTexture2DMultisampleEXT", false );
 		pt_real_glFramebufferTexture2DMultisampleEXT( t, a, tt, tex, l, s );
 		PT_AngleCall( "glFramebufferTexture2DMultisampleEXT", true );
+		PT_AttachBytes( t, a );
 	}
 	static decltype( glad_glDeleteFramebuffers ) pt_real_glDeleteFramebuffers;
 	static void APIENTRY pt_glDeleteFramebuffers( GLsizei n, const GLuint* fbs )
@@ -665,8 +775,21 @@ namespace
 		if( PT_Ours() )
 		{
 			PT_EndPass( "BLIT" );
+			const double before = ptFrameCopyMB;
+			// read and written in memory (a resolve into an open pass can stay on the tile under ANGLE: an upper bound)
+			const double src = double( abs( c - a ) ) * abs( d - b ) / 1e6, dst = double( abs( g - e ) ) * abs( h - f ) / 1e6;
+			ptFrameBuffer_t& rf = PT_Lookup( ptReadFB );
+			ptFrameBuffer_t& df = PT_Lookup( ptDrawFB );
+			if( m & GL_COLOR_BUFFER_BIT )
+			{
+				ptFrameCopyMB += src * rf.att[PT_C0].bytes + dst * df.att[PT_C0].bytes;
+			}
+			if( m & ( GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT ) )
+			{
+				ptFrameCopyMB += src * rf.att[PT_DS].bytes + dst * df.att[PT_DS].bytes;
+			}
 			char line[96];
-			idStr::snPrintf( line, sizeof( line ), "  BLIT fbo %u -> %u\n", ptReadFB, ptDrawFB );
+			idStr::snPrintf( line, sizeof( line ), "  BLIT fbo %u -> %u (%.1f MB)\n", ptReadFB, ptDrawFB, ptFrameCopyMB - before );
 			ptFrameText += line;
 		}
 		PT_AngleCall( "glBlitFramebuffer", false );
@@ -677,6 +800,12 @@ namespace
 	static void APIENTRY pt_glCopyTexSubImage2D( GLenum t, GLint l, GLint x, GLint y, GLint a, GLint b, GLsizei w, GLsizei h )
 	{
 		PT_End( "COPYTEX" );
+		if( PT_Ours() )
+		{
+			const double mb = 2.0 * w * h * PT_Lookup( ptReadFB ).att[PT_C0].bytes / 1e6;	// read and written
+			ptFrameCopyMB += mb;
+			ptFrameText += va( "  COPYTEX fbo %u %dx%d (%.1f MB)\n", ptReadFB, w, h, mb );
+		}
 		PT_AngleCall( "glCopyTexSubImage2D", false );
 		pt_real_glCopyTexSubImage2D( t, l, x, y, a, b, w, h );
 		PT_AngleCall( "glCopyTexSubImage2D", true );
@@ -685,6 +814,12 @@ namespace
 	static void APIENTRY pt_glCopyTexImage2D( GLenum t, GLint l, GLenum f, GLint x, GLint y, GLsizei w, GLsizei h, GLint b )
 	{
 		PT_End( "COPYTEX" );
+		if( PT_Ours() )
+		{
+			const double mb = 2.0 * w * h * PT_Lookup( ptReadFB ).att[PT_C0].bytes / 1e6;	// read and written
+			ptFrameCopyMB += mb;
+			ptFrameText += va( "  COPYTEX fbo %u %dx%d (%.1f MB)\n", ptReadFB, w, h, mb );
+		}
 		PT_AngleCall( "glCopyTexImage2D", false );
 		pt_real_glCopyTexImage2D( t, l, f, x, y, w, h, b );
 		PT_AngleCall( "glCopyTexImage2D", true );
@@ -693,6 +828,12 @@ namespace
 	static void APIENTRY pt_glCopyImageSubData( GLuint a, GLenum b, GLint c, GLint d, GLint e, GLint f, GLuint g, GLenum h, GLint i, GLint j, GLint k, GLint l, GLsizei m, GLsizei n, GLsizei o )
 	{
 		PT_End( "COPYIMG" );
+		if( PT_Ours() )
+		{
+			const double mb = 2.0 * m * n * Max( 1, int( o ) ) * PT_TextureBytes( a ) / 1e6;	// read and written
+			ptFrameCopyMB += mb;
+			ptFrameText += va( "  COPYIMG tex %u -> %u %dx%dx%d (%.1f MB)\n", a, g, m, n, Max( 1, int( o ) ), mb );
+		}
 		PT_AngleCall( "glCopyImageSubData", false );
 		pt_real_glCopyImageSubData( a, b, c, d, e, f, g, h, i, j, k, l, m, n, o );
 		PT_AngleCall( "glCopyImageSubData", true );
@@ -1005,7 +1146,7 @@ namespace
 	{
 		ptFrameText.clear();
 		ptFramePasses = ptFrameLoads = ptFrameColorLoads = ptFrameDepthLoads = 0;
-		ptFrameLoadMB = ptFrameStoreMB = 0;
+		ptFrameLoadMB = ptFrameStoreMB = ptFrameCopyMB = 0;
 		ptFrameAnglePasses = 0;
 		// the window keeps nothing from the frame before
 		ptFrameBuffer_t& win = PT_Lookup( 0 );
@@ -1016,8 +1157,8 @@ namespace
 	{
 		const ptWindow_t& w = ptWin;
 		idStr line = va( "Render passes (r_passTrace, %d frames): %d..%d passes a frame, %d..%d LOAD a frame (color %d, depth/stencil %d at most), "
-						 "%.1f MB loaded, %.1f MB stored a frame (4 bytes a pixel)", w.frames, w.minPasses, w.maxPasses, w.minLoads, w.maxLoads,
-						 w.maxColorLoads, w.maxDepthLoads, w.loadMB / w.frames, w.storeMB / w.frames );
+						 "%.1f MB loaded, %.1f MB stored, %.1f MB copied a frame (the attachments' formats)", w.frames, w.minPasses, w.maxPasses,
+						 w.minLoads, w.maxLoads, w.maxColorLoads, w.maxDepthLoads, w.loadMB / w.frames, w.storeMB / w.frames, w.copyMB / w.frames );
 		if( ptAngle )
 		{
 			line += " | ANGLE a frame (mean, highest):";
@@ -1108,6 +1249,7 @@ static void R_PassTrace_EndFrame()
 		w.maxDepthLoads = Max( w.maxDepthLoads, ptFrameDepthLoads );
 		w.loadMB += ptFrameLoadMB;
 		w.storeMB += ptFrameStoreMB;
+		w.copyMB += ptFrameCopyMB;
 		if( ptFrameLoads > w.worstLoads )
 		{
 			w.worstLoads = ptFrameLoads;

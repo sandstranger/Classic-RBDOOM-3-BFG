@@ -17,6 +17,11 @@ Every N frames one line in the log: the passes and loads of a frame (lowest..hig
 passes of the frame with the most loads when there were any, or when the frame's passes changed since the last
 report. 0: glad's pointers are the backend's own again, nothing is counted. GL calls of another thread pass through.
 
+r_passTraceAngle 1 (ANGLE): its counters are read around every traced call (and uploads, buffer maps, draw/read buffer
+choices, which the pass counting leaves alone), and the listing of a frame, given at every report, says where ANGLE
+began a render pass or loaded an attachment ("in" the call, or "before" it: in a call not traced since the last one).
+ANGLE counts a render pass where it begins it, its loads where it ends it. Slow.
+
 Included by RenderBackend_GL.cpp after MultiDrawFlush_GL.inc (Android, OpenGL ES).
 
 ==============================================================================================
@@ -27,6 +32,9 @@ Included by RenderBackend_GL.cpp after MultiDrawFlush_GL.inc (Android, OpenGL ES
 static idCVar r_passTrace( "r_passTrace", "0", CVAR_RENDERER | CVAR_INTEGER,
 	"every N frames one line in the log: the render passes a tiler runs for a frame and what each loads and stores "
 	"(counted from the GL calls, any driver; under ANGLE also its own counters of the frame); 0 off", 0, 100000 );
+static idCVar r_passTraceAngle( "r_passTraceAngle", "0", CVAR_RENDERER | CVAR_BOOL,
+	"with r_passTrace under ANGLE: its counters read around every traced GL call, the listing of every report says where "
+	"ANGLE began its render passes and loaded attachments (slow)" );
 
 namespace
 {
@@ -76,6 +84,7 @@ namespace
 	double									ptFrameLoadMB, ptFrameStoreMB;
 	ptWindow_t								ptWin;
 	int										ptLastReportedPasses = -1;
+	bool									ptAngleCalls;	// r_passTraceAngle in effect (ANGLE's counters found)
 
 	inline bool PT_Ours()
 	{
@@ -162,6 +171,10 @@ namespace
 		ptPass = ptPass_t();
 		ptPass.live = true;
 		ptPass.fb = ptDrawFB;
+		if( ptAngleCalls )
+		{
+			ptFrameText += va( "  [a pass of fbo %u begins]\n", ptDrawFB );
+		}
 		ptPass.w = ptViewportW;
 		ptPass.h = ptViewportH;
 		ptFrameBuffer_t& fb = PT_Lookup( ptDrawFB );
@@ -291,6 +304,12 @@ namespace
 	};
 	bool					ptAngle;
 	std::vector<uint8_t>	ptPerfResults;
+	// r_passTraceAngle: the counters around every traced call (ptAngleCounters' first four, in this order)
+	enum { PT_ANGLE_PASSES, PT_ANGLE_COLOR_LOADS, PT_ANGLE_DEPTH_LOADS, PT_ANGLE_STENCIL_LOADS, PT_ANGLE_CALL_COUNTERS };
+	GLuint					ptPerfResultSize;
+	uint64_t				ptAngleCallLast[PT_ANGLE_CALL_COUNTERS];
+	bool					ptAngleCallHave;
+	long long				ptFrameAnglePasses;
 
 	void PT_InitAngle()
 	{
@@ -333,6 +352,14 @@ namespace
 		glad_glBeginPerfMonitorAMD( 0 );
 		while( glad_glGetError() != GL_NO_ERROR ) {}
 		ptAngle = true;
+		ptPerfResultSize = 0;
+		GLint written = 0;
+		glad_glGetPerfMonitorCounterDataAMD( 0, GL_PERFMON_RESULT_SIZE_AMD, sizeof( ptPerfResultSize ), &ptPerfResultSize, &written );
+		if( ptPerfResultSize > ( 1u << 20 ) )
+		{
+			ptPerfResultSize = 0;
+		}
+		ptAngleCallHave = false;
 	}
 
 	void PT_ReadAngle()
@@ -376,6 +403,67 @@ namespace
 		}
 	}
 
+	bool PT_AngleNow( uint64_t now[PT_ANGLE_CALL_COUNTERS] )
+	{
+		if( ptPerfResultSize == 0 )
+		{
+			return false;
+		}
+		ptPerfResults.resize( ptPerfResultSize );
+		GLint written = 0;
+		glad_glGetPerfMonitorCounterDataAMD( 0, GL_PERFMON_RESULT_AMD, ( GLsizei )ptPerfResultSize, ( GLuint* )ptPerfResults.data(), &written );
+		struct triplet_t
+		{
+			uint32_t group, counter;
+			uint64_t value;
+		};
+		const triplet_t* t = ( const triplet_t* )ptPerfResults.data();
+		const int count = written > 0 ? int( size_t( written ) / sizeof( triplet_t ) ) : 0;
+		int found = 0;
+		for( int i = 0; i < count; i++ )
+		{
+			for( int k = 0; k < PT_ANGLE_CALL_COUNTERS; k++ )
+			{
+				if( t[i].group == 0 && ptAngleCounters[k].index == ( int )t[i].counter )
+				{
+					now[k] = t[i].value;
+					found++;
+				}
+			}
+		}
+		return found == PT_ANGLE_CALL_COUNTERS;
+	}
+
+	// what ANGLE did since the last reading: "before" a call (in calls not traced), or "in" it
+	void PT_AngleCall( const char* name, bool in )
+	{
+		if( !ptAngleCalls || !PT_Ours() )
+		{
+			return;
+		}
+		uint64_t now[PT_ANGLE_CALL_COUNTERS];
+		if( !PT_AngleNow( now ) )
+		{
+			return;
+		}
+		long long d[PT_ANGLE_CALL_COUNTERS];
+		bool changed = false;
+		for( int k = 0; k < PT_ANGLE_CALL_COUNTERS; k++ )
+		{
+			// (the render passes go back to 0 at the present, the loads keep growing)
+			d[k] = !ptAngleCallHave ? 0 : now[k] >= ptAngleCallLast[k] ? ( long long )( now[k] - ptAngleCallLast[k] ) : ( long long )now[k];
+			changed |= d[k] != 0;
+			ptAngleCallLast[k] = now[k];
+		}
+		ptAngleCallHave = true;
+		if( changed )
+		{
+			ptFrameAnglePasses += d[PT_ANGLE_PASSES];
+			ptFrameText += va( "  ANGLE: %lld pass begun, loads c %lld d %lld s %lld, %s %s (fbo %u)\n", d[PT_ANGLE_PASSES], d[PT_ANGLE_COLOR_LOADS],
+							   d[PT_ANGLE_DEPTH_LOADS], d[PT_ANGLE_STENCIL_LOADS], in ? "in" : "before", name, ptDrawFB );
+		}
+	}
+
 	//==========================================================================
 	// The hooks: each counts, then calls the function under it
 	//==========================================================================
@@ -398,7 +486,9 @@ namespace
 				ptReadFB = fb;
 			}
 		}
+		PT_AngleCall( "glBindFramebuffer", false );
 		pt_real_glBindFramebuffer( target, fb );
+		PT_AngleCall( "glBindFramebuffer", true );
 		if( PT_Ours() && target != GL_READ_FRAMEBUFFER )
 		{
 			PT_Lookup( fb );
@@ -412,7 +502,9 @@ namespace
 			ptViewportW = w;
 			ptViewportH = h;
 		}
+		PT_AngleCall( "glViewport", false );
 		pt_real_glViewport( x, y, w, h );
+		PT_AngleCall( "glViewport", true );
 	}
 	static decltype( glad_glScissor ) pt_real_glScissor;
 	static void APIENTRY pt_glScissor( GLint x, GLint y, GLsizei w, GLsizei h )
@@ -424,7 +516,9 @@ namespace
 			ptScissorW = w;
 			ptScissorH = h;
 		}
+		PT_AngleCall( "glScissor", false );
 		pt_real_glScissor( x, y, w, h );
+		PT_AngleCall( "glScissor", true );
 	}
 	static decltype( glad_glEnable ) pt_real_glEnable;
 	static void APIENTRY pt_glEnable( GLenum cap )
@@ -433,7 +527,9 @@ namespace
 		{
 			ptScissorOn = true;
 		}
+		PT_AngleCall( "glEnable", false );
 		pt_real_glEnable( cap );
+		PT_AngleCall( "glEnable", true );
 	}
 	static decltype( glad_glDisable ) pt_real_glDisable;
 	static void APIENTRY pt_glDisable( GLenum cap )
@@ -442,7 +538,9 @@ namespace
 		{
 			ptScissorOn = false;
 		}
+		PT_AngleCall( "glDisable", false );
 		pt_real_glDisable( cap );
+		PT_AngleCall( "glDisable", true );
 	}
 	static decltype( glad_glDepthMask ) pt_real_glDepthMask;
 	static void APIENTRY pt_glDepthMask( GLboolean m )
@@ -451,7 +549,9 @@ namespace
 		{
 			ptDepthMask = m != GL_FALSE;
 		}
+		PT_AngleCall( "glDepthMask", false );
 		pt_real_glDepthMask( m );
+		PT_AngleCall( "glDepthMask", true );
 	}
 	static decltype( glad_glColorMask ) pt_real_glColorMask;
 	static void APIENTRY pt_glColorMask( GLboolean r, GLboolean g, GLboolean b, GLboolean a )
@@ -460,7 +560,9 @@ namespace
 		{
 			ptColorMask = r && g && b && a;
 		}
+		PT_AngleCall( "glColorMask", false );
 		pt_real_glColorMask( r, g, b, a );
+		PT_AngleCall( "glColorMask", true );
 	}
 	static decltype( glad_glClear ) pt_real_glClear;
 	static void APIENTRY pt_glClear( GLbitfield mask )
@@ -482,43 +584,57 @@ namespace
 			}
 			ptPass.touched = true;
 		}
+		PT_AngleCall( "glClear", false );
 		pt_real_glClear( mask );
+		PT_AngleCall( "glClear", true );
 	}
 	static decltype( glad_glInvalidateFramebuffer ) pt_real_glInvalidateFramebuffer;
 	static void APIENTRY pt_glInvalidateFramebuffer( GLenum target, GLsizei n, const GLenum* a )
 	{
 		PT_Invalidate( target, n, a );
+		PT_AngleCall( "glInvalidateFramebuffer", false );
 		pt_real_glInvalidateFramebuffer( target, n, a );
+		PT_AngleCall( "glInvalidateFramebuffer", true );
 	}
 	static decltype( glad_glDiscardFramebufferEXT ) pt_real_glDiscardFramebufferEXT;
 	static void APIENTRY pt_glDiscardFramebufferEXT( GLenum target, GLsizei n, const GLenum* a )
 	{
 		PT_Invalidate( target, n, a );
+		PT_AngleCall( "glDiscardFramebufferEXT", false );
 		pt_real_glDiscardFramebufferEXT( target, n, a );
+		PT_AngleCall( "glDiscardFramebufferEXT", true );
 	}
 	static decltype( glad_glFramebufferTexture2D ) pt_real_glFramebufferTexture2D;
 	static void APIENTRY pt_glFramebufferTexture2D( GLenum t, GLenum a, GLenum tt, GLuint tex, GLint l )
 	{
 		PT_Attach( t, a );
+		PT_AngleCall( "glFramebufferTexture2D", false );
 		pt_real_glFramebufferTexture2D( t, a, tt, tex, l );
+		PT_AngleCall( "glFramebufferTexture2D", true );
 	}
 	static decltype( glad_glFramebufferTextureLayer ) pt_real_glFramebufferTextureLayer;
 	static void APIENTRY pt_glFramebufferTextureLayer( GLenum t, GLenum a, GLuint tex, GLint l, GLint layer )
 	{
 		PT_Attach( t, a );
+		PT_AngleCall( "glFramebufferTextureLayer", false );
 		pt_real_glFramebufferTextureLayer( t, a, tex, l, layer );
+		PT_AngleCall( "glFramebufferTextureLayer", true );
 	}
 	static decltype( glad_glFramebufferRenderbuffer ) pt_real_glFramebufferRenderbuffer;
 	static void APIENTRY pt_glFramebufferRenderbuffer( GLenum t, GLenum a, GLenum rt, GLuint rb )
 	{
 		PT_Attach( t, a );
+		PT_AngleCall( "glFramebufferRenderbuffer", false );
 		pt_real_glFramebufferRenderbuffer( t, a, rt, rb );
+		PT_AngleCall( "glFramebufferRenderbuffer", true );
 	}
 	static decltype( glad_glFramebufferTexture2DMultisampleEXT ) pt_real_glFramebufferTexture2DMultisampleEXT;
 	static void APIENTRY pt_glFramebufferTexture2DMultisampleEXT( GLenum t, GLenum a, GLenum tt, GLuint tex, GLint l, GLsizei s )
 	{
 		PT_Attach( t, a );
+		PT_AngleCall( "glFramebufferTexture2DMultisampleEXT", false );
 		pt_real_glFramebufferTexture2DMultisampleEXT( t, a, tt, tex, l, s );
+		PT_AngleCall( "glFramebufferTexture2DMultisampleEXT", true );
 	}
 	static decltype( glad_glDeleteFramebuffers ) pt_real_glDeleteFramebuffers;
 	static void APIENTRY pt_glDeleteFramebuffers( GLsizei n, const GLuint* fbs )
@@ -537,7 +653,9 @@ namespace
 				}
 			}
 		}
+		PT_AngleCall( "glDeleteFramebuffers", false );
 		pt_real_glDeleteFramebuffers( n, fbs );
+		PT_AngleCall( "glDeleteFramebuffers", true );
 	}
 	static decltype( glad_glBlitFramebuffer ) pt_real_glBlitFramebuffer;
 	static void APIENTRY pt_glBlitFramebuffer( GLint a, GLint b, GLint c, GLint d, GLint e, GLint f, GLint g, GLint h, GLbitfield m, GLenum q )
@@ -549,121 +667,249 @@ namespace
 			idStr::snPrintf( line, sizeof( line ), "  BLIT fbo %u -> %u\n", ptReadFB, ptDrawFB );
 			ptFrameText += line;
 		}
+		PT_AngleCall( "glBlitFramebuffer", false );
 		pt_real_glBlitFramebuffer( a, b, c, d, e, f, g, h, m, q );
+		PT_AngleCall( "glBlitFramebuffer", true );
 	}
 	static decltype( glad_glCopyTexSubImage2D ) pt_real_glCopyTexSubImage2D;
 	static void APIENTRY pt_glCopyTexSubImage2D( GLenum t, GLint l, GLint x, GLint y, GLint a, GLint b, GLsizei w, GLsizei h )
 	{
 		PT_End( "COPYTEX" );
+		PT_AngleCall( "glCopyTexSubImage2D", false );
 		pt_real_glCopyTexSubImage2D( t, l, x, y, a, b, w, h );
+		PT_AngleCall( "glCopyTexSubImage2D", true );
 	}
 	static decltype( glad_glCopyTexImage2D ) pt_real_glCopyTexImage2D;
 	static void APIENTRY pt_glCopyTexImage2D( GLenum t, GLint l, GLenum f, GLint x, GLint y, GLsizei w, GLsizei h, GLint b )
 	{
 		PT_End( "COPYTEX" );
+		PT_AngleCall( "glCopyTexImage2D", false );
 		pt_real_glCopyTexImage2D( t, l, f, x, y, w, h, b );
+		PT_AngleCall( "glCopyTexImage2D", true );
 	}
 	static decltype( glad_glCopyImageSubData ) pt_real_glCopyImageSubData;
 	static void APIENTRY pt_glCopyImageSubData( GLuint a, GLenum b, GLint c, GLint d, GLint e, GLint f, GLuint g, GLenum h, GLint i, GLint j, GLint k, GLint l, GLsizei m, GLsizei n, GLsizei o )
 	{
 		PT_End( "COPYIMG" );
+		PT_AngleCall( "glCopyImageSubData", false );
 		pt_real_glCopyImageSubData( a, b, c, d, e, f, g, h, i, j, k, l, m, n, o );
+		PT_AngleCall( "glCopyImageSubData", true );
 	}
 	static decltype( glad_glFlush ) pt_real_glFlush;
 	static void APIENTRY pt_glFlush()
 	{
 		PT_End( "FLUSH" );
+		PT_AngleCall( "glFlush", false );
 		pt_real_glFlush();
+		PT_AngleCall( "glFlush", true );
 	}
 	static decltype( glad_glFinish ) pt_real_glFinish;
 	static void APIENTRY pt_glFinish()
 	{
 		PT_End( "FINISH" );
+		PT_AngleCall( "glFinish", false );
 		pt_real_glFinish();
+		PT_AngleCall( "glFinish", true );
 	}
 	static decltype( glad_glReadPixels ) pt_real_glReadPixels;
 	static void APIENTRY pt_glReadPixels( GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum t, void* p )
 	{
 		PT_End( "READPIXELS" );
+		PT_AngleCall( "glReadPixels", false );
 		pt_real_glReadPixels( x, y, w, h, f, t, p );
+		PT_AngleCall( "glReadPixels", true );
 	}
 	static decltype( glad_glDrawArrays ) pt_real_glDrawArrays;
 	static void APIENTRY pt_glDrawArrays( GLenum m, GLint f, GLsizei n )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawArrays", false );
 		pt_real_glDrawArrays( m, f, n );
+		PT_AngleCall( "glDrawArrays", true );
 	}
 	static decltype( glad_glDrawElements ) pt_real_glDrawElements;
 	static void APIENTRY pt_glDrawElements( GLenum m, GLsizei n, GLenum t, const void* i )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawElements", false );
 		pt_real_glDrawElements( m, n, t, i );
+		PT_AngleCall( "glDrawElements", true );
 	}
 	static decltype( glad_glDrawRangeElements ) pt_real_glDrawRangeElements;
 	static void APIENTRY pt_glDrawRangeElements( GLenum m, GLuint s, GLuint e, GLsizei n, GLenum t, const void* i )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawRangeElements", false );
 		pt_real_glDrawRangeElements( m, s, e, n, t, i );
+		PT_AngleCall( "glDrawRangeElements", true );
 	}
 	static decltype( glad_glDrawArraysInstanced ) pt_real_glDrawArraysInstanced;
 	static void APIENTRY pt_glDrawArraysInstanced( GLenum m, GLint f, GLsizei n, GLsizei c )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawArraysInstanced", false );
 		pt_real_glDrawArraysInstanced( m, f, n, c );
+		PT_AngleCall( "glDrawArraysInstanced", true );
 	}
 	static decltype( glad_glDrawElementsInstanced ) pt_real_glDrawElementsInstanced;
 	static void APIENTRY pt_glDrawElementsInstanced( GLenum m, GLsizei n, GLenum t, const void* i, GLsizei c )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawElementsInstanced", false );
 		pt_real_glDrawElementsInstanced( m, n, t, i, c );
+		PT_AngleCall( "glDrawElementsInstanced", true );
 	}
 	static decltype( glad_glDrawElementsBaseVertex ) pt_real_glDrawElementsBaseVertex;
 	static void APIENTRY pt_glDrawElementsBaseVertex( GLenum m, GLsizei n, GLenum t, const void* i, GLint b )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawElementsBaseVertex", false );
 		pt_real_glDrawElementsBaseVertex( m, n, t, i, b );
+		PT_AngleCall( "glDrawElementsBaseVertex", true );
 	}
 	static decltype( glad_glDrawRangeElementsBaseVertex ) pt_real_glDrawRangeElementsBaseVertex;
 	static void APIENTRY pt_glDrawRangeElementsBaseVertex( GLenum m, GLuint s, GLuint e, GLsizei n, GLenum t, const void* i, GLint b )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawRangeElementsBaseVertex", false );
 		pt_real_glDrawRangeElementsBaseVertex( m, s, e, n, t, i, b );
+		PT_AngleCall( "glDrawRangeElementsBaseVertex", true );
 	}
 	static decltype( glad_glDrawElementsInstancedBaseVertex ) pt_real_glDrawElementsInstancedBaseVertex;
 	static void APIENTRY pt_glDrawElementsInstancedBaseVertex( GLenum m, GLsizei n, GLenum t, const void* i, GLsizei c, GLint b )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawElementsInstancedBaseVertex", false );
 		pt_real_glDrawElementsInstancedBaseVertex( m, n, t, i, c, b );
+		PT_AngleCall( "glDrawElementsInstancedBaseVertex", true );
 	}
 	static decltype( glad_glDrawElementsInstancedBaseVertexBaseInstanceEXT ) pt_real_glDrawElementsInstancedBaseVertexBaseInstanceEXT;
 	static void APIENTRY pt_glDrawElementsInstancedBaseVertexBaseInstanceEXT( GLenum m, GLsizei n, GLenum t, const void* i, GLsizei c, GLint b, GLuint bi )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawElementsInstancedBaseVertexBaseInstanceEXT", false );
 		pt_real_glDrawElementsInstancedBaseVertexBaseInstanceEXT( m, n, t, i, c, b, bi );
+		PT_AngleCall( "glDrawElementsInstancedBaseVertexBaseInstanceEXT", true );
 	}
 	static decltype( glad_glDrawArraysInstancedBaseInstanceEXT ) pt_real_glDrawArraysInstancedBaseInstanceEXT;
 	static void APIENTRY pt_glDrawArraysInstancedBaseInstanceEXT( GLenum m, GLint f, GLsizei n, GLsizei c, GLuint bi )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawArraysInstancedBaseInstanceEXT", false );
 		pt_real_glDrawArraysInstancedBaseInstanceEXT( m, f, n, c, bi );
+		PT_AngleCall( "glDrawArraysInstancedBaseInstanceEXT", true );
 	}
 	static decltype( glad_glDrawElementsInstancedBaseInstanceEXT ) pt_real_glDrawElementsInstancedBaseInstanceEXT;
 	static void APIENTRY pt_glDrawElementsInstancedBaseInstanceEXT( GLenum m, GLsizei n, GLenum t, const void* i, GLsizei c, GLuint bi )
 	{
 		PT_Draw();
+		PT_AngleCall( "glDrawElementsInstancedBaseInstanceEXT", false );
 		pt_real_glDrawElementsInstancedBaseInstanceEXT( m, n, t, i, c, bi );
+		PT_AngleCall( "glDrawElementsInstancedBaseInstanceEXT", true );
 	}
 	static decltype( glad_glMultiDrawElementsIndirectEXT ) pt_real_glMultiDrawElementsIndirectEXT;
 	static void APIENTRY pt_glMultiDrawElementsIndirectEXT( GLenum m, GLenum t, const void* i, GLsizei c, GLsizei s )
 	{
 		PT_Draw();
+		PT_AngleCall( "glMultiDrawElementsIndirectEXT", false );
 		pt_real_glMultiDrawElementsIndirectEXT( m, t, i, c, s );
+		PT_AngleCall( "glMultiDrawElementsIndirectEXT", true );
 	}
 	static decltype( glad_glMultiDrawArraysIndirectEXT ) pt_real_glMultiDrawArraysIndirectEXT;
 	static void APIENTRY pt_glMultiDrawArraysIndirectEXT( GLenum m, const void* i, GLsizei c, GLsizei s )
 	{
 		PT_Draw();
+		PT_AngleCall( "glMultiDrawArraysIndirectEXT", false );
 		pt_real_glMultiDrawArraysIndirectEXT( m, i, c, s );
+		PT_AngleCall( "glMultiDrawArraysIndirectEXT", true );
+	}
+
+	// only ANGLE's counters around them (r_passTraceAngle): uploads, buffer maps, draw and read buffer choices
+	static decltype( glad_glTexSubImage2D ) pt_real_glTexSubImage2D;
+	static void APIENTRY pt_glTexSubImage2D( GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void* p )
+	{
+		PT_AngleCall( "glTexSubImage2D", false );
+		pt_real_glTexSubImage2D( t, l, x, y, w, h, f, ty, p );
+		PT_AngleCall( "glTexSubImage2D", true );
+	}
+	static decltype( glad_glTexSubImage3D ) pt_real_glTexSubImage3D;
+	static void APIENTRY pt_glTexSubImage3D( GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLenum ty, const void* p )
+	{
+		PT_AngleCall( "glTexSubImage3D", false );
+		pt_real_glTexSubImage3D( t, l, x, y, z, w, h, d, f, ty, p );
+		PT_AngleCall( "glTexSubImage3D", true );
+	}
+	static decltype( glad_glTexImage2D ) pt_real_glTexImage2D;
+	static void APIENTRY pt_glTexImage2D( GLenum t, GLint l, GLint i, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum ty, const void* p )
+	{
+		PT_AngleCall( "glTexImage2D", false );
+		pt_real_glTexImage2D( t, l, i, w, h, b, f, ty, p );
+		PT_AngleCall( "glTexImage2D", true );
+	}
+	static decltype( glad_glBufferData ) pt_real_glBufferData;
+	static void APIENTRY pt_glBufferData( GLenum t, GLsizeiptr n, const void* p, GLenum u )
+	{
+		PT_AngleCall( "glBufferData", false );
+		pt_real_glBufferData( t, n, p, u );
+		PT_AngleCall( "glBufferData", true );
+	}
+	static decltype( glad_glBufferSubData ) pt_real_glBufferSubData;
+	static void APIENTRY pt_glBufferSubData( GLenum t, GLintptr o, GLsizeiptr n, const void* p )
+	{
+		PT_AngleCall( "glBufferSubData", false );
+		pt_real_glBufferSubData( t, o, n, p );
+		PT_AngleCall( "glBufferSubData", true );
+	}
+	static decltype( glad_glMapBufferRange ) pt_real_glMapBufferRange;
+	static void* APIENTRY pt_glMapBufferRange( GLenum t, GLintptr o, GLsizeiptr n, GLbitfield a )
+	{
+		PT_AngleCall( "glMapBufferRange", false );
+		void* r = pt_real_glMapBufferRange( t, o, n, a );
+		PT_AngleCall( "glMapBufferRange", true );
+		return r;
+	}
+	static decltype( glad_glUnmapBuffer ) pt_real_glUnmapBuffer;
+	static GLboolean APIENTRY pt_glUnmapBuffer( GLenum t )
+	{
+		PT_AngleCall( "glUnmapBuffer", false );
+		const GLboolean r = pt_real_glUnmapBuffer( t );
+		PT_AngleCall( "glUnmapBuffer", true );
+		return r;
+	}
+	static decltype( glad_glFlushMappedBufferRange ) pt_real_glFlushMappedBufferRange;
+	static void APIENTRY pt_glFlushMappedBufferRange( GLenum t, GLintptr o, GLsizeiptr n )
+	{
+		PT_AngleCall( "glFlushMappedBufferRange", false );
+		pt_real_glFlushMappedBufferRange( t, o, n );
+		PT_AngleCall( "glFlushMappedBufferRange", true );
+	}
+	static decltype( glad_glCopyBufferSubData ) pt_real_glCopyBufferSubData;
+	static void APIENTRY pt_glCopyBufferSubData( GLenum r, GLenum w, GLintptr ro, GLintptr wo, GLsizeiptr n )
+	{
+		PT_AngleCall( "glCopyBufferSubData", false );
+		pt_real_glCopyBufferSubData( r, w, ro, wo, n );
+		PT_AngleCall( "glCopyBufferSubData", true );
+	}
+	static decltype( glad_glDrawBuffers ) pt_real_glDrawBuffers;
+	static void APIENTRY pt_glDrawBuffers( GLsizei n, const GLenum* b )
+	{
+		PT_AngleCall( "glDrawBuffers", false );
+		pt_real_glDrawBuffers( n, b );
+		PT_AngleCall( "glDrawBuffers", true );
+	}
+	static decltype( glad_glReadBuffer ) pt_real_glReadBuffer;
+	static void APIENTRY pt_glReadBuffer( GLenum b )
+	{
+		PT_AngleCall( "glReadBuffer", false );
+		pt_real_glReadBuffer( b );
+		PT_AngleCall( "glReadBuffer", true );
+	}
+	static decltype( glad_glGenerateMipmap ) pt_real_glGenerateMipmap;
+	static void APIENTRY pt_glGenerateMipmap( GLenum t )
+	{
+		PT_AngleCall( "glGenerateMipmap", false );
+		pt_real_glGenerateMipmap( t );
+		PT_AngleCall( "glGenerateMipmap", true );
 	}
 
 	struct ptHook_t
@@ -723,6 +969,21 @@ namespace
 		PT_INSTALL( glDrawElementsInstancedBaseInstanceEXT )
 		PT_INSTALL( glMultiDrawElementsIndirectEXT )
 		PT_INSTALL( glMultiDrawArraysIndirectEXT )
+		if( ptAngleCalls )
+		{
+			PT_INSTALL( glTexSubImage2D )
+			PT_INSTALL( glTexSubImage3D )
+			PT_INSTALL( glTexImage2D )
+			PT_INSTALL( glBufferData )
+			PT_INSTALL( glBufferSubData )
+			PT_INSTALL( glMapBufferRange )
+			PT_INSTALL( glUnmapBuffer )
+			PT_INSTALL( glFlushMappedBufferRange )
+			PT_INSTALL( glCopyBufferSubData )
+			PT_INSTALL( glDrawBuffers )
+			PT_INSTALL( glReadBuffer )
+			PT_INSTALL( glGenerateMipmap )
+		}
 #undef PT_INSTALL
 	}
 
@@ -743,6 +1004,7 @@ namespace
 		ptFrameText.clear();
 		ptFramePasses = ptFrameLoads = ptFrameColorLoads = ptFrameDepthLoads = 0;
 		ptFrameLoadMB = ptFrameStoreMB = 0;
+		ptFrameAnglePasses = 0;
 		// the window keeps nothing from the frame before
 		ptFrameBuffer_t& win = PT_Lookup( 0 );
 		win.att[PT_C0].invalid = win.att[PT_DS].invalid = true;
@@ -774,7 +1036,7 @@ namespace
 		{
 			common->Printf( "the passes of the frame with the most LOADs:\n%s", w.worstText.c_str() );
 		}
-		else if( w.maxPasses != ptLastReportedPasses )
+		else if( w.maxPasses != ptLastReportedPasses || ptAngleCalls )
 		{
 			common->Printf( "the passes of a frame:\n%s", w.lastText.c_str() );
 		}
@@ -795,6 +1057,7 @@ namespace
 		ptWin = ptWindow_t();
 		ptLastReportedPasses = -1;
 		PT_InitAngle();
+		ptAngleCalls = ptAngle && r_passTraceAngle.GetBool();
 		PT_ResetFrame();
 		PT_HookAll();
 		ptInstalled = true;
@@ -814,6 +1077,11 @@ static void R_PassTrace_EndFrame()
 	if( ptInstalled )
 	{
 		PT_EndPass( "swap" );
+		if( ptAngleCalls )
+		{
+			PT_AngleCall( "the swap", false );
+			ptFrameText += va( "  ANGLE began %lld render passes in this frame's calls, the trace %d\n", ptFrameAnglePasses, ptFramePasses );
+		}
 		if( ptAngle )
 		{
 			PT_ReadAngle();
@@ -847,6 +1115,12 @@ static void R_PassTrace_EndFrame()
 		PT_ResetFrame();
 	}
 	const bool wanted = r_passTrace.GetInteger() > 0;
+	if( ptInstalled && wanted && ptAngle && r_passTraceAngle.GetBool() != ptAngleCalls )
+	{
+		// the extra hooks go in or out with it
+		PT_UnhookAll();
+		ptInstalled = false;
+	}
 	if( wanted != ptInstalled )
 	{
 		if( wanted )

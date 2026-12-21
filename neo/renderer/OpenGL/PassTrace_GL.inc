@@ -68,6 +68,8 @@ namespace
 		std::string	worstText;	// the passes of the frame with the most loads
 		int			worstLoads = -1;
 		std::string	lastText;
+		std::string	mostText;	// the passes of the first frame with the most passes
+		int			mostPasses = -1;
 	};
 
 	bool									ptInstalled;
@@ -1036,6 +1038,11 @@ namespace
 		{
 			common->Printf( "the passes of the frame with the most LOADs:\n%s", w.worstText.c_str() );
 		}
+		else if( w.maxPasses != w.minPasses && !ptAngleCalls )
+		{
+			// what the frames with a pass more than the others draw
+			common->Printf( "the passes of the frame with the most passes (%d, others %d):\n%s", w.maxPasses, w.minPasses, w.mostText.c_str() );
+		}
 		else if( w.maxPasses != ptLastReportedPasses || ptAngleCalls )
 		{
 			common->Printf( "the passes of a frame:\n%s", w.lastText.c_str() );
@@ -1107,6 +1114,11 @@ static void R_PassTrace_EndFrame()
 			w.worstText = ptFrameText;
 		}
 		w.lastText = ptFrameText;
+		if( ptFramePasses > w.mostPasses )
+		{
+			w.mostPasses = ptFramePasses;
+			w.mostText = ptFrameText;
+		}
 		if( w.frames >= r_passTrace.GetInteger() )
 		{
 			PT_Report();

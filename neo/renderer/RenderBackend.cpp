@@ -11773,6 +11773,7 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 	// viewLight_t memory is reused from frame to frame, never match last frame's atlas
 	numShadowAtlasLights = 0;
 	hdrTargetClearedThisFrame = false;
+	sceneHoldsInPlaceSubview = false;
 	skipBackBufferClear = false;
 #endif
 	
@@ -12952,6 +12953,10 @@ void idRenderBackend::DrawView( const void* data, const int stereoEye )
 	}
 	// render the scene
 	DrawViewInternal( cmd->viewDef, stereoEye );
+	if( viewDef->isSubview && subviewInPlace )
+	{
+		sceneHoldsInPlaceSubview = true;
+	}
 	
 	MotionBlur();
 	
@@ -13009,6 +13014,18 @@ void idRenderBackend::CopyRender( const void* data )
 	
 	if( cmd->clearColorAfterCopy )
 	{
+#if defined(ANDROID) && !defined(USE_VULKAN)
+		// The captured subview's image is in the image now. When no mirror's subview drawn in place waits in the scene
+		// target for its parent, the next view clears the whole target as the first view of the frame did: a tile based
+		// GPU starts its render pass cleared. The clear of the subview's rectangle here started a pass that loaded the
+		// rest (scissored), and the parent then kept the colour and loaded the whole scene (the x-ray of Resurrection of
+		// Evil: a colour load of the screen every frame, with HDR one more of the back buffer's depth).
+		if( !sceneHoldsInPlaceSubview )
+		{
+			hdrTargetClearedThisFrame = false;
+			return;
+		}
+#endif
 		GL_Clear( true, false, false, STENCIL_SHADOW_TEST_VALUE, 0, 0, 0, 0 );
 	}
 }

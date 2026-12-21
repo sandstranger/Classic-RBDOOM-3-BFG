@@ -12477,6 +12477,9 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 			}
 			else
 #endif
+			// only the automatic exposure reads it back (CalculateAutomaticExposure): without it the blit was work for
+			// nothing (under ANGLE HDR counted one render pass a frame more than the GL calls, with one more colour store)
+			if( r_hdrAutoExposure.GetBool() )
 			{
 				// the scene color single sampled when hdrFBO is multisampled: a scaled blit can't read a multisampled framebuffer
 				glBindFramebuffer(GL_READ_FRAMEBUFFER_EXT, Framebuffer::GetSceneReadFramebuffer());

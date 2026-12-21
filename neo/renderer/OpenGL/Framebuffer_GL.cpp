@@ -383,6 +383,43 @@ void RenderTargetPool::ReleaseAttachmentRef( GLuint textureID )
 	}
 }
 
+int RenderTargetPool::TileSamples( GLuint textureID ) const
+{
+	const RenderTarget* rt = FindTexture( textureID );
+	return rt != nullptr ? rt->tileSamples : -1;
+}
+
+void RenderTargetPool::SetTileSamples( GLuint textureID, int samples )
+{
+	for( RenderTarget& rt : _pool )
+	{
+		if( rt.textureID == textureID )
+		{
+			rt.tileSamples = samples;
+			return;
+		}
+	}
+}
+
+bool RenderTargetPool::Discard( GLuint textureID )
+{
+	for( size_t i = 0; i < _pool.size(); i++ )
+	{
+		if( _pool[i].textureID == textureID )
+		{
+			if( _pool[i].logicalRefs > 0 )
+			{
+				return false;
+			}
+			DestroyRenderTarget( _pool[i] );
+			_pool.erase( _pool.begin() + i );
+			_stats.evictions++;
+			return true;
+		}
+	}
+	return false;
+}
+
 const RenderTarget* RenderTargetPool::FindTexture( GLuint textureID ) const
 {
 	for( const RenderTarget& rt : _pool )
@@ -2701,8 +2738,39 @@ void Framebuffer::AttachImageDepthLayer(const idImage* image, int layer)
     TrackDepthAttachment(image->texnum, GL_DEPTH_ATTACHMENT);
 }
 
-void Framebuffer::AttachImagesMultisample(const idImage* color, const idImage* depthStencil, int samples, int width_, int height_)
+// The image's pooled texture was attached with another count of samples on the tile than 'samples' (0: single sampled):
+// it gets a texture never attached so, the pool destroys the old one. Under ANGLE (MSRTT on the driver's
+// VK_EXT_multisampled_render_to_single_sampled) a texture drawn with 4x and attached with 2x after a vid_restart drew
+// garbage over the whole scene (the phone, Adreno 830); PREY's pool had the same (openPR06 7e6e2a4a6).
+static void R_RenewForTileSamples( idImage* image, int samples )
 {
+	for( int tries = 0; image != nullptr && image->IsLoaded() && tries < 8; tries++ )
+	{
+		const int used = Framebuffer::renderTargetPool.TileSamples( image->texnum );
+		if( used < 0 || used == samples )
+		{
+			return;
+		}
+		const GLuint stale = image->texnum;
+		image->ReleaseStorage();
+		if( !Framebuffer::renderTargetPool.Discard( stale ) )
+		{
+			common->Warning( "%s: its texture of %dx MSAA on the tile is still held elsewhere", image->GetName(), used );
+		}
+		if( !image->EnsureAllocated() )
+		{
+			return;
+		}
+		common->Printf( "%s: a new texture for %dx MSAA on the tile (it was drawn with %dx)\n", image->GetName(), samples, used );
+	}
+}
+
+void Framebuffer::AttachImagesMultisample(idImage* color, idImage* depthStencil, int samples, int width_, int height_)
+{
+    const int tileSamples = (samples > 0 && glConfig.hasMSAAEXT && glRenderbufferStorageMultisampleEXT != nullptr) ? samples : 0;
+    R_RenewForTileSamples(color, tileSamples);
+    R_RenewForTileSamples(depthStencil, tileSamples);
+
     if (samples > 0 && glConfig.hasMSAAEXT && glRenderbufferStorageMultisampleEXT != nullptr)
     {
         // The color keeps its single sample storage, its samples only exist on the tile and are resolved into it.
@@ -2766,6 +2834,11 @@ void Framebuffer::AttachImagesMultisample(const idImage* color, const idImage* d
     TrackColorAttachment(0, color->texnum);
     attachedSamples = samples;
     msaaSamples = (samples > 0);
+    renderTargetPool.SetTileSamples(color->texnum, samples);
+    if (attachedDepth != 0 && depthStencil != nullptr && attachedDepth == depthStencil->texnum)
+    {
+        renderTargetPool.SetTileSamples(depthStencil->texnum, samples);
+    }
 }
 
 void Framebuffer::DetachAll()

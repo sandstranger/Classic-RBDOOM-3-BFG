@@ -124,9 +124,12 @@ struct RenderTarget
     int attachmentRefs;			// framebuffer attachments of the texture
     int lastUsedFrame;
     int64_t bytes;
+    int tileSamples;			// the samples on the tile it was last attached with (Framebuffer::AttachImagesMultisample, 0
+								// single sampled), -1 never: under ANGLE a texture drawn with one count and attached with
+								// another drew garbage (MSAA 4x -> 2x by vid_restart, the phone)
     std::vector<std::string> owners;	// names of the images holding it
 
-    RenderTarget() : textureID(0), aliasKey(0), logicalRefs(0), attachmentRefs(0), lastUsedFrame(0), bytes(0) {}
+    RenderTarget() : textureID(0), aliasKey(0), logicalRefs(0), attachmentRefs(0), lastUsedFrame(0), bytes(0), tileSamples(-1) {}
 };
 
 class RenderTargetPool
@@ -190,6 +193,12 @@ public:
     bool IsInitialized() const { return _initialized; }
 
     const RenderTarget* FindTexture(GLuint textureID) const;
+
+    // the samples on the tile textureID was last attached with, -1 never or not the pool's
+    int TileSamples(GLuint textureID) const;
+    void SetTileSamples(GLuint textureID, int samples);
+    // a texture nobody holds is destroyed, never handed out again; false when someone still holds it
+    bool Discard(GLuint textureID);
 
     void BeginFrame();
     void EndFrame();
@@ -313,7 +322,7 @@ public:
     // with 'samples' samples: color 0 rendered through EXT_multisampled_render_to_texture (resolved on the tile into
     // 'color') and a multisampled depth stencil renderbuffer of this framebuffer of width x height ('depthStencil' is
     // not attached). With 0: both textures single sampled.
-    void AttachImagesMultisample(const idImage* color, const idImage* depthStencil, int samples, int width_, int height_);
+    void AttachImagesMultisample(idImage* color, idImage* depthStencil, int samples, int width_, int height_);
 
 
     void Check();

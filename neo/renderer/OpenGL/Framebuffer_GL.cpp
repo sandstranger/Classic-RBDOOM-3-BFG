@@ -2794,6 +2794,12 @@ void Framebuffer::AttachImagesMultisample(idImage* color, idImage* depthStencil,
         }
         else
         {
+            if (msaaDepthStencil != 0 && attachedSamples != samples)
+            {
+                // a new one for another count of samples on the tile, as the textures (R_RenewForTileSamples)
+                glDeleteRenderbuffers(1, &msaaDepthStencil);
+                msaaDepthStencil = 0;
+            }
             if (msaaDepthStencil == 0)
             {
                 glGenRenderbuffers(1, &msaaDepthStencil);
@@ -2834,10 +2840,11 @@ void Framebuffer::AttachImagesMultisample(idImage* color, idImage* depthStencil,
     TrackColorAttachment(0, color->texnum);
     attachedSamples = samples;
     msaaSamples = (samples > 0);
-    renderTargetPool.SetTileSamples(color->texnum, samples);
+    // what R_RenewForTileSamples compares with: 0 where the samples are not on the tile (no MSRTT: single sampled here)
+    renderTargetPool.SetTileSamples(color->texnum, tileSamples);
     if (attachedDepth != 0 && depthStencil != nullptr && attachedDepth == depthStencil->texnum)
     {
-        renderTargetPool.SetTileSamples(depthStencil->texnum, samples);
+        renderTargetPool.SetTileSamples(depthStencil->texnum, tileSamples);
     }
 }
 

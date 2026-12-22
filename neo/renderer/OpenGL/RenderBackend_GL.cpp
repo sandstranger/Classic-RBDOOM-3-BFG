@@ -49,6 +49,7 @@ extern void RB_ShutdownWorldMerge();
 static void R_ShutdownInstanceStream();
 static void R_ShutdownLightBatchStream();
 static void R_ShutdownLightBatchIndexStream();
+static void R_MDI_ShutdownStream();
 extern bool TryClearTexturesBuffers();
 
 /*
@@ -855,6 +856,7 @@ void idRenderBackend::Shutdown()
 	R_ShutdownInstanceStream();
 	R_ShutdownLightBatchStream();
 	R_ShutdownLightBatchIndexStream();
+	R_MDI_ShutdownStream();
 	if( shadowCacheSampler != 0 )
 	{
 		GLuint sampler = shadowCacheSampler;
@@ -933,6 +935,11 @@ static int				s_mdiNumCommands = 0;		// the wrappers read it: draws are queued
 static bool				s_mdiAvailable = false;		// this context's driver passed R_MDI_TestDriver
 static pthread_t		s_mdiThread;				// the thread with the context, which alone queues
 static GLuint			s_mdiBuffer = 0;			// the commands' stream: appended, orphaned when full
+// with GL_EXT_buffer_storage the stream instead: a slot per frame of g_frameFences, mapped for good, written and
+// flushed explicitly (no map/unmap a multi draw); the frame that outgrows its slot gets a ring twice the size
+static idGLBufferRing*	s_mdiRing = NULL;
+static uint64_t			s_mdiRingFrame = ~( uint64_t )0;	// the frame s_mdiUsed counts in the ring's slot
+static bool				s_mdiRingFailed = false;		// storage refused: the stream above
 static GLuint			s_mdiBoundIndirect = 0;		// the buffer bound to GL_DRAW_INDIRECT_BUFFER (no other code binds it)
 static bool				s_mdiIndexRebind = false;	// ANGLE: the index buffer bound again after a multi draw (R_MDI_DrawCommands)
 static GLsizeiptr		s_mdiUsed = 0;
@@ -971,16 +978,145 @@ static void R_MDI_Flush()
 
 /*
 =============
+R_MDI_DrawFromStream
+
+The multi draw of numCommands commands at offset of the indirect buffer bound, and what follows it.
+=============
+*/
+static void R_MDI_DrawFromStream( GLsizeiptr offset, int numCommands, GLuint elementBuffer )
+{
+	glMultiDrawElementsIndirectEXT( GL_TRIANGLES, GL_INDEX_TYPE, ( const void* )( uintptr_t )offset, numCommands, sizeof( mdiCommand_t ) );
+	s_mdiCalls++;
+	s_mdiDraws += numCommands;
+	tr.backend.pc.c_multiDraws++;
+	tr.backend.pc.c_multiDrawCommands += numCommands;
+
+	// ANGLE (2.1.29500, ContextVk::multiDrawElementsIndirectHelper) binds the index buffer at offset 0 for
+	// the indirect draw but keeps the byte offset of the last direct draw (mLastIndexBufferOffset): the next
+	// glDrawElements* of the same buffer, type and offset then marks nothing dirty and reads its indexes from
+	// the start of the buffer. The merged world draws (32 bit, RB_DrawStaticIndexRange) came out as fans of
+	// garbage triangles over the floor (hell1, Adreno 830). An element buffer binding change makes ANGLE
+	// forget that offset (VertexArrayVk::syncState -> onIndexBufferChange): the same buffer bound again
+	// through 0, no state asked for. Native drivers (Mesa, Adreno, Mali) need none: on ANGLE alone (two GL calls a multi
+	// draw)
+	if( s_mdiIndexRebind )
+	{
+		glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
+		glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, elementBuffer );
+	}
+}
+
+/*
+=============
+R_MDI_StreamPersistent
+
+The commands into this frame's slot of the persistent ring, flushed explicitly, its buffer bound to
+GL_DRAW_INDIRECT_BUFFER; false without GL_EXT_buffer_storage (the stream of R_MDI_DrawCommands then). The slot
+is written again SLOT_COUNT frames later, after its frame's fence (g_frameFences.BeginFrame). Immutable storage
+can't grow: a frame that fills its slot gets a ring twice the size, the draws queued from the old one keep it
+(GL deletes a buffer when the draws reading it are done).
+=============
+*/
+static bool R_MDI_StreamPersistent( const mdiCommand_t* commands, GLsizeiptr bytes, GLsizeiptr& offset )
+{
+	if( s_mdiRingFailed || !R_HasBufferStorage() )
+	{
+		return false;
+	}
+	if( g_frameFences.FrameIndex() != s_mdiRingFrame )
+	{
+		s_mdiRingFrame = g_frameFences.FrameIndex();
+		s_mdiUsed = 0;
+	}
+	offset = ( s_mdiUsed + 15 ) & ~( GLsizeiptr )15;
+	if( s_mdiRing == NULL || offset + bytes > s_mdiRing->Size() )
+	{
+		GLsizeiptr size = s_mdiRing != NULL ? s_mdiRing->Size() * 2 : MDI_STREAM_BYTES;
+		while( size < bytes )
+		{
+			size *= 2;
+		}
+		if( s_mdiRing == NULL )
+		{
+			s_mdiRing = new idGLBufferRing;
+		}
+		else
+		{
+			s_mdiRing->Destroy();
+		}
+		// Create binds GL_DRAW_INDIRECT_BUFFER and leaves it unbound
+		const bool created = s_mdiRing->Create( GL_DRAW_INDIRECT_BUFFER, size, true ) && s_mdiRing->IsPersistent();
+		s_mdiBoundIndirect = 0;
+		if( !created )
+		{
+			s_mdiRing->Destroy();
+			delete s_mdiRing;
+			s_mdiRing = NULL;
+			s_mdiRingFailed = true;
+			s_mdiUsed = 0;
+			common->Printf( "R_MDI_StreamPersistent: no persistent indirect buffer, mapped every multi draw\n" );
+			return false;
+		}
+		offset = 0;
+	}
+	const int slot = g_frameFences.CurrentSlot();
+	byte* mapped = ( byte* )s_mdiRing->PersistentPointer( slot );
+	const GLuint buffer = s_mdiRing->Buffer( slot );
+	memcpy( mapped + offset, commands, ( size_t )bytes );
+	if( s_mdiBoundIndirect != buffer )
+	{
+		glBindBuffer( GL_DRAW_INDIRECT_BUFFER, buffer );
+		s_mdiBoundIndirect = buffer;
+	}
+	glFlushMappedBufferRange( GL_DRAW_INDIRECT_BUFFER, offset, bytes );
+	s_mdiUsed = offset + bytes;
+	return true;
+}
+
+/*
+=============
+R_MDI_ShutdownStream
+
+idRenderBackend::Shutdown, while the context lives.
+=============
+*/
+static void R_MDI_ShutdownStream()
+{
+	if( s_mdiRing != NULL )
+	{
+		s_mdiRing->Destroy();
+		delete s_mdiRing;
+		s_mdiRing = NULL;
+	}
+	if( s_mdiBuffer != 0 )
+	{
+		glDeleteBuffers( 1, &s_mdiBuffer );
+		s_mdiBuffer = 0;
+	}
+	s_mdiBoundIndirect = 0;
+	s_mdiRingFrame = ~( uint64_t )0;
+	s_mdiUsed = 0;
+}
+
+/*
+=============
 R_MDI_DrawCommands
 
-Commands of the bound index and vertex buffers in one glMultiDrawElementsIndirectEXT, appended to the command
-stream (unsynchronized: no earlier draw reads where they go) or the stream orphaned when full. The queue is
-empty: the GL calls below go through the wrappers.
+Commands of the bound index and vertex buffers in one glMultiDrawElementsIndirectEXT: written to the frame's slot
+of the persistent ring (R_MDI_StreamPersistent) or, without GL_EXT_buffer_storage, appended to the command stream
+(unsynchronized: no earlier draw reads where they go) or the stream orphaned when full. The queue is empty: the GL
+calls below go through the wrappers.
 =============
 */
 static void R_MDI_DrawCommands( const mdiCommand_t* commands, int numCommands, GLuint elementBuffer )
 {
 	const GLsizeiptr bytes = ( GLsizeiptr )( numCommands * sizeof( mdiCommand_t ) );
+	GLsizeiptr ringOffset = 0;
+	if( R_MDI_StreamPersistent( commands, bytes, ringOffset ) )
+	{
+		R_MDI_DrawFromStream( ringOffset, numCommands, elementBuffer );
+		return;
+	}
 	if( s_mdiBuffer == 0 )
 	{
 		glGenBuffers( 1, &s_mdiBuffer );
@@ -1012,25 +1148,7 @@ static void R_MDI_DrawCommands( const mdiCommand_t* commands, int numCommands, G
 		glBufferSubData( GL_DRAW_INDIRECT_BUFFER, offset, bytes, commands );
 	}
 	s_mdiUsed = offset + bytes;
-	glMultiDrawElementsIndirectEXT( GL_TRIANGLES, GL_INDEX_TYPE, ( const void* )( uintptr_t )offset, numCommands, sizeof( mdiCommand_t ) );
-	s_mdiCalls++;
-	s_mdiDraws += numCommands;
-	tr.backend.pc.c_multiDraws++;
-	tr.backend.pc.c_multiDrawCommands += numCommands;
-
-	// ANGLE (2.1.29500, ContextVk::multiDrawElementsIndirectHelper) binds the index buffer at offset 0 for
-	// the indirect draw but keeps the byte offset of the last direct draw (mLastIndexBufferOffset): the next
-	// glDrawElements* of the same buffer, type and offset then marks nothing dirty and reads its indexes from
-	// the start of the buffer. The merged world draws (32 bit, RB_DrawStaticIndexRange) came out as fans of
-	// garbage triangles over the floor (hell1, Adreno 830). An element buffer binding change makes ANGLE
-	// forget that offset (VertexArrayVk::syncState -> onIndexBufferChange): the same buffer bound again
-	// through 0, no state asked for. Native drivers (Mesa, Adreno, Mali) need none: on ANGLE alone (two GL calls a multi
-	// draw)
-	if( s_mdiIndexRebind )
-	{
-		glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
-		glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, elementBuffer );
-	}
+	R_MDI_DrawFromStream( offset, numCommands, elementBuffer );
 }
 
 // a GL call with draws queued (the wrappers): they are drawn first, on the context's thread
@@ -1432,6 +1550,8 @@ static void R_MDI_TestDriver()
 	s_mdiNumCommands = 0;
 	s_mdiBuffer = 0;
 	s_mdiUsed = 0;
+	s_mdiRingFailed = false;
+	s_mdiRingFrame = ~( uint64_t )0;
 	s_mdiAvailable = false;
 	s_mdiThread = pthread_self();
 	const char* failure = NULL;

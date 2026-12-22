@@ -446,6 +446,21 @@ private:
 	bool				sceneHoldsInPlaceSubview;	// a mirror's or a portal's subview drew into the scene target this frame,
 												// for its parent to go on over: the target's colour has to be kept
 	bool				subviewCaptureInPost;		// a captured subview's HDR end drew into _post0, RC_COPY_RENDER reads it
+	// The fullscreen effects of Resurrection of Evil (berserk, invulnerability, helltime): the frame is captured into
+	// _currentRender right after the main view, a cropped gui view (the accumulation pass) is drawn into the window and
+	// captured into _accum, then the effect is drawn over the whole window. Copies out of the window that broke its
+	// render pass and loaded it back each time (ANGLE: four colour loads a frame). Now the main view's image stays in a
+	// post target that stands for _currentRender (postChain.captureFrame), the cropped view is drawn into a target of
+	// its own that stands for _accum, and the window gets the frame's image before its first draw (FillPendingWindow).
+	idImage*			frameStandIn;				// the main view's image waiting for the window
+	bool				windowPending;				// the window has not got it yet: nothing drew into it since
+	const idImage*		cropCaptureImage;			// the image the cropped view now drawn into cropFBO is captured into
+	const idImage*		cropStandInImage;			// the image a crop target stands for (until a copy into it)
+	int					cropStandInIndex;			// which crop target: the next pass draws into the other one
+	int					targetOffsetX;				// GL_Viewport and GL_Scissor: where the crop target is in the window
+	int					targetOffsetY;
+	void				FillPendingWindow();
+	bool				BeginCropCapture( const viewDef_t* view, const copyRenderCommand_t* copy );
 	bool				subviewInPlace;				// a mirror's or a portal's subview drawn into the scene for its parent
 												// to go on over (no RC_COPY_RENDER after it): no HDR end of its own
 	bool				viewDepthReady;				// _currentDepth holds the depth of the view: the motion blur
@@ -607,6 +622,8 @@ private:
 		int					target;			// what the current effect writes, -1: the back buffer
 		int					filmicHost;		// POST_FILMIC_*: the pass that does the filmic effects
 		bool				filmicDone;		// the frame's filmic effects are drawn
+		bool				captureFrame;	// the whole frame is captured right after the view: its last image stays in a
+											// post target (frameStandIn), not the back buffer
 	};
 	enum
 	{

@@ -541,6 +541,36 @@ void R_ClearImageBindAliases() {
     R_DropImageBindAlias(1);
 }
 
+/*
+====================
+R_SetImageBindStandIn / R_ClearFrameImageStandIn
+
+An image that stands for another one where the other's copy was due (idRenderBackend::CopyRender): slot 0 for the rest
+of the frame (_currentRender in the frame's last image of the post chain, captureFrame), slot 1 until the next copy
+into the image (_accum in the crop target the accumulation pass was drawn into). The stand-in's texture is looked up at
+each bind: a swap of its storage or a reload changes it.
+====================
+*/
+static const idImage*	s_standInFor[2] = { NULL, NULL };
+static const idImage*	s_standIn[2] = { NULL, NULL };
+
+void R_SetImageBindStandIn( int slot, const idImage* image, const idImage* standIn ) {
+    s_standInFor[slot] = image;
+    s_standIn[slot] = standIn;
+}
+
+void R_ClearFrameImageStandIn() {
+    s_standInFor[0] = s_standIn[0] = NULL;
+}
+
+static void R_DropImageBindStandIns( const idImage* image ) {
+    for (int slot = 0; slot < 2; slot++) {
+        if (s_standInFor[slot] == image) {
+            s_standInFor[slot] = s_standIn[slot] = NULL;
+        }
+    }
+}
+
 template< class T > static void R_SwapField( T& a, T& b ) {
     const T t = a;
     a = b;
@@ -566,6 +596,8 @@ void idImage::Bind() {
     // _currentRender / _currentDepth where a capture left them (R_SetImageBindAlias): no load of the copy image
     if (this == s_bindAliasImage[0] || this == s_bindAliasImage[1]) {
         bound = (this == s_bindAliasImage[0]) ? s_bindAliasTexture[0] : s_bindAliasTexture[1];
+    } else if ((this == s_standInFor[0] && s_standIn[0]->IsLoaded()) || (this == s_standInFor[1] && s_standIn[1]->IsLoaded())) {
+        bound = (this == s_standInFor[0]) ? s_standIn[0]->texnum : s_standIn[1]->texnum;
     } else
 #endif
     {
@@ -756,6 +788,7 @@ void idImage::CopyFramebuffer(int x, int y, int imageWidth, int imageHeight, boo
             R_DropImageBindAlias(slot);
         }
     }
+    R_DropImageBindStandIns(this);
 #endif
     // the multisampled HDR scene is read single sampled, see Framebuffer::BeginSceneRead
     const bool sceneRead = Framebuffer::BeginSceneRead();

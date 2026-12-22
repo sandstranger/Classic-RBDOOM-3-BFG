@@ -1098,6 +1098,10 @@ static idCVar r_sceneRestart( "r_sceneRestart", "1", CVAR_RENDERER | CVAR_BOOL, 
 // Image_GL.cpp: _currentRender / _currentDepth bound as the textures a capture left (RestartSceneForCapture)
 void R_SetImageBindAlias( int slot, const idImage* image, GLuint texture, bool linear );
 void R_ClearImageBindAliases();
+// Image_GL.cpp: an image bound as another one where its copy was due (CopyRender)
+void R_SetImageBindStandIn( int slot, const idImage* image, const idImage* standIn );
+void R_ClearFrameImageStandIn();
+static idCVar r_captureTargets( "r_captureTargets", "2", CVAR_RENDERER | CVAR_INTEGER, "captures without copies of the back buffer (the fullscreen effects of Resurrection of Evil): 1: the whole frame's right after the main view takes the frame's image as it is, 2: a cropped gui view captured into an image is drawn into a target of its own too; 0: the copies", 0, 2 );
 #endif
 
 /*
@@ -10719,9 +10723,16 @@ void idRenderBackend::Tonemap( const viewDef_t* _viewDef )
 		}
 		else
 		{
-			// the frame's last image: the back buffer
+			// the frame's last image: the back buffer (a post target for a captured frame, FinishPostChain)
 			BeginPostTarget( true );
-			postChain.view = NULL;
+			if( postChain.target >= 0 )
+			{
+				postChain.source = postChain.target;
+			}
+			else
+			{
+				postChain.view = NULL;
+			}
 		}
 	}
 	else if( _viewDef->isSubview && !subviewInPlace && Framebuffer::EnsurePostTargets( false ) )
@@ -11784,6 +11795,11 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 	memset( &postChain, 0, sizeof( postChain ) );
 	tileSSAOView = NULL;
 	R_ClearImageBindAliases();
+	frameStandIn = NULL;
+	windowPending = false;
+	cropCaptureImage = NULL;
+	targetOffsetX = targetOffsetY = 0;
+	R_ClearFrameImageStandIn();
 	if( renderSystem->GetStereo3DMode() == STEREO3D_OFF )
 	{
 		SetupPostChain( cmds );
@@ -11933,6 +11949,7 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 	
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	FinishPostChain();
+	FillPendingWindow();
 #endif
 	DrawFlickerBox();
 	Framebuffer::InvalidateDefaultFramebufferAttachments();
@@ -12168,6 +12185,14 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	//
 	// clear the z buffer, set the projection matrix, etc
 	//-------------------------------------------------
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// a view drawn into the window gets the frame's image there first (captureFrame), a cropped view captured into an
+	// image is drawn into its crop target (BeginCropCapture)
+	if( !( UseSceneFramebuffer() && !_viewDef->is2Dgui ) && cropCaptureImage == NULL )
+	{
+		FillPendingWindow();
+	}
+#endif
 	ResetViewportAndScissorToDefaultCamera( _viewDef );
 	
 	// ensures that depth writes are enabled for the depth clear
@@ -12188,6 +12213,12 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 	{
 		globalFramebuffers.hdrFBO->Bind();
 	}
+#if defined(ANDROID)
+	else if( cropCaptureImage != NULL )
+	{
+		// cropFBO stays bound (BeginCropCapture)
+	}
+#endif
 	else
 	{
 		Framebuffer::Unbind();
@@ -12977,8 +13008,26 @@ void idRenderBackend::DrawView( const void* data, const int stereoEye )
 		}
 		subviewInPlace = ( next == NULL || next->commandId != RC_COPY_RENDER );
 	}
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// a cropped gui view captured into an image right after it (the accumulation pass of the fullscreen effects)
+	if( viewDef->is2Dgui && windowPending && !r_skipCopyTexture.GetBool() )
+	{
+		const emptyCommand_t* next = ( const emptyCommand_t* )cmd->next;
+		while( next != NULL && next->commandId == RC_NOP )
+		{
+			next = ( const emptyCommand_t* )next->next;
+		}
+		if( next != NULL && next->commandId == RC_COPY_RENDER )
+		{
+			BeginCropCapture( viewDef, ( const copyRenderCommand_t* )next );
+		}
+	}
+#endif
 	// render the scene
 	DrawViewInternal( cmd->viewDef, stereoEye );
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	targetOffsetX = targetOffsetY = 0;
+#endif
 	if( viewDef->isSubview && subviewInPlace )
 	{
 		sceneHoldsInPlaceSubview = true;
@@ -13033,6 +13082,31 @@ void idRenderBackend::CopyRender( const void* data )
 	
 	RENDERLOG_PRINTF( "***************** RB_CopyRender *****************\n" );
 	
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	if( cmd->image != NULL && cropCaptureImage == cmd->image )
+	{
+		// the cropped view was drawn into a crop target: the image stands for it (BeginCropCapture)
+		cropCaptureImage = NULL;
+		R_SetImageBindStandIn( 1, cmd->image, globalImages->cropImage[cropStandInIndex] );
+		cropStandInImage = cmd->image;
+		subviewCaptureInPost = false;
+		return;
+	}
+	cropCaptureImage = NULL;
+	if( windowPending && cmd->image != NULL && !cmd->clearColorAfterCopy && cmd->x == 0 && cmd->y == 0
+			&& cmd->imageWidth == renderSystem->GetWidth() && cmd->imageHeight == renderSystem->GetHeight() )
+	{
+		// the whole frame right after the main view: the image stands for the frame's image for the rest of the frame
+		// (captureFrame, FinishPostChain)
+		R_SetImageBindStandIn( 0, cmd->image, frameStandIn );
+		subviewCaptureInPost = false;
+		return;
+	}
+	if( !subviewCaptureInPost )
+	{
+		FillPendingWindow();	// the copy reads the window
+	}
+#endif
 	if( cmd->image )
 	{
 #if defined(ANDROID) && !defined(USE_VULKAN)
@@ -13290,7 +13364,16 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	// without HDR a view that captures _currentRender draws into _post0 too: the capture goes on in fresh targets there
 	// (RestartSceneForCapture), the back buffer would have its render pass broken by the copy
 	const bool restartWanted = !r_useHDR.GetBool() && r_sceneRestart.GetBool() && renderProgManager.SceneRestoreShaderReady();
-	if( !r_postEffectTargets.GetBool() || ( !motionBlur && !smaa && !filmic && !msaaScene && !restartWanted ) || rs_enable.GetInteger() != 0
+	// a copy of the whole frame after the main view (the fullscreen effects of Resurrection of Evil): see captureFrame
+	bool copiesFrame = false;
+	if( r_captureTargets.GetInteger() >= 1 && !r_skipCopyTexture.GetBool() )
+	{
+		for( const emptyCommand_t* cmd = cmds; cmd != NULL && !copiesFrame; cmd = ( const emptyCommand_t* )cmd->next )
+		{
+			copiesFrame = ( cmd->commandId == RC_COPY_RENDER );
+		}
+	}
+	if( !r_postEffectTargets.GetBool() || ( !motionBlur && !smaa && !filmic && !msaaScene && !restartWanted && !copiesFrame ) || rs_enable.GetInteger() != 0
 			|| r_skipRender.GetBool() || r_ssaoDebug.GetInteger() > 0 || r_ssgiDebug.GetInteger() > 0 )
 	{
 		return;
@@ -13331,6 +13414,18 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 			return;
 		}
 		mainView = view;
+		if( copiesFrame )
+		{
+			// the whole frame copied right after the view's post process, before anything else draws into the window
+			const emptyCommand_t* after = ( const emptyCommand_t* )next->next;
+			while( after != NULL && after->commandId == RC_NOP )
+			{
+				after = ( const emptyCommand_t* )after->next;
+			}
+			const copyRenderCommand_t* copy = ( const copyRenderCommand_t* )after;
+			postChain.captureFrame = ( after != NULL && after->commandId == RC_COPY_RENDER && copy->image != NULL && !copy->clearColorAfterCopy
+									   && copy->x == 0 && copy->y == 0 && copy->imageWidth == renderSystem->GetWidth() && copy->imageHeight == renderSystem->GetHeight() );
+		}
 	}
 	if( mainView == NULL || mainView->viewport.x1 != 0 || mainView->viewport.y1 != 0
 			|| mainView->viewport.GetWidth() != renderSystem->GetWidth() || mainView->viewport.GetHeight() != renderSystem->GetHeight() )
@@ -13338,8 +13433,10 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 		return;
 	}
 	const bool captureScene = restartWanted && ViewCapturesRender( mainView );
-	if( !motionBlur && !smaa && !filmic && !msaaScene && !captureScene )
+	const bool captureFrame = postChain.captureFrame;
+	if( !motionBlur && !smaa && !filmic && !msaaScene && !captureScene && !captureFrame )
 	{
+		postChain.captureFrame = false;
 		return;
 	}
 
@@ -13364,10 +13461,12 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	const bool sceneLDR = !hdr;
 	// (HDR with the filmic effects alone: no effect has a pass, the tonemap draws the back buffer; _post0 for the
 	// filmic effects' own pass after a tonemap that has to keep its glare)
-	if( ( postChain.remaining == 0 && filmicHost != POST_FILMIC_TONEMAP && !( sceneLDR && ( msaaScene || captureScene ) ) )
-			|| !Framebuffer::EnsurePostTargets( postChain.remaining > 1 )
+	// (a captured frame: its last image goes into a post target of its own, the other one after an effect's pass)
+	if( ( postChain.remaining == 0 && filmicHost != POST_FILMIC_TONEMAP && !( sceneLDR && ( msaaScene || captureScene ) ) && !captureFrame )
+			|| !Framebuffer::EnsurePostTargets( postChain.remaining > 1 || ( captureFrame && postChain.remaining > 0 ) )
 			|| ( sceneLDR && !Framebuffer::EnsureSceneTargets( true ) ) )
 	{
+		postChain.captureFrame = false;
 		return;
 	}
 	postChain.filmicHost = filmicHost;
@@ -13385,6 +13484,11 @@ The target of the next image, all of which is drawn: the back buffer for the las
 */
 void idRenderBackend::BeginPostTarget( bool lastOne )
 {
+	// the frame's last image of a captured frame stays in a post target (FinishPostChain)
+	if( lastOne && postChain.captureFrame )
+	{
+		lastOne = false;
+	}
 	if( lastOne )
 	{
 		postChain.target = -1;
@@ -13434,6 +13538,14 @@ void idRenderBackend::FinishPostChain()
 	{
 		return;
 	}
+	if( postChain.captureFrame )
+	{
+		// the whole frame is captured right after: the capture takes the image as it is (CopyRender), the window gets it
+		// before its first draw
+		frameStandIn = globalImages->postImage[postChain.source];
+		windowPending = true;
+		return;
+	}
 	Framebuffer::InvalidateDefaultFramebufferForOverwrite();
 	const int width = renderSystem->GetWidth();
 	const int height = renderSystem->GetHeight();
@@ -13446,6 +13558,115 @@ void idRenderBackend::FinishPostChain()
 	DrawElementsWithCounters( &unitSquareSurface );
 	renderProgManager.Unbind();
 	GL_State( GLS_DEFAULT );
+}
+#endif
+
+#if defined(ANDROID) && !defined(USE_VULKAN)
+/*
+==================
+idRenderBackend::FillPendingWindow
+
+The frame's image a capture took as it was (captureFrame) into the window, before anything else draws there or reads it
+==================
+*/
+void idRenderBackend::FillPendingWindow()
+{
+	if( !windowPending )
+	{
+		return;
+	}
+	const int width = renderSystem->GetWidth();
+	const int height = renderSystem->GetHeight();
+	const int offsetX = targetOffsetX;
+	const int offsetY = targetOffsetY;
+	targetOffsetX = targetOffsetY = 0;
+	Framebuffer::InvalidateDefaultFramebufferForOverwrite();	// (windowPending = false)
+	GL_Viewport( 0, 0, width, height );
+	GL_Scissor( 0, 0, width, height );
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+	renderProgManager.BindShader_Screen();
+	GL_SelectTexture( 0 );
+	frameStandIn->Bind();
+	DrawElementsWithCounters( &unitSquareSurface );
+	renderProgManager.Unbind();
+	GL_State( GLS_DEFAULT );
+	targetOffsetX = offsetX;
+	targetOffsetY = offsetY;
+}
+
+/*
+==================
+idRenderBackend::BeginCropCapture
+
+A cropped gui view (CropRenderSize) captured into an image right after it, while the window holds the frame's image
+untouched (windowPending): the view is drawn into a crop target of its size, which starts as the frame's image in that
+corner of the window, and the image stands for the target from the copy on (CopyRender) until a copy into it. The
+targets take turns: the pass reads the image's last one (the accumulation of the fullscreen effects reads _accum).
+==================
+*/
+bool idRenderBackend::BeginCropCapture( const viewDef_t* view, const copyRenderCommand_t* copy )
+{
+	if( !windowPending || frameStandIn == NULL || copy->image == NULL || copy->clearColorAfterCopy || r_captureTargets.GetInteger() < 2 )
+	{
+		return false;
+	}
+	const idScreenRect& viewport = view->viewport;
+	const int width = renderSystem->GetWidth();
+	const int height = renderSystem->GetHeight();
+	const int w = viewport.GetWidth();
+	const int h = viewport.GetHeight();
+	if( w <= 0 || h <= 0 || ( w >= width && h >= height ) || copy->x != viewport.x1 || copy->y != viewport.y1
+			|| copy->imageWidth != w || copy->imageHeight != h )
+	{
+		return false;
+	}
+	// one image at a time stands for a crop target
+	if( cropStandInImage != NULL && cropStandInImage != copy->image )
+	{
+		return false;
+	}
+	// the target has no depth or stencil: a view that tests or writes stencil (gui masks) goes into the window
+	for( int i = 0; i < view->numDrawSurfs; i++ )
+	{
+		const drawSurf_t* surf = view->drawSurfs[i];
+		const idMaterial* material = surf->material;
+		if( surf->extraGLState & ( GLS_STENCIL_FUNC_BITS | GLS_STENCIL_OP_BITS ) )
+		{
+			return false;
+		}
+		for( int stage = 0; material != NULL && stage < material->GetNumStages(); stage++ )
+		{
+			if( material->GetStage( stage )->drawStateBits & ( GLS_STENCIL_FUNC_BITS | GLS_STENCIL_OP_BITS ) )
+			{
+				return false;
+			}
+		}
+	}
+	const int index = ( cropStandInImage == copy->image ) ? 1 - cropStandInIndex : 0;
+	if( !Framebuffer::EnsureCropTarget( index, w, h ) )
+	{
+		return false;
+	}
+
+	// the target from the frame's image in that corner of the window: what the view draws over
+	const GLenum colorAttachment[] = { GL_COLOR_ATTACHMENT0 };
+	globalFramebuffers.cropFBO[index]->Bind();
+	globalFramebuffers.cropFBO[index]->InvalidateAttachments( colorAttachment, 1 );
+	targetOffsetX = viewport.x1;
+	targetOffsetY = viewport.y1;
+	GL_Viewport( 0, 0, width, height );
+	GL_Scissor( viewport.x1, viewport.y1, w, h );
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO | GLS_DEPTHMASK | GLS_DEPTHFUNC_ALWAYS | GLS_CULL_TWOSIDED );
+	renderProgManager.BindShader_Screen();
+	GL_SelectTexture( 0 );
+	frameStandIn->Bind();
+	DrawElementsWithCounters( &unitSquareSurface );
+	renderProgManager.Unbind();
+	GL_State( GLS_DEFAULT );
+
+	cropCaptureImage = copy->image;
+	cropStandInIndex = index;
+	return true;
 }
 #endif
 
@@ -13513,6 +13734,9 @@ void idRenderBackend::PostProcess( const void* data )
 	else
 #endif
 	{
+#if defined(ANDROID) && !defined(USE_VULKAN)
+		FillPendingWindow();	// the copies below read the window
+#endif
 		// Nothing reads the depth of the view any more, the copy does not make the tiles write it out
 #if defined(ANDROID)
 		Framebuffer::InvalidateDefaultFramebufferDepth();

@@ -709,6 +709,10 @@ public:
 	idImage*			currentRenderHDRTwinImage;
 	idImage*			postTwinImage;
 	idImage*			currentDepthTwinImage;
+	// a cropped gui view captured into an image (the accumulation pass of the fullscreen effects of Resurrection of
+	// Evil: berserk, invulnerability, helltime) is drawn into these in turn, and the image stands for the last one
+	// (idRenderBackend::BeginCropCapture)
+	idImage*			cropImage[2];
 	// RB end
 	idImage* 			scratchImage;
 	idImage* 			scratchImage2;

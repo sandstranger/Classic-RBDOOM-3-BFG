@@ -288,6 +288,8 @@ public:
     static bool EnsureTileSSAOTargets();
     // postFBO[]: the finished frame between its effects (idRenderBackend::SetupPostChain), both for two of them or more
     static bool EnsurePostTargets( bool both );
+    // cropFBO[index] with _crop0 or _crop1 at the size of a cropped gui view captured into an image (idRenderBackend::BeginCropCapture)
+    static bool EnsureCropTarget( int index, int w, int h );
     // the back buffer's depth and stencil are read no more: the end of the pass does not write them out
     static void InvalidateDefaultFramebufferDepth();
 #endif
@@ -407,6 +409,7 @@ struct globalFramebuffers_t
     Framebuffer* ssaoDepthFBO;		// _ssaoDepth alone: the tile SSAO's depth pass (Android)
     Framebuffer* ssaoFBO[2];			// _ssao0 / _ssao1: its occlusion and blur (Android)
     Framebuffer* postFBO[2];			// _post0 / _post1: the finished frame between the post process effects (Android)
+    Framebuffer* cropFBO[2];			// _crop0 / _crop1: a cropped gui view captured into an image, in turn (Android)
     Framebuffer* smaaEdgesFBO;
     Framebuffer* smaaBlendFBO;
 };

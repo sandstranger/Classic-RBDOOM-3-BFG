@@ -1021,11 +1021,14 @@ void idImageManager::CreateIntrinsicImages()
 	currentRenderHDRTwinImage = ( this->*RenderTargetFromFunction )( "_currentRenderHDR_b", R_HDR_RGBA16FImage_ResNative );
 	postTwinImage = ( this->*RenderTargetFromFunction )( "_post0_b", R_PostImage );
 	currentDepthTwinImage = ( this->*RenderTargetFromFunction )( "_currentDepth_b", R_DepthImage );
+	cropImage[0] = ( this->*RenderTargetFromFunction )( "_crop0", R_PostImage );
+	cropImage[1] = ( this->*RenderTargetFromFunction )( "_crop1", R_PostImage );
 #else
 	ssaoDepthImage = NULL;
 	ssaoImage[0] = ssaoImage[1] = NULL;
 	postImage[0] = postImage[1] = NULL;
 	currentRenderHDRTwinImage = postTwinImage = currentDepthTwinImage = NULL;
+	cropImage[0] = cropImage[1] = NULL;
 #endif
 	// RB end
 

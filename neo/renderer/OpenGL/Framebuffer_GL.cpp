@@ -652,6 +652,7 @@ enum optionalTargetGroup_t
 	RTG_POST0,
 	RTG_POST1,
 	RTG_SCENE_TWIN,				// the twins of the scene's colour and depth (Framebuffer::SwapSceneTargets)
+	RTG_CROP,					// _crop0 / _crop1 (Framebuffer::EnsureCropTarget)
 	RTG_SHADOW_ATLAS_PAGE1,		// the frame atlas's further pages: RTG_SHADOW_ATLAS_PAGE1 + page - 1
 	RTG_SHADOW_LOD0 = RTG_SHADOW_ATLAS_PAGE1 + MAX_SHADOW_ATLAS_PAGES - 1,
 	RTG_NUM = RTG_SHADOW_LOD0 + MAX_SHADOWMAP_RESOLUTIONS
@@ -801,6 +802,12 @@ static void R_ReleaseTargetGroup( optionalTargetGroup_t group )
 			R_ReleaseImage( globalImages->ssaoDepthImage );
 			R_ReleaseImage( globalImages->ssaoImage[0] );
 			R_ReleaseImage( globalImages->ssaoImage[1] );
+			break;
+		case RTG_CROP:
+			R_DetachFramebuffer( globalFramebuffers.cropFBO[0] );
+			R_DetachFramebuffer( globalFramebuffers.cropFBO[1] );
+			R_ReleaseImage( globalImages->cropImage[0] );
+			R_ReleaseImage( globalImages->cropImage[1] );
 			break;
 		case RTG_SCENE_TWIN:
 			// what a capture left: attached nowhere (hdrFBO, hdrResolveFBO and postFBO[0] went on in the scene's images)
@@ -1177,6 +1184,19 @@ bool Framebuffer::EnsurePostTargets( bool both )
 	return true;
 }
 
+bool Framebuffer::EnsureCropTarget( int index, int w, int h )
+{
+	idImage* image = globalImages->cropImage[index];
+	image->Resize( w, h );
+	if( !image->EnsureAllocated() )
+	{
+		return false;
+	}
+	R_AttachColor( globalFramebuffers.cropFBO[index], image, w, h );
+	R_MarkTargetGroup( RTG_CROP );
+	return true;
+}
+
 bool Framebuffer::EnsureTileSSAOTargets()
 {
 	int w, h;
@@ -1506,6 +1526,10 @@ void Framebuffer::UpdateOptionalTargets()
 		// the twin of the scene's colour that this setting does not use
 		R_ReleaseImage( r_useHDR.GetBool() ? globalImages->postTwinImage : globalImages->currentRenderHDRTwinImage );
 	}
+	if( idle( RTG_CROP ) )
+	{
+		R_ReleaseTargetGroup( RTG_CROP );
+	}
 	if( !r_useHDR.GetBool() )
 	{
 		R_ReleaseTargetGroup( RTG_EXPOSURE );
@@ -1658,6 +1682,10 @@ void Framebuffer::Init()
 	for( int i = 0; i < 2; i++ )
 	{
 		globalFramebuffers.postFBO[i] = new Framebuffer( va( "_post%i", i ), screenWidth, screenHeight );
+	}
+	for( int i = 0; i < 2; i++ )
+	{
+		globalFramebuffers.cropFBO[i] = new Framebuffer( va( "_crop%i", i ), 512, 512 );
 	}
 
 	Unbind();
@@ -2074,6 +2102,8 @@ static int R_GatherRenderTargets( renderTargetInfo_t* targets, int maxTargets )
 	add( globalImages->smaaInputImage, "smaa", "per frame: PostProcess" );
 	add( globalImages->postImage[0], "post", "per frame: the finished frame, motion blur -> SMAA -> filmic" );
 	add( globalImages->postImage[1], "post", "per frame: the finished frame, two of those effects or more" );
+	add( globalImages->cropImage[0], "crop", "per frame: a cropped gui view captured into an image (fullscreen effects)" );
+	add( globalImages->cropImage[1], "crop", "per frame: the other one, read by the next frame's pass" );
 	add( globalImages->smaaEdgesImage, "smaa", "per frame: PostProcess, aliased with _currentNormals" );
 	add( globalImages->smaaBlendImage, "smaa", "per frame: PostProcess" );
 	add( globalImages->shadowAtlasImage, "shadow atlas", "per frame: ShadowAtlasPass -> views" );
@@ -2414,6 +2444,10 @@ void Framebuffer::InvalidateDefaultFramebufferDepth()
 
 void Framebuffer::InvalidateDefaultFramebufferForOverwrite()
 {
+#if defined(ANDROID) && !defined(USE_VULKAN)
+    // the next draw covers the whole back buffer: the frame's image waiting for it is not drawn (captureFrame)
+    tr.backend.windowPending = false;
+#endif
     Unbind();
 #if defined(ANDROID)
     if (!r_useTileBasedOptimizations.GetBool())

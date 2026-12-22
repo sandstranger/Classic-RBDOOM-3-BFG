@@ -2941,6 +2941,11 @@ idRenderBackend::GL_Scissor
 */
 void idRenderBackend::GL_Scissor( int x /* left*/, int y /* bottom */, int w, int h )
 {
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	// a cropped gui view drawn into a target of its own: its corner of the window is the target's origin (BeginCropCapture)
+	x -= targetOffsetX;
+	y -= targetOffsetY;
+#endif
 	glScissor( x, y, w, h );
 }
 
@@ -2951,6 +2956,10 @@ idRenderBackend::GL_Viewport
 */
 void idRenderBackend::GL_Viewport( int x /* left */, int y /* bottom */, int w, int h )
 {
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	x -= targetOffsetX;
+	y -= targetOffsetY;
+#endif
 	glViewport( x, y, w, h );
 }
 
@@ -3682,6 +3691,14 @@ idRenderBackend::idRenderBackend()
 	subviewInPlace = false;
 	skipBackBufferClear = false;
 	bloomResultImage = NULL;
+#if defined(ANDROID) && !defined(USE_VULKAN)
+	frameStandIn = NULL;
+	windowPending = false;
+	cropCaptureImage = NULL;
+	cropStandInImage = NULL;
+	cropStandInIndex = 0;
+	targetOffsetX = targetOffsetY = 0;
+#endif
 #if defined(ANDROID)
 	worldMergeSurf = NULL;
 	worldMergeFirstIndex = 0;

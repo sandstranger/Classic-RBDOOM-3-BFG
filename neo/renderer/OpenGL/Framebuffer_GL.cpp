@@ -119,7 +119,7 @@ extern idCVar r_shadowCacheSize;
 extern idCVar r_motionBlur;
 
 static idCVar r_hdrMultisample( "r_hdrMultisample", "1", CVAR_RENDERER | CVAR_BOOL | CVAR_ARCHIVE,
-		"render the scene target (HDR, or the first image of the post chain without HDR) with the MSAA samples of r_antiAliasing, the color resolved on the tile (EXT_multisampled_render_to_texture2; with r_useHDR not with r_motionBlur). The window never has samples on Android" );
+		"render the scene target (HDR, or the first image of the post chain without HDR) with the MSAA samples of r_antiAliasing, the color resolved on the tile (EXT_multisampled_render_to_texture2; with r_useHDR not with r_motionBlur). Without HDR the window has them itself on the system's driver when it can (Framebuffer::LDRSceneWantsTarget)" );
 #endif
 
 // frames since start up, for the ages of the pool entries and of the optional targets
@@ -858,7 +858,7 @@ static bool s_msaaDepthTextureRefused = false;
 R_SceneMultisamples
 
 The samples of the scene target, 0 for none: those of r_antiAliasing. The HDR scene, and without HDR the first image
-of the post chain (_post0, idRenderBackend::SetupPostChain): the window never has samples on Android (sdl_glimp).
+of the post chain (_post0, idRenderBackend::SetupPostChain) when the window has not as many (LDRSceneWantsTarget).
 'whyNot' tells why there are none although MSAA is on.
 ==================
 */
@@ -901,6 +901,22 @@ static int R_SceneMultisamples( const char** whyNot )
 
 	const int samples = Min( glConfig.multisamples, ( int )maxSamples );
 	return ( samples > 1 ) ? samples : 0;
+}
+
+/*
+==================
+Framebuffer::LDRSceneWantsTarget
+
+Without HDR a scene with as many samples as the window (none, or r_antiAliasing's MSAA in the window itself on the
+system's driver: sdl_glimp's GLimp_Init) is drawn straight into it, its samples resolved on the tile as each tile is
+written out. Another count (a window that could not have them, ANGLE, 8 samples, another count chosen in the menu after
+the start, the window keeps its own) has the scene target: _post0 with the samples, the post chain takes it into the
+window with no effect too (idRenderBackend::SetupPostChain).
+==================
+*/
+bool Framebuffer::LDRSceneWantsTarget()
+{
+	return !r_useHDR.GetBool() && Max( glConfig.multisamples, 1 ) != Max( glConfig.windowSamples, 1 );
 }
 
 bool Framebuffer::EnsureSceneTargets( bool ldr )
@@ -1467,10 +1483,11 @@ void Framebuffer::UpdateOptionalTargets()
 	const bool ssao = false;
 	const bool ssgi = false;
 	const bool motionBlur = r_motionBlur.GetInteger() > 0;
-	// (MSAA without HDR is the post chain's too: its scene is _post0 with the samples, idRenderBackend::SetupPostChain;
-	// released here every frame, its texture and multisampled depth were made again each frame)
+	// (MSAA without HDR, not the window's, is the post chain's too: its scene is _post0 with the samples,
+	// idRenderBackend::SetupPostChain; released here every frame, its texture and multisampled depth were made again
+	// each frame)
 	const bool postEffects = motionBlur || r_antiAliasing.GetInteger() == ANTI_ALIASING_SMAA_1X || r_useFilmicPostProcessEffects.GetBool()
-			|| ( !r_useHDR.GetBool() && glConfig.multisamples > 1 );
+			|| LDRSceneWantsTarget();
 	const int idleFrames = r_renderTargetIdleFrames.GetInteger();
 
 	// a new depth format for the shadow maps: the next use allocates them with it

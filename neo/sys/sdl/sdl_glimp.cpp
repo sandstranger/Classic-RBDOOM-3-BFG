@@ -196,13 +196,16 @@ bool GLimp_Init( glimpParms_t parms )
 	SDL_GL_SetAttribute(SDL_GL_STEREO, parms.stereo ? 1 : 0);
 
 #if defined(ANDROID)
-	// Never a multisampled window on Android: r_antiAliasing's MSAA is the scene target's, its samples on the tile
-	// (EXT_multisampled_render_to_texture, Framebuffer::EnsureSceneTargets), with or without HDR, and one draw takes
-	// the frame into the window (idRenderBackend::FinishPostChain). A multisampled window under ANGLE, with Swappy's EGL
-	// fence before every swap, could not resolve inside its render pass: every sample of colour and depth was stored
-	// each frame (glConfig.multisamples keeps the samples asked for, the scene target's)
-	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
-	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+	// r_antiAliasing's MSAA without HDR in the window itself on the system's GLES driver: its samples on the tile,
+	// resolved as each tile is written out, the scene drawn straight into the window in one render pass (no _post0
+	// resolved and drawn into the window, idRenderBackend::SetupPostChain). Up to 4 samples: more cost tile memory on
+	// most GPUs, a scene of more goes through _post0. HDR, and every frame after another count is chosen in the menu (the
+	// window keeps the samples it was made with until the next start), have the scene target's samples as before
+	// (EXT_multisampled_render_to_texture, Framebuffer::EnsureSceneTargets). Under ANGLE the window has none: a
+	// multisampled window with Swappy's EGL fence before every swap could not resolve inside its render pass, every
+	// sample of colour and depth was stored each frame. A window or a context that can't be made with samples: the same
+	// mode again without them (glConfig.windowSamples: what the window got)
+	int windowSamples = ( !angle_enabled() && parms.multiSamples > 1 && !r_useHDR.GetBool() ) ? Min( parms.multiSamples, 4 ) : 0;
 #else
 	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, parms.multiSamples ? 1 : 0);
 	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, parms.multiSamples);
@@ -258,6 +261,10 @@ bool GLimp_Init( glimpParms_t parms )
 		
 		SDL_GL_SetAttribute( SDL_GL_DEPTH_SIZE, depthbits);
 		SDL_GL_SetAttribute( SDL_GL_STENCIL_SIZE, stencilbits );
+#if defined(ANDROID)
+		SDL_GL_SetAttribute( SDL_GL_MULTISAMPLEBUFFERS, windowSamples > 0 ? 1 : 0 );
+		SDL_GL_SetAttribute( SDL_GL_MULTISAMPLESAMPLES, windowSamples );
+#endif
 
 #ifndef ANDROID
 		// DG: set display num for fullscreen
@@ -310,6 +317,13 @@ bool GLimp_Init( glimpParms_t parms )
 #endif
 		if (!window) {
 			common->DPrintf("Couldn't make Window with GL Mode %d/%d/%d: %s", colorbits, depthbits, stencilbits, SDL_GetError());
+#if defined(ANDROID)
+			if( windowSamples > 0 )
+			{
+				windowSamples = 0;	// this mode again, without samples
+				i--;
+			}
+#endif
 			continue;
 		}
 		
@@ -322,6 +336,13 @@ bool GLimp_Init( glimpParms_t parms )
 			// the next mode gets a new window (Android has room for only one)
 			SDL_DestroyWindow( window );
 			window = NULL;
+#if defined(ANDROID)
+			if( windowSamples > 0 )
+			{
+				windowSamples = 0;	// this mode again, without samples
+				i--;
+			}
+#endif
 			continue;
 		}
 
@@ -333,6 +354,13 @@ bool GLimp_Init( glimpParms_t parms )
 			context = NULL;
 			SDL_DestroyWindow( window );
 			window = NULL;
+#if defined(ANDROID)
+			if( windowSamples > 0 )
+			{
+				windowSamples = 0;	// this mode again, without samples
+				i--;
+			}
+#endif
 			continue;
 		}
 			
@@ -356,6 +384,15 @@ bool GLimp_Init( glimpParms_t parms )
 		
 		common->Printf( "Using %d color bits, %d depth, %d stencil display\n",
 						colorbits, depthbits, stencilbits );
+#if defined(ANDROID)
+		// what the window got (no frame buffer object is bound yet)
+		glConfig.windowSamples = 0;
+		if( !SDL_GL_GetAttribute( SDL_GL_MULTISAMPLESAMPLES, &glConfig.windowSamples ) || glConfig.windowSamples < 2 )
+		{
+			glConfig.windowSamples = 0;
+		}
+		common->Printf( "Window samples: %d%s\n", glConfig.windowSamples, glConfig.windowSamples > 0 ? " (r_antiAliasing's MSAA without HDR in the window)" : "" );
+#endif
 						
 		glConfig.colorBits = colorbits;
 		glConfig.depthBits = depthbits;
@@ -619,9 +656,7 @@ bool GLimp_SetScreenParms( glimpParms_t parms )
 	SDL_GL_SetAttribute( SDL_GL_STEREO, parms.stereo ? 1 : 0 );
 	
 #if defined(ANDROID)
-	// (the window has no samples, see GLimp_Init)
-	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLEBUFFERS, 0 );
-	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLESAMPLES, 0 );
+	// (no new window: it keeps the samples GLimp_Init made it with, glConfig.windowSamples)
 #else
 	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLEBUFFERS, parms.multiSamples ? 1 : 0 );
 	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLESAMPLES, parms.multiSamples );

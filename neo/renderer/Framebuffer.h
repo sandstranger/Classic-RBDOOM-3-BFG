@@ -251,6 +251,7 @@ public:
     // the feature is turned off (Android, see the top of Framebuffer_GL.cpp). The other builds
     // allocate everything in Init, these only report that the targets are there.
     static bool EnsureSceneTargets( bool ldr = false );	// hdrFBO: scene color and depth stencil of HDR; ldr: of a frame without HDR that post process effects read (Android)
+    static bool LDRSceneWantsTarget();	// without HDR: the samples of r_antiAliasing are not the window's (Android)
     // (Android) hdrFBO goes on in the twins of its colour and depth (the bound scene's render pass ends): 'oldColor' and
     // 'oldDepth' hold what it stored. False (nothing changed): no twins, the scene's depth no texture
     static bool SwapSceneTargets( bool ldr, idImage*& oldColor, idImage*& oldDepth );

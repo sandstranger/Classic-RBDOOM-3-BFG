@@ -13359,8 +13359,9 @@ void idRenderBackend::SetupPostChain( const emptyCommand_t* cmds )
 	const bool motionBlur = r_motionBlur.GetInteger() > 0;
 	const bool smaa = r_antiAliasing.GetInteger() == ANTI_ALIASING_SMAA_1X;
 	const bool filmic = r_useFilmicPostProcessEffects.GetBool();
-	// MSAA without HDR: the samples are the scene target's, the chain takes the frame into the window with no effect too
-	const bool msaaScene = !r_useHDR.GetBool() && glConfig.multisamples > 1;
+	// MSAA without HDR, not the window's own: the samples are the scene target's, the chain takes the frame into the
+	// window with no effect too (Framebuffer::LDRSceneWantsTarget)
+	const bool msaaScene = Framebuffer::LDRSceneWantsTarget();
 	// without HDR a view that captures _currentRender draws into _post0 too: the capture goes on in fresh targets there
 	// (RestartSceneForCapture), the back buffer would have its render pass broken by the copy
 	const bool restartWanted = !r_useHDR.GetBool() && r_sceneRestart.GetBool() && renderProgManager.SceneRestoreShaderReady();

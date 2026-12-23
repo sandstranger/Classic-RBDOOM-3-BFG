@@ -46,7 +46,11 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef ID_EXTERNAL_ZLIB	// the zlib the build links (CMakeLists.txt; the app's zlib-ng on Android), not libs/zlib
+#include <zlib.h>
+#else
 #include "../zlib.h"
+#endif
 
 #if defined(USE_FILE32API)
 #define fopen64 fopen

@@ -47,7 +47,11 @@ extern "C" {
 //#define HAVE_BZIP2
 
 #ifndef _ZLIB_H
+#ifdef ID_EXTERNAL_ZLIB	// the zlib the build links (CMakeLists.txt; the app's zlib-ng on Android), not libs/zlib
+#include <zlib.h>
+#else
 #include "../zlib.h"
+#endif
 #endif
 
 #ifndef _ZLIBIOAPI_H

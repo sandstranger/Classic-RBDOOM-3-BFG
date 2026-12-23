@@ -380,6 +380,8 @@ if (USE_SYSTEM_ZLIB)
 endif(USE_SYSTEM_ZLIB)
 
 if (ZLIB_FOUND)
+    # minizip's headers take this zlib's zlib.h then, not the one of libs/zlib (two different zlib.h in one file)
+    add_definitions(-DID_EXTERNAL_ZLIB)
     include_directories(${ZLIB_INCLUDE_DIRS})
 	if (MSVC AND ALL_STATIC)
 		set(ZLIB_LIBRARY ZLIB::ZLIB)

@@ -33,6 +33,9 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "RenderCommon.h"
 #include "../framework/Common_local.h"
+#if defined(ANDROID) && !defined(USE_VULKAN)
+#include "WindowRead.h"
+#endif
 
 idRenderSystemLocal	tr;
 idRenderSystem* renderSystem = &tr;
@@ -1008,7 +1011,13 @@ void idRenderSystemLocal::CaptureRenderToFile( const char* fileName, bool fixAlp
 	int	c = ( rc.GetWidth() + 4 ) * rc.GetHeight();
 	byte* data = NULL;
     byte* data2 = ( byte* )R_StaticAlloc( c * 4 );
+	// (a multisampled window is read through its samples resolved)
+	const bool windowRead = AndroidWindowReadBegin( rc.x1, rc.y1, rc.GetWidth(), rc.GetHeight() );
 	glReadPixels( rc.x1, rc.y1, rc.GetWidth(), rc.GetHeight(), GL_RGBA, GL_UNSIGNED_BYTE, data2 );
+	if( windowRead )
+	{
+		AndroidWindowReadEnd();
+	}
 #else
 	// include extra space for OpenGL padding to word boundaries
 	int	c = ( rc.GetWidth() + 3 ) * rc.GetHeight();

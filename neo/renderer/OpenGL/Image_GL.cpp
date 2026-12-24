@@ -32,6 +32,7 @@ If you have questions concerning this license or the applicable additional terms
 #if ANDROID
 
 #include "AstcTextures.h"
+#include "WindowRead.h"
 #include <atomic>
 #include <string>
 #include <cstring>
@@ -792,10 +793,21 @@ void idImage::CopyFramebuffer(int x, int y, int imageWidth, int imageHeight, boo
 #endif
     // the multisampled HDR scene is read single sampled, see Framebuffer::BeginSceneRead
     const bool sceneRead = Framebuffer::BeginSceneRead();
+    // and so is a multisampled window (glReadBuffer: the queued draws first, MultiDrawFlush_GL.inc)
+    bool windowRead = false;
+    if (!sceneRead && glConfig.windowSamples > 0 && Framebuffer::IsDefaultFramebufferActive())
+    {
+        glReadBuffer(GL_BACK);
+        windowRead = AndroidWindowReadBegin(x, y, imageWidth, imageHeight);
+    }
     CopyFramebufferLegacy(x, y, imageWidth, imageHeight, forceLDR);
     if (sceneRead)
     {
         Framebuffer::EndSceneRead();
+    }
+    if (windowRead)
+    {
+        AndroidWindowReadEnd();
     }
 #endif
     tr.backend.pc.c_copyFrameBuffer++;

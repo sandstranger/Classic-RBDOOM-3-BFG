@@ -220,7 +220,7 @@ struct glconfig_t
 	bool				isStereoPixelFormat;
 	bool				stereoPixelFormatAvailable;
 	int					multisamples;
-	int					windowSamples;					// the window's own samples (Android: its MSAA, see GLimp_Init)
+	int					windowSamples;					// the samples the window was made for, 0 none (Android: its MSAA, see GLimp_Init)
 	
 	// Screen separation for stereoscopic rendering is set based on this.
 	// PC vid code sets this, converting from diagonals / inches / whatever as needed.

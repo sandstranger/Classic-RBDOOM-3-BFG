@@ -45,6 +45,7 @@ If you have questions concerning this license or the applicable additional terms
 #endif
 #if ANDROID
 #include "TextureCache.h"
+#include "WindowRead.h"
 #endif
 #if defined( ID_NEON )
 #include <arm_neon.h>
@@ -968,7 +969,12 @@ void R_ReadTiledPixels( int width, int height, byte* buffer, renderView_t* ref =
 #if defined( ID_NEON )
             // vld4q / vst3q: ARMv7 NEON has them too
             byte *tmpbuf = (byte *) R_StaticAlloc(w * h * 4);
+            // (a multisampled window is read through its samples resolved)
+            const bool windowRead = AndroidWindowReadBegin(0, 0, w, h);
             glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmpbuf);
+            if (windowRead) {
+                AndroidWindowReadEnd();
+            }
             const int tmpsize = sysWidth * sysHeight;
             int rowtmp = w * 4;
             const int neonIterations = w / 16;
@@ -1002,7 +1008,12 @@ void R_ReadTiledPixels( int width, int height, byte* buffer, renderView_t* ref =
             R_StaticFree(tmpbuf);
 #else
             byte *tmpbuf = (byte *) R_StaticAlloc(w * h * 4);
+            // (a multisampled window is read through its samples resolved)
+            const bool windowRead = AndroidWindowReadBegin(0, 0, w, h);
             glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmpbuf);
+            if (windowRead) {
+                AndroidWindowReadEnd();
+            }
             const int tmpsize = sysWidth * sysHeight;
 
             int rowtmp = w * 4;

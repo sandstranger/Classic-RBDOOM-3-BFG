@@ -196,16 +196,15 @@ bool GLimp_Init( glimpParms_t parms )
 	SDL_GL_SetAttribute(SDL_GL_STEREO, parms.stereo ? 1 : 0);
 
 #if defined(ANDROID)
-	// r_antiAliasing's MSAA without HDR in the window itself on the system's GLES driver: its samples on the tile,
-	// resolved as each tile is written out, the scene drawn straight into the window in one render pass (no _post0
-	// resolved and drawn into the window, idRenderBackend::SetupPostChain). Up to 4 samples: more cost tile memory on
-	// most GPUs, a scene of more goes through _post0. HDR, and every frame after another count is chosen in the menu (the
-	// window keeps the samples it was made with until the next start), have the scene target's samples as before
-	// (EXT_multisampled_render_to_texture, Framebuffer::EnsureSceneTargets). Under ANGLE the window has none: a
-	// multisampled window with Swappy's EGL fence before every swap could not resolve inside its render pass, every
-	// sample of colour and depth was stored each frame. A window or a context that can't be made with samples: the same
-	// mode again without them (glConfig.windowSamples: what the window got)
-	int windowSamples = ( !angle_enabled() && parms.multiSamples > 1 && !r_useHDR.GetBool() ) ? Min( parms.multiSamples, 4 ) : 0;
+	// r_antiAliasing's MSAA without HDR in the window itself: its samples on the tile, resolved as each tile is written
+	// out, the scene drawn straight into the window in one render pass (no _post0 resolved and drawn into the window,
+	// idRenderBackend::SetupPostChain). Up to 4 samples: more cost tile memory on most GPUs, a scene of more goes through
+	// _post0. HDR, and every frame after another count is chosen in the menu (the window keeps the samples it was made
+	// with until the next start), have the scene target's samples as before (EXT_multisampled_render_to_texture,
+	// Framebuffer::EnsureSceneTargets). Under ANGLE too: the frame's pass resolves the window while it is still open at
+	// the swap, and Swappy's EGL fence, which ended it before, is made after the swap for such a window (the app's
+	// SwappyController.cpp). A window or a context that can't be made with samples: the same mode again without them
+	int windowSamples = ( parms.multiSamples > 1 && parms.multiSamples <= 4 && !r_useHDR.GetBool() ) ? parms.multiSamples : 0;
 #else
 	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, parms.multiSamples ? 1 : 0);
 	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, parms.multiSamples);
@@ -385,13 +384,16 @@ bool GLimp_Init( glimpParms_t parms )
 		common->Printf( "Using %d color bits, %d depth, %d stencil display\n",
 						colorbits, depthbits, stencilbits );
 #if defined(ANDROID)
-		// what the window got (no frame buffer object is bound yet)
-		glConfig.windowSamples = 0;
-		if( !SDL_GL_GetAttribute( SDL_GL_MULTISAMPLESAMPLES, &glConfig.windowSamples ) || glConfig.windowSamples < 2 )
+		// the count the window was made for, 0 when it got no samples (no frame buffer object is bound yet). The driver may
+		// round it up (Mali has no 2x and makes 4): compared with the scene's count (Framebuffer::LDRSceneWantsTarget),
+		// what it made would never match, and every frame went through _post0
+		int madeSamples = 0;
+		if( !SDL_GL_GetAttribute( SDL_GL_MULTISAMPLESAMPLES, &madeSamples ) )
 		{
-			glConfig.windowSamples = 0;
+			madeSamples = 0;
 		}
-		common->Printf( "Window samples: %d%s\n", glConfig.windowSamples, glConfig.windowSamples > 0 ? " (r_antiAliasing's MSAA without HDR in the window)" : "" );
+		glConfig.windowSamples = madeSamples > 1 ? windowSamples : 0;
+		common->Printf( "Window samples: %d%s\n", madeSamples, glConfig.windowSamples > 0 ? " (r_antiAliasing's MSAA without HDR in the window)" : "" );
 #endif
 						
 		glConfig.colorBits = colorbits;

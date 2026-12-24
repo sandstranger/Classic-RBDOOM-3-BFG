@@ -493,6 +493,11 @@ public:
 	void					ResetControllerTriggerShake();
 	void					GetControllerTriggerShake(int& highMagnitude, int& lowMagnitude) const;
 	
+	// a screen in the world under the crosshair, or the PDA
+	bool					IsUsingGui() const
+	{
+		return objectiveSystemOpen || focusUI != NULL;
+	}
 	idAimAssist* 			GetAimAssist()
 	{
 		return &aimAssist;

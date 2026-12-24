@@ -51,7 +51,7 @@ idCVar aa_targetAdhesionRadius(	"aa_targetAdhesionRadius",						"96.0",		CVAR_FL
 idCVar aa_targetAdhesionYawSpeedMax(	"aa_targetAdhesionYawSpeedMax",					"0.6",		CVAR_FLOAT, "Max Yaw Adhesion Speed" );
 idCVar aa_targetAdhesionPitchSpeedMax(	"aa_targetAdhesionPitchSpeedMax",				"0.6",		CVAR_FLOAT, "Max Pitch Adhesion Speed" );
 idCVar aa_targetAdhesionContributionPctMax(	"aa_targetAdhesionContributionPctMax",			"0.25",		CVAR_FLOAT, "Max Adhesion Contribution Percentage - Range 0.0 - 1.0" );
-idCVar aa_targetAdhesionPlayerSpeedThreshold(	"aa_targetAdhesionPlayerSpeedThreshold",		"10.0",		CVAR_FLOAT, "Speed Threshold that determines how fast the player needs to move before adhesion is allowed to kick in" );
+idCVar aa_targetAdhesionPlayerSpeedThreshold(	"aa_targetAdhesionPlayerSpeedThreshold",		"0.0",		CVAR_FLOAT, "Speed Threshold that determines how fast the player needs to move before adhesion is allowed to kick in, 0 = standing still too" );
 
 // Friction
 idCVar aa_targetFrictionMaxDistance(	"aa_targetFrictionMaxDistance",					"1024.0",	CVAR_FLOAT, "Minimum Distance Friction takes effect" );
@@ -124,12 +124,13 @@ void idAimAssist::UpdateNewAimAssist()
 	
 		UpdateFriction( entity, targetPos );
 		
-		// by default we don't allow adhesion when we are standing still
+		// by default adhesion works standing still too (the original wanted a speed over 10)
 		const float playerMovementSpeedThreshold = Square( aa_targetAdhesionPlayerSpeedThreshold.GetFloat() );
 		float playerSpeed = player->GetPhysics()->GetLinearVelocity().LengthSqr();
 		
 		// only allow adhesion on actors (ai) or players.  Disallow adhesion on any static world entities such as explosive barrels
-		if( playerSpeed > playerMovementSpeedThreshold )
+		// Not while the crosshair is the cursor of a screen, nor in a cinematic: the speed used to rule most of that out
+		if( playerSpeed >= playerMovementSpeedThreshold && !player->IsUsingGui() && !player->AI_DEAD && !gameLocal->inCinematic )
 		{
 			UpdateAdhesion( entity, targetPos );
 		}

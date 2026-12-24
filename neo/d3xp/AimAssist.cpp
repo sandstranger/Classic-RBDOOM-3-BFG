@@ -354,6 +354,8 @@ void idAimAssist::UpdateAdhesion( idEntity* pTarget, const idVec3& targetPos )
 	
 	// find the delta
 	aimAngles -= cameraViewAngles;
+	// the short way round: across the 180 degree seam the plain difference turned the view away from the target
+	aimAngles.Normalize180();
 	
 	// clamp velocities to some max values
 	aimAngles.yaw = idMath::ClampFloat( -yawSpeedMax, yawSpeedMax, aimAngles.yaw );
@@ -368,8 +370,6 @@ void idAimAssist::UpdateAdhesion( idEntity* pTarget, const idVec3& targetPos )
 	float delta = idMath::Sqrt( Square( distanceToTarget ) - Square( aimLength ) );
 	
 	float contribution = idMath::ClampFloat( 0.0f, contributionPctMax, 1.0f - ( delta / adhesionRadius ) );
-	// one step a tic, meant for 60 of them a second
-	contribution *= 60.0f / Max( com_engineHz_latched, 60.0f );
 	angleCorrection.yaw = aimAngles.yaw * contribution;
 	angleCorrection.pitch = aimAngles.pitch * contribution;
 }

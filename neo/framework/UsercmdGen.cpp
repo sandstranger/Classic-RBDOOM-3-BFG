@@ -1326,9 +1326,13 @@ void idUsercmdGenLocal::AimAssist()
 		game->GetAimAssistAngles( aimAssistAngles );
 	}
 	
-	viewangles[YAW] += aimAssistAngles.yaw;
-	viewangles[PITCH] += aimAssistAngles.pitch;
-	viewangles[ROLL] += aimAssistAngles.roll;
+	// The angles are one step of 60 a second, but a usercmd is built once a frame: scaled by the time since the last
+	// one, so the pull is the same at any frame rate. Two steps at most (30 fps), more could swing past the target.
+	const float steps = idMath::ClampFloat( 0.0f, 2.0f, MS2SEC( pollTime - lastPollTime ) * 60.0f );
+	
+	viewangles[YAW] += aimAssistAngles.yaw * steps;
+	viewangles[PITCH] += aimAssistAngles.pitch * steps;
+	viewangles[ROLL] += aimAssistAngles.roll * steps;
 }
 
 //=====================================================================

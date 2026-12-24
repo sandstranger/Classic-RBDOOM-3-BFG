@@ -118,8 +118,6 @@ static void R_MDI_DrawCommands( const mdiCommand_t* commands, int numCommands, G
 #endif
 
 glContext_t glcontext;
-static int		swapIndex;		// 0 or 1 into renderSync
-static GLsync	renderSync[2];
 #if defined(ANDROID) && !defined(USE_VULKAN)
 // the vertex buffer binding of the vertices (GLES 3.1 vertex attrib binding), see SetVertexAttribs: its offset (the
 // vertices' phase, their offset modulo the stride), its stride, and the base vertex every draw starts at
@@ -130,6 +128,9 @@ static GLsizei currentVertStride = 0;
 static GLint currentBaseVertex = 0;
 #endif
 // (both set by the launcher through JNA, on the java side's thread: atomic)
+// The launcher's GL synchronization. It was a fence before every swap and a wait for it of up to 16 + 50 ms before the
+// next frame; nothing waits for the GPU any more. What it was for, frames with stale geometry, it does without a wait:
+// g_frameFences.SetNoReuse (GL_StartFrame).
 static std::atomic<bool> gEnableGLSynchronization(false);
 
 #if ANDROID
@@ -876,17 +877,9 @@ void idRenderBackend::Shutdown()
 	}
 	shadowCacheSize = 0;
 #endif
-	// the frame fences and the swap fences while the context lives: g_frameFences is a global, its destructor ran
-	// glDeleteSync in exit() on a context already gone
+	// the frame fences while the context lives: g_frameFences is a global, its destructor ran glDeleteSync in exit()
+	// on a context already gone
 	g_frameFences.Shutdown();
-	for( int i = 0; i < 2; i++ )
-	{
-		if( renderSync[i] != nullptr )
-		{
-			glDeleteSync( renderSync[i] );
-			renderSync[i] = nullptr;
-		}
-	}
 	GLimp_Shutdown();
 }
 
@@ -2492,20 +2485,10 @@ idRenderBackend::GL_StartFrame
 */
 void idRenderBackend::GL_StartFrame()
 {
-	// The launcher's GL synchronization (off unless asked for): the CPU gives the GPU up to 16 ms, then up to 50 ms
-	// more, to finish the last frame before this one is recorded. No pass is open here and nothing is flushed: the
-	// fence is the last GL call before the swap, which sent it (GL_BlockingSwapBuffers). A frame the GPU takes longer
-	// over is recorded all the same, no buffer depends on this wait (g_frameFences keeps those).
-	if( renderSync[swapIndex] != nullptr )
-	{
-		const GLsync glSync = renderSync[swapIndex];
-		if( glClientWaitSync( glSync, 0, 16 * 1000 * 1000 ) == GL_TIMEOUT_EXPIRED )
-		{
-			glClientWaitSync( glSync, 0, 50 * 1000 * 1000 );
-		}
-		glDeleteSync( glSync );
-		renderSync[swapIndex] = nullptr;
-	}
+	// The launcher's GL synchronization (off unless asked for). No fence of its own and no wait for the GPU: with it
+	// on, no persistently mapped slot is written a second time, the frames' data goes into fresh storage
+	// (idGLFrameFenceRing::SetNoReuse).
+	g_frameFences.SetNoReuse( gEnableGLSynchronization );
 
 	// If we have a stereo pixel format, this will draw to both
 	// the back left and back right buffers, which will have a
@@ -3789,18 +3772,6 @@ void idRenderBackend::GL_BlockingSwapBuffers()
 	// r_passTrace: the frame's render passes counted, its hooks in or out with the cvar
 	R_PassTrace_EndFrame();
 #endif
-	// the launcher's GL synchronization: its fence as the frame's last GL call, the swap sends it (GL_StartFrame)
-	if( gEnableGLSynchronization && glConfig.syncAvailable )
-	{
-		const int nextIndex = swapIndex ^ 1;
-		if( renderSync[nextIndex] != nullptr )
-		{
-			glDeleteSync( renderSync[nextIndex] );
-			renderSync[nextIndex] = nullptr;
-		}
-		renderSync[nextIndex] = glFenceSync( GL_SYNC_GPU_COMMANDS_COMPLETE, 0 );
-		swapIndex = nextIndex;
-	}
 	GLimp_SwapBuffers();
 	// no render pass is open here: the fences of earlier swaps asked once, this swap's frames fenced
 	g_frameFences.Presented();

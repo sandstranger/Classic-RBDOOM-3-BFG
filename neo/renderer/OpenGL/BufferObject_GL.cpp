@@ -60,10 +60,13 @@ void idGLFrameFenceRing::Poll() {
     int done = 0;
     while (done < numPending) {
         const GLenum status = glClientWaitSync(pending[done].fence, 0, 0);
-        if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) {
+        if (status == GL_TIMEOUT_EXPIRED) {
             break;
         }
-        doneBefore = pending[done].framesBefore;
+        if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
+            doneBefore = pending[done].framesBefore;
+        }
+        // (one that gives no answer is dropped: its frames are done when a later fence is, the queue never sticks)
         glDeleteSync(pending[done].fence);
         ++done;
     }
@@ -324,7 +327,7 @@ int idGLBufferRing::AcquireSlot() {
     }
 
     const int slot = (lastSlot_ + 1) % numSlots_;
-    if (slotSubmitted_[slot] && !g_frameFences.FrameDone(slotDrawFrame_[slot]) && EnsureStagingSlot()) {
+    if (slotSubmitted_[slot] && !g_frameFences.SlotReusable(slotDrawFrame_[slot]) && EnsureStagingSlot()) {
         return stagingSlot_;
     }
     slotSubmitted_[slot] = false;

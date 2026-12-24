@@ -86,8 +86,14 @@ public:
 
     // the GPU is done with that backend frame, as far as the last swap's question went
     bool FrameDone(uint64_t frame) const { return frame < doneBefore; }
+    // a streaming slot that frame drew last may be written in place again
+    bool SlotReusable(uint64_t frame) const { return !noReuse && frame < doneBefore; }
     // the frame SLOT_COUNT frames ago, the last that may have written this frame's slot of a ring, is done
-    bool CurrentSlotFree() const { return frameIndex < doneBefore + SLOT_COUNT; }
+    bool CurrentSlotFree() const { return !noReuse && frameIndex < doneBefore + SLOT_COUNT; }
+    // The launcher's "GL synchronization", for a device whose frames show stale or torn geometry: no slot is written
+    // a second time at all. Every frame goes the way of a frame whose slot the GPU still reads (orphaned buffers, CPU
+    // memory uploaded into fresh storage), which costs the copies and, like everything here, waits for nothing.
+    void SetNoReuse(bool on) { noReuse = on; }
 
 private:
     void Poll();
@@ -102,6 +108,7 @@ private:
     uint64_t frameIndex = 0;
     uint64_t fencedBefore = 0;			// the frames before it have their fence
     uint64_t doneBefore = 0;			// the GPU is done with the frames before it
+    bool     noReuse = false;			// SetNoReuse
 };
 
 class idGLBufferRing {

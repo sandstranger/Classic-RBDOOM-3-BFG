@@ -51,17 +51,22 @@ class idGLFrameFenceRing;
 extern idGLFrameFenceRing g_frameFences;
 
 /*
-A fence per backend frame, SLOT_COUNT frames deep: a ring slot of a frame (the instances, the light batches, the merged
-world indexes) is written again SLOT_COUNT frames later, after BeginFrame saw that frame's fence signalled; a streaming
-slot of the vertex cache waits for the frame that drew it last (WaitForFrame). A wait ends only when the fence is
-signalled: a slot is never written while the GPU may still read it, however long that frame takes (the old 16 + 50 ms
-timeouts went on and overwrote it). No flush: every fence waited for was flushed by the swap of its frame (Presented);
-one not yet presented is waited for with GL_SYNC_FLUSH_COMMANDS_BIT, which no frame does today.
+The backend frames the GPU is done with, for the buffers the CPU writes while earlier frames may still read them: the
+rings of a slot a frame (multi draw commands, instances, light batches) and the streaming slots of the vertex cache.
+Written for tile GPUs: nothing here ends a render pass, flushes or waits.
+- One fence a swap, made right after it (Presented), where no render pass is open: it stands behind every backend frame
+  recorded until then.
+- The fences are asked there as well, once a swap, with no timeout and no GL_SYNC_FLUSH_COMMANDS_BIT: the swap after a
+  fence is what sent it to the GPU.
+- A slot whose last frame the GPU is not known to be done with is neither written nor waited for. The rings of a slot a
+  frame give that frame to their orphaned buffers (CurrentSlotFree), a streaming slot gives it to CPU memory uploaded
+  into fresh storage (idGLBufferRing::AcquireSlot); the exposure read takes its buffer back when FrameDone says so.
+Backend frames with no swap between them (tiled screenshots) get their fence at the next BeginFrame.
 */
 class idGLFrameFenceRing {
 public:
     static constexpr int SLOT_COUNT = RING_BUFFER_SIZE;
-    static constexpr GLuint64 WAIT_STEP_NS = 50'000'000;		// a warning after 20 of them, the wait goes on
+    static constexpr int MAX_PENDING = 8;			// swaps the GPU may be behind by before fences are merged
 
     idGLFrameFenceRing() = default;
     // no GL here: a global, destroyed by exit() after the context is gone (idRenderBackend::Shutdown frees the fences)
@@ -69,25 +74,34 @@ public:
 
     // the fences deleted, while the context lives (idRenderBackend::Shutdown)
     void Shutdown();
-    int  CurrentSlot() const;
-    void BeginFrame();
-    void EndFrame();
-    // the swap after EndFrame: the fences of the frames so far are flushed
-    void Presented() { presentedIndex = frameIndex; }
-
-    // the backend frame that runs next: EndFrame fences its commands and counts on
+    int  CurrentSlot() const { return static_cast<int>(frameIndex % SLOT_COUNT); }
+    // the backend frame that is recorded next (or now, between BeginFrame and EndFrame)
     uint64_t FrameIndex() const { return frameIndex; }
-    // until the GPU is done with the commands of a backend frame, returns at once for one it is done with
-    void WaitForFrame(uint64_t frame);
+
+    // the start of a backend frame, before its first pass
+    void BeginFrame();
+    void EndFrame() { ++frameIndex; }
+    // right after the swap
+    void Presented();
+
+    // the GPU is done with that backend frame, as far as the last swap's question went
+    bool FrameDone(uint64_t frame) const { return frame < doneBefore; }
+    // the frame SLOT_COUNT frames ago, the last that may have written this frame's slot of a ring, is done
+    bool CurrentSlotFree() const { return frameIndex < doneBefore + SLOT_COUNT; }
 
 private:
-    // until the fence of slot is signalled (or the context is gone), then deletes it
-    void WaitAndRelease(int slot);
+    void Poll();
+    void Fence();
 
-    GLsync fences[SLOT_COUNT]{};
-    uint64_t fenceFrames[SLOT_COUNT]{};		// the frame of each fence
+    struct pendingFence_t {
+        GLsync      fence;
+        uint64_t    framesBefore;		// it stands behind the frames before this one
+    };
+    pendingFence_t pending[MAX_PENDING]{};	// oldest first
+    int      numPending = 0;
     uint64_t frameIndex = 0;
-    uint64_t presentedIndex = 0;			// the frames before it were swapped: their fences are flushed
+    uint64_t fencedBefore = 0;			// the frames before it have their fence
+    uint64_t doneBefore = 0;			// the GPU is done with the frames before it
 };
 
 class idGLBufferRing {
@@ -101,10 +115,11 @@ public:
     bool Create(GLenum target, GLsizeiptr size, bool persistent);
 
     // the dynamic buffers of the vertex cache, written by the CPU over a frame and drawn by the next
-    // backend frame. Persistently mapped (allowPersistent and EXT_buffer_storage): two slots, a slot
-    // waits for the frame that drew it last before it is written again. Otherwise CPU memory, of which
-    // SubmitSlot gives only the written bytes to fresh GL storage: the GPU memory is what the frames use,
-    // not the whole size, and the driver keeps the storage of the frames still drawing.
+    // backend frame. Persistently mapped (allowPersistent and EXT_buffer_storage): two slots, taken in
+    // turn; a slot whose last frame the GPU still draws is left alone and that frame goes the other way.
+    // The other way, and the only one without persistent mapping: CPU memory, of which SubmitSlot gives
+    // only the written bytes to fresh GL storage: the GPU memory is what the frames use, not the whole
+    // size, and the driver keeps the storage of the frames still drawing.
     bool CreateStreaming(GLenum target, GLsizeiptr size, bool allowPersistent);
     bool IsStreaming() const { return streaming_; }
     // the slot to write next, see CreateStreaming; the slot of the frame for the rings of Create
@@ -140,7 +155,10 @@ private:
     int         lastSlot_ = -1;
     bool        slotSubmitted_[SLOT_COUNT]{};
     uint64_t    slotDrawFrame_[SLOT_COUNT]{};	// the backend frame that draws what was submitted
-    byte*       staging_ = nullptr;				// the CPU copy when not persistently mapped
+    byte*       staging_ = nullptr;				// the CPU copy that goes into fresh storage, see CreateStreaming
+    int         stagingSlot_ = 0;				// the slot of the buffer it is uploaded to: after the mapped ones
+    // the CPU copy and its buffer for a persistently mapped ring, made at the first slot found busy
+    bool        EnsureStagingSlot();
 };
 
 void UnbindBufferObjects();

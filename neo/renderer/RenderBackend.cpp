@@ -50,12 +50,11 @@ static const GLsizeiptr RB_EXPOSURE_READBACK_BYTES = RB_EXPOSURE_READBACK_VALUES
 struct rbExposureReadbackSlot_t
 {
 	GLuint buffer;
-	GLsync fence;
-	unsigned long long sequence;
+	bool pending;			// read into and not taken back yet
+	uint64_t frame;			// the backend frame of that read (g_frameFences.FrameIndex)
 };
 
 static rbExposureReadbackSlot_t rbExposureReadbackSlots[RB_EXPOSURE_READBACK_COUNT] = {};
-static unsigned long long rbExposureReadbackNextSequence = 1;
 static int rbExposureReadbackWriteIndex = 0;
 static bool rbExposureReadbackInitialized = false;
 static bool rbExposureReadbackHasInitialSample = false;
@@ -120,11 +119,10 @@ void RB_InitExposureReadback()
 	for ( int i = 0; i < RB_EXPOSURE_READBACK_COUNT; ++i )
 	{
 		rbExposureReadbackSlots[i].buffer = buffers[i];
-		rbExposureReadbackSlots[i].fence = nullptr;
-		rbExposureReadbackSlots[i].sequence = 0;
+		rbExposureReadbackSlots[i].pending = false;
+		rbExposureReadbackSlots[i].frame = 0;
 	}
 
-	rbExposureReadbackNextSequence = 1;
 	rbExposureReadbackWriteIndex = 0;
 	rbExposureReadbackHasInitialSample = false;
 	rbExposureReadbackInitialized = true;
@@ -140,18 +138,13 @@ void RB_ShutdownExposureReadback()
 	GLuint buffers[RB_EXPOSURE_READBACK_COUNT] = {};
 	for ( int i = 0; i < RB_EXPOSURE_READBACK_COUNT; ++i )
 	{
-		if ( rbExposureReadbackSlots[i].fence != nullptr )
-		{
-			glDeleteSync( rbExposureReadbackSlots[i].fence );
-		}
 		buffers[i] = rbExposureReadbackSlots[i].buffer;
 		rbExposureReadbackSlots[i].buffer = 0;
-		rbExposureReadbackSlots[i].fence = nullptr;
-		rbExposureReadbackSlots[i].sequence = 0;
+		rbExposureReadbackSlots[i].pending = false;
+		rbExposureReadbackSlots[i].frame = 0;
 	}
 
 	glDeleteBuffers( RB_EXPOSURE_READBACK_COUNT, buffers );
-	rbExposureReadbackNextSequence = 1;
 	rbExposureReadbackWriteIndex = 0;
 	rbExposureReadbackHasInitialSample = false;
 	rbExposureReadbackInitialized = false;
@@ -175,40 +168,20 @@ static bool RB_ReadExposurePixelsAsync( float* image )
 		return true;
 	}
 
+	// A buffer is taken back when the GPU is done with the backend frame that read into it. g_frameFences knows that
+	// from the fences of the swaps, asked between frames: no fence and no glClientWaitSync of its own here, in the
+	// middle of a frame, and the map of a finished read doesn't wait. Never the current frame's read: until one
+	// is done the previous exposure stays.
 	int readyIndex = -1;
-	unsigned long long oldestReadySequence = ~0ULL;
-	bool waitFailed = false;
-
-	// Never wait for the current frame's readback. Only consume a completed
-	// buffer from an earlier frame, otherwise keep the previous exposure.
+	uint64_t oldestReadyFrame = ~( uint64_t )0;
 	for ( int i = 0; i < RB_EXPOSURE_READBACK_COUNT; ++i )
 	{
-		rbExposureReadbackSlot_t& slot = rbExposureReadbackSlots[i];
-		if ( slot.fence == nullptr )
+		const rbExposureReadbackSlot_t& slot = rbExposureReadbackSlots[i];
+		if ( slot.pending && slot.frame < oldestReadyFrame && g_frameFences.FrameDone( slot.frame ) )
 		{
-			continue;
-		}
-
-		const GLenum waitResult = glClientWaitSync( slot.fence, 0, 0 );
-		if ( waitResult == GL_WAIT_FAILED )
-		{
-			waitFailed = true;
-			break;
-		}
-
-		if ( ( waitResult == GL_ALREADY_SIGNALED || waitResult == GL_CONDITION_SATISFIED ) &&
-			 slot.sequence < oldestReadySequence )
-		{
-			oldestReadySequence = slot.sequence;
+			oldestReadyFrame = slot.frame;
 			readyIndex = i;
 		}
-	}
-
-	if ( waitFailed )
-	{
-		RB_ShutdownExposureReadback();
-		RB_ReadExposurePixelsNow( image );
-		return true;
 	}
 
 	bool hasSample = false;
@@ -227,9 +200,7 @@ static bool RB_ReadExposurePixelsAsync( float* image )
 		}
 
 		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
-		glDeleteSync( slot.fence );
-		slot.fence = nullptr;
-		slot.sequence = 0;
+		slot.pending = false;
 
 		if ( !mapSucceeded )
 		{
@@ -246,24 +217,14 @@ static bool RB_ReadExposurePixelsAsync( float* image )
 	// submission rather than blocking the render thread or overwriting it.
 	const int writeIndex = rbExposureReadbackWriteIndex;
 	rbExposureReadbackSlot_t& writeSlot = rbExposureReadbackSlots[writeIndex];
-	if ( writeSlot.fence == nullptr && writeSlot.buffer != 0 )
+	if ( !writeSlot.pending && writeSlot.buffer != 0 )
 	{
 		glBindBuffer( GL_PIXEL_PACK_BUFFER, writeSlot.buffer );
 		glReadPixels( 0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, NULL );
-		GLsync fence = glFenceSync( GL_SYNC_GPU_COMMANDS_COMPLETE, 0 );
 		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
 
-		if ( fence == nullptr )
-		{
-			// A missing fence makes safe asynchronous reuse impossible.
-			// Tear down the ring and fall back to the original synchronous path.
-			RB_ShutdownExposureReadback();
-			RB_ReadExposurePixelsNow( image );
-			return true;
-		}
-
-		writeSlot.fence = fence;
-		writeSlot.sequence = rbExposureReadbackNextSequence++;
+		writeSlot.pending = true;
+		writeSlot.frame = g_frameFences.FrameIndex();
 	}
 
 	rbExposureReadbackWriteIndex = ( rbExposureReadbackWriteIndex + 1 ) % RB_EXPOSURE_READBACK_COUNT;

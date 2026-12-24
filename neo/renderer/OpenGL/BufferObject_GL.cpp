@@ -47,72 +47,64 @@ extern idCVar r_showBuffers;
 idGLFrameFenceRing g_frameFences;
 
 void idGLFrameFenceRing::Shutdown() {
-    for (int i = 0; i < SLOT_COUNT; ++i) {
-        if (fences[i]) {
-            glDeleteSync(fences[i]);
-            fences[i] = nullptr;
+    for (int i = 0; i < numPending; ++i) {
+        glDeleteSync(pending[i].fence);
+        pending[i].fence = nullptr;
+    }
+    numPending = 0;
+}
+
+// The fences the GPU has passed, oldest first up to the first it has not: no timeout and no flush, so the call returns
+// at once and sends nothing. One the GPU has not passed is asked again after the next swap.
+void idGLFrameFenceRing::Poll() {
+    int done = 0;
+    while (done < numPending) {
+        const GLenum status = glClientWaitSync(pending[done].fence, 0, 0);
+        if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) {
+            break;
+        }
+        doneBefore = pending[done].framesBefore;
+        glDeleteSync(pending[done].fence);
+        ++done;
+    }
+    if (done > 0) {
+        numPending -= done;
+        for (int i = 0; i < numPending; ++i) {
+            pending[i] = pending[i + done];
         }
     }
 }
 
-int idGLFrameFenceRing::CurrentSlot() const {
-    return static_cast<int>(frameIndex % SLOT_COUNT);
-}
-
-void idGLFrameFenceRing::WaitAndRelease(int slot) {
-    GLsync& fence = fences[slot];
+// One fence behind every frame recorded so far
+void idGLFrameFenceRing::Fence() {
+    const GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (fence == nullptr) {
-        return;
+        return;		// those frames stay not done until a later fence stands behind them
     }
-    // a fence of a frame not swapped yet is in no command buffer the GPU got: only a flush sends it
-    const GLbitfield flags = fenceFrames[slot] >= presentedIndex ? GL_SYNC_FLUSH_COMMANDS_BIT : 0;
-    int steps = 0;
-    for (;;) {
-        const GLenum status = glClientWaitSync(fence, flags, WAIT_STEP_NS);
-        if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
-            break;
-        }
-        if (status != GL_TIMEOUT_EXPIRED) {
-            // GL_WAIT_FAILED: the context is gone, nothing of it runs any more
-            idLib::Warning("idGLFrameFenceRing: the wait for frame %llu failed (0x%x)", (unsigned long long)fenceFrames[slot], status);
-            break;
-        }
-        if (++steps == 20) {
-            idLib::Warning("idGLFrameFenceRing: frame %llu still on the GPU after a second, waiting on", (unsigned long long)fenceFrames[slot]);
-        }
+    if (numPending == MAX_PENDING) {
+        // the newest makes room: this one stands behind all that one stood behind
+        --numPending;
+        glDeleteSync(pending[numPending].fence);
     }
-    glDeleteSync(fence);
-    fence = nullptr;
+    pending[numPending].fence = fence;
+    pending[numPending].framesBefore = frameIndex;
+    ++numPending;
+    fencedBefore = frameIndex;
 }
 
 void idGLFrameFenceRing::BeginFrame() {
-    // the frame that used this slot SLOT_COUNT frames ago: its ring slots are written again in this one
-    WaitAndRelease(CurrentSlot());
+    // frames recorded since the last fence: there was no swap between backend frames (tiled screenshots, captures)
+    if (fencedBefore != frameIndex) {
+        Poll();
+        Fence();
+    }
 }
 
-void idGLFrameFenceRing::EndFrame() {
-    const int slot = CurrentSlot();
-    GLsync& fence = fences[slot];
-
-    // (BeginFrame of this frame released it; a backend frame of no BeginFrame waits for it here)
-    WaitAndRelease(slot);
-
-    fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    fenceFrames[slot] = frameIndex;
-    ++frameIndex;
-}
-
-void idGLFrameFenceRing::WaitForFrame(uint64_t frame) {
-    // a frame that hasn't run yet has nothing on the GPU
-    if (frame >= frameIndex) {
-        return;
+void idGLFrameFenceRing::Presented() {
+    Poll();
+    if (fencedBefore != frameIndex) {
+        Fence();
     }
-    // BeginFrame waited for the fence and deleted it before EndFrame reused the slot: that frame is done
-    const int slot = static_cast<int>(frame % SLOT_COUNT);
-    if (fences[slot] == nullptr || fenceFrames[slot] != frame) {
-        return;
-    }
-    WaitAndRelease(slot);
 }
 
 
@@ -212,6 +204,7 @@ void idGLBufferRing::Destroy() {
     streaming_ = false;
     numSlots_ = SLOT_COUNT;
     lastSlot_ = -1;
+    stagingSlot_ = 0;
     memset(slotSubmitted_, 0, sizeof(slotSubmitted_));
     memset(slotDrawFrame_, 0, sizeof(slotDrawFrame_));
 }
@@ -254,6 +247,7 @@ bool idGLBufferRing::CreateStreaming(GLenum target, GLsizeiptr size, bool allowP
 
         if (ok) {
             persistent_ = true;
+            stagingSlot_ = numSlots_;		// see EnsureStagingSlot
             return true;
         }
 
@@ -271,6 +265,7 @@ bool idGLBufferRing::CreateStreaming(GLenum target, GLsizeiptr size, bool allowP
     }
 
     numSlots_ = 1;
+    stagingSlot_ = 0;
     glGenBuffers(1, buffers);
     if (buffers[0] == 0) {
         streaming_ = false;
@@ -285,6 +280,41 @@ bool idGLBufferRing::CreateStreaming(GLenum target, GLsizeiptr size, bool allowP
     return true;
 }
 
+/*
+========================
+idGLBufferRing::EnsureStagingSlot
+
+A persistently mapped streaming ring's way around a slot the GPU still draws: the CPU copy and the buffer of the rings
+without persistent mapping, after the mapped slots. Only the pages the frames write become resident.
+========================
+*/
+bool idGLBufferRing::EnsureStagingSlot() {
+    if (buffers[stagingSlot_] == 0) {
+        glGenBuffers(1, &buffers[stagingSlot_]);
+        if (buffers[stagingSlot_] == 0) {
+            return false;
+        }
+        glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[stagingSlot_]);
+        glBufferData(GL_COPY_WRITE_BUFFER, 16, nullptr, GL_STREAM_DRAW);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+        common->Printf("idGLBufferRing: a streaming slot of %d KB still drawn by the GPU, its frames go through CPU memory\n", (int)(size_ / 1024));
+    }
+    if (staging_ == nullptr) {
+        staging_ = (byte*)Mem_Alloc16(size_, TAG_RENDER);
+    }
+    return staging_ != nullptr;
+}
+
+/*
+========================
+idGLBufferRing::AcquireSlot
+
+A streaming slot comes back after the other one's frame (four backend frames later for the vertex cache, which turns
+two sets of buffers itself). The GPU done with the frame that drew it (g_frameFences): it is written in place. Not done,
+which takes a GPU several frames behind: no wait, the slot stays the GPU's and this frame's data goes through CPU
+memory into fresh storage; the slot is asked for again the next time.
+========================
+*/
 int idGLBufferRing::AcquireSlot() {
     if (!streaming_) {
         return g_frameFences.CurrentSlot();
@@ -294,11 +324,10 @@ int idGLBufferRing::AcquireSlot() {
     }
 
     const int slot = (lastSlot_ + 1) % numSlots_;
-    if (slotSubmitted_[slot]) {
-        // the GPU may still draw what this slot got two maps ago
-        g_frameFences.WaitForFrame(slotDrawFrame_[slot]);
-        slotSubmitted_[slot] = false;
+    if (slotSubmitted_[slot] && !g_frameFences.FrameDone(slotDrawFrame_[slot]) && EnsureStagingSlot()) {
+        return stagingSlot_;
     }
+    slotSubmitted_[slot] = false;
     lastSlot_ = slot;
     return slot;
 }
@@ -312,6 +341,15 @@ void idGLBufferRing::SubmitSlot(int slot, GLsizeiptr writtenBytes) {
         written = size_;
     }
 
+    if (staging_ != nullptr && slot == stagingSlot_) {
+        // fresh storage of the written size: the driver keeps the old one while earlier frames draw it
+        const GLsizeiptr uploadBytes = (written + 15) & ~(GLsizeiptr)15;
+        glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[slot]);
+        glBufferData(GL_COPY_WRITE_BUFFER, uploadBytes > 0 ? uploadBytes : 16, uploadBytes > 0 ? staging_ : nullptr, GL_STREAM_DRAW);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+        return;
+    }
+
     if (persistent_) {
         FlushRange(slot, 0, written);
         if (streaming_) {
@@ -321,21 +359,12 @@ void idGLBufferRing::SubmitSlot(int slot, GLsizeiptr writtenBytes) {
         return;
     }
 
-    if (staging_ != nullptr) {
-        // fresh storage of the written size: the driver keeps the old one while earlier frames draw it
-        const GLsizeiptr uploadBytes = (written + 15) & ~(GLsizeiptr)15;
-        glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[0]);
-        glBufferData(GL_COPY_WRITE_BUFFER, uploadBytes > 0 ? uploadBytes : 16, uploadBytes > 0 ? staging_ : nullptr, GL_STREAM_DRAW);
-        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-        return;
-    }
-
     glBindBuffer(target_, buffers[slot]);
     glUnmapBuffer(target_);
 }
 
 void* idGLBufferRing::MapForWrite(int slot) {
-    if (staging_ != nullptr) {
+    if (staging_ != nullptr && slot == stagingSlot_) {
         return staging_;
     }
     if (persistent_) {

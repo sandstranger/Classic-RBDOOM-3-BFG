@@ -1012,15 +1012,26 @@ R_MDI_StreamPersistent
 
 The commands into this frame's slot of the persistent ring, flushed explicitly, its buffer bound to
 GL_DRAW_INDIRECT_BUFFER; false without GL_EXT_buffer_storage (the stream of R_MDI_DrawCommands then). The slot
-is written again SLOT_COUNT frames later, after its frame's fence (g_frameFences.BeginFrame). Immutable storage
-can't grow: a frame that fills its slot gets a ring twice the size, the draws queued from the old one keep it
-(GL deletes a buffer when the draws reading it are done).
+is written again SLOT_COUNT frames later, when the GPU is done with the frame that wrote it; a frame that finds it
+still read (g_frameFences.CurrentSlotFree) leaves it alone and goes to that stream as well, there is no wait.
+Immutable storage can't grow: a frame that fills its slot gets a ring twice the size, the draws queued from the
+old one keep it (GL deletes a buffer when the draws reading it are done).
 =============
 */
 static bool R_MDI_StreamPersistent( const mdiCommand_t* commands, GLsizeiptr bytes, GLsizeiptr& offset )
 {
 	if( s_mdiRingFailed || !R_HasBufferStorage() )
 	{
+		return false;
+	}
+	if( !g_frameFences.CurrentSlotFree() )
+	{
+		// s_mdiUsed counted in the ring's slot so far: the stream starts this frame from fresh storage
+		if( g_frameFences.FrameIndex() != s_mdiRingFrame )
+		{
+			s_mdiRingFrame = g_frameFences.FrameIndex();
+			s_mdiUsed = MDI_STREAM_BYTES;
+		}
 		return false;
 	}
 	if( g_frameFences.FrameIndex() != s_mdiRingFrame )
@@ -1802,6 +1813,8 @@ R_StreamInstanceData
 
 Per instance data goes into a persistently mapped ring for the frame, where the
 GPU is done with the slot, instead of a new glBufferData allocation per draw.
+A frame whose slot the GPU still reads gets false like a driver without the ring:
+the caller's orphaned buffer, no wait.
 =============
 */
 static idGLBufferRing*	s_instanceRing = NULL;		// destroyed in idRenderBackend::Shutdown
@@ -1828,7 +1841,7 @@ static bool R_StreamInstanceData( const void* data, GLsizeiptr bytes, GLuint& bu
 			return false;
 		}
 	}
-	if( !s_instanceRing->IsPersistent() )
+	if( !s_instanceRing->IsPersistent() || !g_frameFences.CurrentSlotFree() )
 	{
 		return false;
 	}
@@ -1904,7 +1917,8 @@ bool idRenderBackend::UploadLightBatchData( const float* data, int numVec4s, uns
 				s_lightBatchRing->Destroy();
 			}
 		}
-		if( s_lightBatchRing->IsPersistent() )
+		// (a slot the GPU still reads is left to it: the orphaned buffer below)
+		if( s_lightBatchRing->IsPersistent() && g_frameFences.CurrentSlotFree() )
 		{
 			const int slot = g_frameFences.CurrentSlot();
 			if( g_frameFences.FrameIndex() != s_lightBatchRingFrame )
@@ -1994,7 +2008,7 @@ bool idRenderBackend::UploadLightBatchIndexes( const uint32* indexes, int numInd
 				s_lightBatchIndexRing->Destroy();
 			}
 		}
-		if( s_lightBatchIndexRing->IsPersistent() )
+		if( s_lightBatchIndexRing->IsPersistent() && g_frameFences.CurrentSlotFree() )
 		{
 			const int slot = g_frameFences.CurrentSlot();
 			if( g_frameFences.FrameIndex() != s_lightBatchIndexRingFrame )
@@ -2478,19 +2492,16 @@ idRenderBackend::GL_StartFrame
 */
 void idRenderBackend::GL_StartFrame()
 {
-	// the launcher's GL synchronization: the GPU done with the last frame before this one is recorded. Its fence went
-	// before the swap, which flushed it (one after the swap is in no command buffer yet: without a flush the wait
-	// could only time out); waited for until signalled, it was deleted after 16 + 50 ms whatever the GPU did
+	// The launcher's GL synchronization (off unless asked for): the CPU gives the GPU up to 16 ms, then up to 50 ms
+	// more, to finish the last frame before this one is recorded. No pass is open here and nothing is flushed: the
+	// fence is the last GL call before the swap, which sent it (GL_BlockingSwapBuffers). A frame the GPU takes longer
+	// over is recorded all the same, no buffer depends on this wait (g_frameFences keeps those).
 	if( renderSync[swapIndex] != nullptr )
 	{
 		const GLsync glSync = renderSync[swapIndex];
-		for( ;; )
+		if( glClientWaitSync( glSync, 0, 16 * 1000 * 1000 ) == GL_TIMEOUT_EXPIRED )
 		{
-			const GLenum status = glClientWaitSync( glSync, 0, 50 * 1000 * 1000 );
-			if( status != GL_TIMEOUT_EXPIRED )
-			{
-				break;		// signalled, or the context is gone
-			}
+			glClientWaitSync( glSync, 0, 50 * 1000 * 1000 );
 		}
 		glDeleteSync( glSync );
 		renderSync[swapIndex] = nullptr;
@@ -3778,7 +3789,7 @@ void idRenderBackend::GL_BlockingSwapBuffers()
 	// r_passTrace: the frame's render passes counted, its hooks in or out with the cvar
 	R_PassTrace_EndFrame();
 #endif
-	// the frame's fence before the swap, which flushes it (GL_StartFrame)
+	// the launcher's GL synchronization: its fence as the frame's last GL call, the swap sends it (GL_StartFrame)
 	if( gEnableGLSynchronization && glConfig.syncAvailable )
 	{
 		const int nextIndex = swapIndex ^ 1;
@@ -3791,7 +3802,7 @@ void idRenderBackend::GL_BlockingSwapBuffers()
 		swapIndex = nextIndex;
 	}
 	GLimp_SwapBuffers();
-	// the fences of the frames so far went to the GPU with it: waited for without a flush
+	// no render pass is open here: the fences of earlier swaps asked once, this swap's frames fenced
 	g_frameFences.Presented();
 }
 /*

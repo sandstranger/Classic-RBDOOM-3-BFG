@@ -1991,7 +1991,14 @@ void M_Freelook(int choice)
 
 void M_Autoaim(int choice)
 {
-	game->SetCVarBool("aa_targetAimAssistEnable", !game->GetCVarBool("aa_targetAimAssistEnable"));
+	// on or off here; Doom 3's menu picks the level, given back when turned on again
+	static int level = 1;
+	const int current = game->GetCVarInteger("aa_targetAimAssistEnable");
+	if (current > 0)
+	{
+		level = current;
+	}
+	game->SetCVarInteger("aa_targetAimAssistEnable", current > 0 ? 0 : level);
 }
 
 void M_Jump(int choice)

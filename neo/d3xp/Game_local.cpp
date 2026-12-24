@@ -130,7 +130,7 @@ idCVar stereoRender_swapEyes("stereoRender_swapEyes", "0", CVAR_BOOL | CVAR_ARCH
 idCVar flashlight_old("flashlight_old", "0", CVAR_GAME | CVAR_INTEGER | CVAR_ARCHIVE, "Enable old flashlight");
 idCVar pm_vmfov("pm_vmfov", "0", CVAR_INTEGER | CVAR_GAME | CVAR_ARCHIVE, "Adjust the View Model Field of View", 0, 64);
 idCVar pm_cursor("pm_cursor", "1", CVAR_GAME | CVAR_BOOL | CVAR_ARCHIVE, "Enable/disable Crosshair");
-idCVar aa_targetAimAssistEnable("aa_targetAimAssistEnable", "0", CVAR_BOOL | CVAR_ARCHIVE, "Enables/Disables the entire Aim Assist system");
+idCVar aa_targetAimAssistEnable("aa_targetAimAssistEnable", "0", CVAR_INTEGER | CVAR_ARCHIVE, "Aim Assist: 0 off, 1 low, 2 standard, 3 high", 0, 3);
 #ifdef FOOLS
 idCVar g_checkpoints("g_checkpoints", "0", CVAR_BOOL | CVAR_ROM, "Enable/Disable checkpoints");
 #else

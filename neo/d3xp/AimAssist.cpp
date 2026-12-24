@@ -329,6 +329,15 @@ void idAimAssist::UpdateAdhesion( idEntity* pTarget, const idVec3& targetPos )
 	
 	float contributionPctMax = aa_targetAdhesionContributionPctMax.GetFloat();
 	
+	// The level: low is the original's strength, the others turn faster and reach wider. The contribution stays the
+	// same, so none swings past the target.
+	static const float speedScales[] = { 1.0f, 2.5f, 5.0f };
+	static const float radiusScales[] = { 1.0f, 128.0f / 96.0f, 160.0f / 96.0f };
+	const int level = idMath::ClampInt( 1, 3, aa_targetAimAssistEnable.GetInteger() ) - 1;
+	const float yawSpeedMax = aa_targetAdhesionYawSpeedMax.GetFloat() * speedScales[level];
+	const float pitchSpeedMax = aa_targetAdhesionPitchSpeedMax.GetFloat() * speedScales[level];
+	const float adhesionRadius = aa_targetAdhesionRadius.GetFloat() * radiusScales[level];
+	
 	idVec3 cameraPos;
 	idMat3 cameraAxis;
 	player->GetViewPos( cameraPos, cameraAxis );
@@ -347,8 +356,8 @@ void idAimAssist::UpdateAdhesion( idEntity* pTarget, const idVec3& targetPos )
 	aimAngles -= cameraViewAngles;
 	
 	// clamp velocities to some max values
-	aimAngles.yaw = idMath::ClampFloat( -aa_targetAdhesionYawSpeedMax.GetFloat(), aa_targetAdhesionYawSpeedMax.GetFloat(), aimAngles.yaw );
-	aimAngles.pitch = idMath::ClampFloat( -aa_targetAdhesionPitchSpeedMax.GetFloat(), aa_targetAdhesionPitchSpeedMax.GetFloat(), aimAngles.pitch );
+	aimAngles.yaw = idMath::ClampFloat( -yawSpeedMax, yawSpeedMax, aimAngles.yaw );
+	aimAngles.pitch = idMath::ClampFloat( -pitchSpeedMax, pitchSpeedMax, aimAngles.pitch );
 	
 	idVec3 forward = cameraAxis[0];
 	forward.Normalize();
@@ -358,7 +367,9 @@ void idAimAssist::UpdateAdhesion( idEntity* pTarget, const idVec3& targetPos )
 	idVec3 aimPoint = cameraPos + ( forward * aimLength );
 	float delta = idMath::Sqrt( Square( distanceToTarget ) - Square( aimLength ) );
 	
-	float contribution = idMath::ClampFloat( 0.0f, contributionPctMax, 1.0f - ( delta / aa_targetAdhesionRadius.GetFloat() ) );
+	float contribution = idMath::ClampFloat( 0.0f, contributionPctMax, 1.0f - ( delta / adhesionRadius ) );
+	// one step a tic, meant for 60 of them a second
+	contribution *= 60.0f / Max( com_engineHz_latched, 60.0f );
 	angleCorrection.yaw = aimAngles.yaw * contribution;
 	angleCorrection.pitch = aimAngles.pitch * contribution;
 }

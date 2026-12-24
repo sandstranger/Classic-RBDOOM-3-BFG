@@ -104,7 +104,7 @@ void idMenuScreen_Shell_GameOptions::Initialize( idMenuHandler* data )
 	options->AddChild( control );
 	
 	control = new( TAG_SWF ) idMenuWidget_ControlButton();
-	control->SetOptionType( OPTION_SLIDER_TOGGLE );
+	control->SetOptionType( OPTION_SLIDER_TEXT );
 	control->SetLabel( "#str_swf_aim_assist" );	// Aim Assist
 	control->SetDataSource( &systemData, idMenuDataSource_GameSettings::GAME_FIELD_AIM_ASSIST );
 	control->SetupEvents( DEFAULT_REPEAT_TIME, options->GetChildren().Num() );
@@ -339,7 +339,7 @@ void idMenuScreen_Shell_GameOptions::idMenuDataSource_GameSettings::LoadData()
 	fields[ GAME_FIELD_CHECKPOINTS ].SetBool(game->GetCVarBool("g_checkpoints") );
 	fields[ GAME_FIELD_AUTO_SWITCH ].SetBool( ui_autoSwitch.GetBool() );
 	fields[ GAME_FIELD_AUTO_RELOAD ].SetBool( ui_autoReload.GetBool() );
-	fields[ GAME_FIELD_AIM_ASSIST ].SetBool(game->GetCVarBool("aa_targetAimAssistEnable") );
+	fields[ GAME_FIELD_AIM_ASSIST ].SetInteger( idMath::ClampInt( 0, 3, game->GetCVarInteger("aa_targetAimAssistEnable") ) );
 	fields[ GAME_FIELD_ALWAYS_SPRINT ].SetInteger( in_alwaysRun.GetInteger() );
 	fields[ GAME_FIELD_FLASHLIGHT_SHADOWS ].SetBool(game->GetCVarBool("g_weaponShadows") );
 	fields[ GAME_FIELD_MUZZLE_FLASHES ].SetBool(game->GetCVarBool("g_muzzleFlash") );
@@ -360,7 +360,7 @@ void idMenuScreen_Shell_GameOptions::idMenuDataSource_GameSettings::CommitData()
 	game->SetCVarBool("g_checkpoints", fields[ GAME_FIELD_CHECKPOINTS ].ToBool() );
 	ui_autoSwitch.SetBool( fields[ GAME_FIELD_AUTO_SWITCH ].ToBool() );
 	ui_autoReload.SetBool( fields[ GAME_FIELD_AUTO_RELOAD ].ToBool() );
-	game->SetCVarBool("aa_targetAimAssistEnable", fields[ GAME_FIELD_AIM_ASSIST ].ToBool() );
+	game->SetCVarInteger("aa_targetAimAssistEnable", fields[ GAME_FIELD_AIM_ASSIST ].ToInteger() );
 	in_alwaysRun.SetInteger( fields[ GAME_FIELD_ALWAYS_SPRINT ].ToInteger() );
 	game->SetCVarBool("g_weaponShadows", fields[ GAME_FIELD_FLASHLIGHT_SHADOWS ].ToBool() );
 	game->SetCVarBool("g_muzzleFlash", fields[ GAME_FIELD_MUZZLE_FLASHES ].ToBool() );
@@ -379,12 +379,16 @@ idMenuScreen_Shell_GameOptions::idMenuDataSource_AudioSettings::AdjustField
 void idMenuScreen_Shell_GameOptions::idMenuDataSource_GameSettings::AdjustField( const int fieldIndex, const int adjustAmount )
 {
 	const int sprintValues[3] = { 0, 1, 2 };
+	const int aimAssistValues[4] = { 0, 1, 2, 3 };
 	switch (fieldIndex) {
 		case GAME_FIELD_FOV:
 			fields[fieldIndex].SetInteger(idMath::ClampInt(86, MAX_FOV, fields[fieldIndex].ToInteger() + adjustAmount));
 			break;
 		case GAME_FIELD_ALWAYS_SPRINT:
 			fields[fieldIndex].SetInteger(AdjustOption(fields[fieldIndex].ToInteger(), sprintValues, 3, adjustAmount));
+			break;
+		case GAME_FIELD_AIM_ASSIST:
+			fields[fieldIndex].SetInteger(AdjustOption(fields[fieldIndex].ToInteger(), aimAssistValues, 4, adjustAmount));
 			break;
 		default:
 			fields[fieldIndex].SetBool(!fields[fieldIndex].ToBool());
@@ -425,6 +429,9 @@ idSWFScriptVar idMenuScreen_Shell_GameOptions::idMenuDataSource_GameSettings::Ge
 	};
 	if (fieldIndex == GAME_FIELD_ALWAYS_SPRINT) {
 		return sprintValues[fields[fieldIndex].ToInteger()].c_str();
+	} else if (fieldIndex == GAME_FIELD_AIM_ASSIST) {
+		static const char* const aimAssistNames[4] = { "#str_swf_disabled", "#str_swf_aim_low", "#str_swf_aim_standard", "#str_swf_aim_high" };
+		return aimAssistNames[fields[fieldIndex].ToInteger()];
 	} else {
 		return fields[fieldIndex];
 	}
@@ -458,7 +465,7 @@ bool idMenuScreen_Shell_GameOptions::idMenuDataSource_GameSettings::IsDataChange
 		return true;
 	}
 	
-	if( fields[ GAME_FIELD_AIM_ASSIST ].ToBool() != originalFields[ GAME_FIELD_AIM_ASSIST ].ToBool() )
+	if( fields[ GAME_FIELD_AIM_ASSIST ].ToInteger() != originalFields[ GAME_FIELD_AIM_ASSIST ].ToInteger() )
 	{
 		return true;
 	}

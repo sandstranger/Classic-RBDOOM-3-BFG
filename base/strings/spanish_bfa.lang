@@ -81,4 +81,7 @@
 	"#str_swf_lodbias" "Distancia de textura LOD"
 // 	"#str_swf_custom_game" "Nombre del mod"
 // 	"#str_swf_start_map" "Primer mapa para cargar"
+	"#str_swf_aim_low"	"Baja"
+	"#str_swf_aim_standard"	"Estándar"
+	"#str_swf_aim_high"	"Alta"
 }

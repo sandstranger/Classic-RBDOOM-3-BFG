@@ -81,4 +81,7 @@
 	"#str_swf_lodbias" "テクスチャ距離LOD"
 // 	"#str_swf_custom_game" "Mod Name"
 // 	"#str_swf_start_map" "最初にロードするマップ"
+	"#str_swf_aim_low"	"弱"
+	"#str_swf_aim_standard"	"標準"
+	"#str_swf_aim_high"	"強"
 }

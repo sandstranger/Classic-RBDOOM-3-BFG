@@ -81,4 +81,7 @@
 	"#str_swf_lodbias" "Texture Distance LOD"
 //	"#str_swf_custom_game"	"Mod Name"
 //	"#str_swf_start_map"	"First Map to load"
+	"#str_swf_aim_low"	"Low"
+	"#str_swf_aim_standard"	"Standard"
+	"#str_swf_aim_high"	"High"
 }

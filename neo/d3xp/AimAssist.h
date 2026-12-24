@@ -35,6 +35,7 @@ Contains the AimAssist declaration.
 ================================================================================================
 */
 
+class idActor;
 class idEntity;
 class idPlayer;
 
@@ -66,6 +67,8 @@ public:
 		return targetEntity;
 	}
 	idEntity* 	FindAimAssistTarget( idVec3& targetPos );
+	// the point of an actor to aim at, and the one for when that is behind something
+	static idVec3	ActorAimPoint( idActor* actor, bool primary );
 	
 private:
 	void		UpdateNewAimAssist();

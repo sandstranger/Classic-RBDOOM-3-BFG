@@ -185,6 +185,11 @@ idEntity* idAimAssist::FindAimAssistTarget( idVec3& targetPos )
 		if( entity->IsType( idActor::Type ) )
 		{
 			idActor* actor = static_cast<idActor*>( entity );
+			// a dormant one is closed off from the player or was never in sight: posing its joints is all it would cost
+			if( actor->health <= 0 || actor->fl.isDormant )
+			{
+				continue;
+			}
 			if( actor->team == player->team )
 			{
 				// In DM, LMS, and Tourney, all players are on the same team
@@ -237,19 +242,22 @@ idEntity* idAimAssist::FindAimAssistTarget( idVec3& targetPos )
 		if( computedScore > currentBestScore )
 		{
 		
-			// determine if the current target is in our line of sight
+			// Determine if the current target is in our line of sight, by what stops a shot. The original's mask had the
+			// invisible brushes that keep monsters in their place too (CONTENTS_MONSTERCLIP): they took the target away
+			// in one of five places a monster can be shot from. And it wanted the trace to end on the target's box: a
+			// neck stretched out in front of the box has nothing before it either.
 			trace_t tr;
-			gameLocal->GetClip()->TracePoint( tr, cameraPos, primaryTargetPos, MASK_MONSTERSOLID, player );
+			gameLocal->GetClip()->TracePoint( tr, cameraPos, primaryTargetPos, MASK_SHOT_BOUNDINGBOX, player );
 			
 			// did our trace fail?
-			if( ( ( tr.fraction < 1.0f ) && ( tr.c.entityNum != entity->entityNumber ) ) || ( tr.fraction >= 1.0f ) )
+			if( ( tr.fraction < 1.0f ) && ( tr.c.entityNum != entity->entityNumber ) )
 			{
 			
 				// if the collision test failed for the primary position -- check the secondary position
 				trace_t tr2;
-				gameLocal->GetClip()->TracePoint( tr2, cameraPos, secondaryTargetPos, MASK_MONSTERSOLID, player );
+				gameLocal->GetClip()->TracePoint( tr2, cameraPos, secondaryTargetPos, MASK_SHOT_BOUNDINGBOX, player );
 				
-				if( ( ( tr2.fraction < 1.0f ) && ( tr2.c.entityNum != entity->entityNumber ) ) || ( tr2.fraction >= 1.0f ) )
+				if( ( tr2.fraction < 1.0f ) && ( tr2.c.entityNum != entity->entityNumber ) )
 				{
 					// if the secondary position is also not visible then give up
 					continue;
@@ -442,6 +450,57 @@ void idAimAssist::UpdateFriction( idEntity* pTarget, const idVec3& targetPos )
 
 /*
 ========================
+idAimAssist::ActorAimPoint
+
+With a head entity: the head, else the body. Without: between the neck (the topmost joint of the "head" damage zone) and
+the body, else the neck; the head joint for the bosses. The original took 0.9 of the eye height there, but a monster
+without an eye joint gets the top of its movement box for eyes: over the cherub and the vulgar, at the very edge of the
+trite, the tick and the vagary, and a hunched imp has nothing over its feet at that height either. The joints are where
+the body is, in any pose.
+========================
+*/
+idVec3 idAimAssist::ActorAimPoint( idActor* actor, bool primary )
+{
+	idEntity* headEnt = actor->GetHeadEntity();
+	if( primary && headEnt != NULL )
+	{
+		return headEnt->GetPhysics()->GetOrigin();
+	}
+	
+	const renderEntity_t* model = actor->GetRenderEntity();
+	const idVec3 body = model->origin + model->axis[2] * Lerp( model->bounds[0].z, model->bounds[1].z, 0.6f );
+	if( headEnt != NULL )
+	{
+		return body;
+	}
+	
+	idVec3 point;
+	idMat3 axis;
+	const int numJoints = actor->GetAnimator()->NumJoints();
+	for( int i = 0; i < numJoints; i++ )
+	{
+		if( idStr::Cmp( actor->GetDamageGroup( i ), "head" ) == 0 )
+		{
+			if( actor->GetJointWorldTransform( static_cast<jointHandle_t>( i ), gameLocal->time, point, axis ) )
+			{
+				return primary ? Lerp( point, body, 0.6f ) : point;
+			}
+			break;
+		}
+	}
+	
+	// The bosses have no damage zones, but a joint called head. Their models are not always where the entity is either:
+	// the Maledict flies hundreds of units away from its origin, by the animation alone.
+	const jointHandle_t head = actor->GetAnimator()->GetJointHandle( "head" );
+	if( head != INVALID_JOINT && actor->GetJointWorldTransform( head, gameLocal->time, point, axis ) )
+	{
+		return point;
+	}
+	return body;
+}
+
+/*
+========================
 idAimAssist::ComputeTargetPos
 ========================
 */
@@ -465,22 +524,8 @@ bool idAimAssist::ComputeTargetPos( idEntity* entity, idVec3& primaryTargetPos, 
 	if( actor != NULL )
 	{
 		// Actor AimPoint
-		
-		idVec3 torsoPos;
-		idVec3 headPos = actor->GetEyePosition();
-		
-		if( actor->GetHeadEntity() != NULL )
-		{
-			torsoPos = actor->GetHeadEntity()->GetPhysics()->GetOrigin();
-		}
-		else
-		{
-			const float offsetScale = 0.9f;
-			torsoPos = actor->GetPhysics()->GetOrigin() + ( actor->EyeOffset() * offsetScale );
-		}
-		
-		primaryTargetPos = torsoPos;
-		secondaryTargetPos = headPos;
+		primaryTargetPos = ActorAimPoint( actor, true );
+		secondaryTargetPos = ActorAimPoint( actor, false );
 		return true;
 		
 	}

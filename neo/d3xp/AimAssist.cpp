@@ -203,7 +203,7 @@ idEntity* idAimAssist::FindAimAssistTarget( idVec3& targetPos )
 		if( entity->IsType( idAI::Type ) )
 		{
 			idAI* aiEntity = static_cast<idAI*>( entity );
-			if( aiEntity->ReactionTo( player ) == ATTACK_IGNORE )
+			if( aiEntity->ReactionTo( player ) == ATTACK_IGNORE || !IsEnemy( aiEntity ) )
 			{
 				continue;
 			}
@@ -446,6 +446,31 @@ void idAimAssist::UpdateFriction( idEntity* pTarget, const idVec3& targetPos )
 		float alpha = 1.0f - ( delta / radius );
 		frictionScalar = Lerp( aa_targetFrictionMultiplierMin.GetFloat(), aa_targetFrictionMultiplierMax.GetFloat(), alpha );
 	}
+}
+
+/*
+========================
+idAimAssist::IsEnemy
+
+A monster that attacks the player on sight always is one, whether it has noticed anybody or not. Those the map keeps blind
+or waiting for its trigger (scripted scenes) are not until they turn on the player. People and the actors of cinematics
+never are: their script object is no monster's, but many of them are on the monsters' default team (Doctor McNeil, the
+imps and marines of the erebus1 cinematics). Nor are the dummies: smoke trails (monster_base itself) and targets.
+========================
+*/
+bool idAimAssist::IsEnemy( const idAI* ai )
+{
+	const char* scriptObject = ai->spawnArgs.GetString( "scriptobject" );
+	if( idStr::Icmpn( scriptObject, "monster_", 8 ) != 0 || idStr::Icmp( scriptObject, "monster_base" ) == 0 || idStr::Icmpn( scriptObject, "monster_dummy", 13 ) == 0 )
+	{
+		return false;
+	}
+	const idActor* enemy = ai->GetEnemy();
+	if( ai->FoughtPlayer() || ( enemy != NULL && enemy->IsType( idPlayer::Type ) ) )
+	{
+		return true;
+	}
+	return !ai->spawnArgs.GetBool( "no_sight" ) && !ai->spawnArgs.GetBool( "trigger" ) && !ai->spawnArgs.GetBool( "walk_on_trigger" );
 }
 
 /*

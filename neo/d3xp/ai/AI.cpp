@@ -356,6 +356,8 @@ idAI::idAI()
 	worldMuzzleFlashHandle = -1;
 	
 	enemy				= NULL;
+	foughtPlayer		= false;
+	enemyTime			= 0;
 	lastVisibleEnemyPos.Zero();
 	lastVisibleEnemyEyeOffset.Zero();
 	lastVisibleReachableEnemyPos.Zero();
@@ -4251,11 +4253,30 @@ void idAI::TouchedByFlashlight( idActor* flashlight_owner )
 
 /*
 =====================
+idAI::RememberFight
+
+Called when the enemy is about to change. A map trigger makes the player the enemy of a monster it only shows, and the
+script takes that back at once, so a moment does not count.
+=====================
+*/
+void idAI::RememberFight()
+{
+	const idActor* enemyEnt = enemy.GetEntity();
+	if( enemyEnt != NULL && enemyEnt->IsType( idPlayer::Type ) && gameLocal->time - enemyTime > 1000 )
+	{
+		foughtPlayer = true;
+	}
+}
+
+/*
+=====================
 idAI::ClearEnemy
 =====================
 */
 void idAI::ClearEnemy()
 {
+	RememberFight();
+	
 	if( move.moveCommand == MOVE_TO_ENEMY )
 	{
 		StopMove( MOVE_STATUS_DEST_NOT_FOUND );
@@ -4547,7 +4568,9 @@ void idAI::SetEnemy( idActor* newEnemy )
 			}
 		}
 		
+		RememberFight();
 		enemy = newEnemy;
+		enemyTime = gameLocal->time;
 		enemyNode.AddToEnd( newEnemy->enemyList );
 		if( newEnemy->health <= 0 )
 		{

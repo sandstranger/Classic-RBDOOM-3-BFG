@@ -3771,6 +3771,14 @@ void idRenderBackend::GL_BlockingSwapBuffers()
 	R_MDI_EndFrame();
 	// r_passTrace: the frame's render passes counted, its hooks in or out with the cvar
 	R_PassTrace_EndFrame();
+	// Nothing drawn since the last swap: the end of a save and the start of a level load swap a second time without a
+	// frame in between (RenderCommandBuffers draws none without a view). What the window holds then is undefined: an old
+	// frame, garbage in a multisampled window. The frame on the screen stays instead.
+	if( !windowDrawn )
+	{
+		return;
+	}
+	windowDrawn = false;
 #endif
 	GLimp_SwapBuffers();
 	// no render pass is open here: the fences of earlier swaps asked once, this swap's frames fenced
@@ -3792,6 +3800,7 @@ idRenderBackend::idRenderBackend()
 	hdrTargetClearedThisFrame = false;
 	subviewInPlace = false;
 	skipBackBufferClear = false;
+	windowDrawn = false;
 	bloomResultImage = NULL;
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	frameStandIn = NULL;

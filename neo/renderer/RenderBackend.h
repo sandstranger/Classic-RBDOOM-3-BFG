@@ -466,6 +466,7 @@ private:
 	bool				viewDepthReady;				// _currentDepth holds the depth of the view: the motion blur
 	const viewDef_t*	tileSSAOView;				// the view TileSSAOPrepass made the occlusion of, TileSSAOApply takes it
 	bool				skipBackBufferClear;		// the tonemap of a HDR view or the last post process effect replaces the whole back buffer this frame
+	bool				windowDrawn;				// a view was drawn since the last swap: without one there is nothing to show (GL_BlockingSwapBuffers)
 	int					drawCategory;				// drawCategory_t of the draws now, for the counters
 #endif
 

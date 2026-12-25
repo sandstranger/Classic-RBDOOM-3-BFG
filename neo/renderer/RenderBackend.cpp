@@ -11796,6 +11796,9 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 	if( renderSystem->GetStereo3DMode() != STEREO3D_OFF )
 	{
 		StereoRenderExecuteBackEndCommands( cmds );
+#if !defined( USE_VULKAN )
+		windowDrawn = true;
+#endif
 		Framebuffer::InvalidateDefaultFramebufferAttachments();
 		Framebuffer::EndFrame();
 		g_frameFences.EndFrame();
@@ -11878,6 +11881,9 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 			case RC_DRAW_VIEW_3D:
 			case RC_DRAW_VIEW_GUI:
 				DrawView( cmds, 0 );
+#if !defined( USE_VULKAN )
+				windowDrawn |= ( ( ( const drawSurfsCommand_t* )cmds )->viewDef->numDrawSurfs > 0 );
+#endif
 				if( ( ( const drawSurfsCommand_t* )cmds )->viewDef->viewEntitys )
 				{
 					c_draw3d++;

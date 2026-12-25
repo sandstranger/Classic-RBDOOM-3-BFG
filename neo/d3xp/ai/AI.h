@@ -282,11 +282,6 @@ public:
 	void					Spawn();
 	void					HeardSound( idEntity* ent, const char* action );
 	idActor*					GetEnemy() const;
-	// for the aim assist: the player has been its enemy for more than a moment
-	bool					FoughtPlayer() const
-	{
-		return foughtPlayer;
-	}
 	void					TalkTo( idActor* actor );
 	talkState_t				GetTalkState() const;
 	
@@ -424,8 +419,6 @@ protected:
 	
 	// enemy variables
 	idEntityPtr<idActor>	enemy;
-	bool					foughtPlayer;		// not in the savegames: the enemy is
-	int						enemyTime;			// since when it has this enemy, 0 after loading
 	idVec3					lastVisibleEnemyPos;
 	idVec3					lastVisibleEnemyEyeOffset;
 	idVec3					lastVisibleReachableEnemyPos;
@@ -543,7 +536,6 @@ protected:
 	
 	// enemy management
 	void					ClearEnemy();
-	void					RememberFight();
 	bool					EnemyPositionValid() const;
 	void					SetEnemyPosition();
 	void					UpdateEnemyPosition();

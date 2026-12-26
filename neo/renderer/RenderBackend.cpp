@@ -12417,16 +12417,26 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 #endif
 #if defined(ANDROID) && !defined(USE_VULKAN)
 	// what the motion blur leaves alone, in the view's render pass: its depth is there
+	bool viewDepthTaken = false;
 	if( MotionBlurWanted() )
 	{
 		MotionBlurMask();
+
+		// a multisampled scene with its depth in a renderbuffer (R_SceneDepthInRenderbuffer): nothing draws into the samples
+		// any more, blitted into _currentDepth now, with HDR before the tonemap ends their render pass
+		if( useSceneFBO && !viewDepthReady && globalFramebuffers.hdrFBO->GetSamples() > 0 )
+		{
+			const idScreenRect& viewport = viewDef->viewport;
+			viewDepthReady = Framebuffer::CopySceneDepth( viewport.x1, viewport.y1, viewport.GetWidth(), viewport.GetHeight() );
+			viewDepthTaken = viewDepthReady;
+		}
 	}
 
 	// a view of a frame without HDR that effects read: only the motion blur reads its depth
 	if( useSceneFBO && !useHDR )
 	{
 		globalFramebuffers.hdrFBO->Bind();
-		if( !MotionBlurWanted() )
+		if( !MotionBlurWanted() || viewDepthTaken )
 		{
 			const GLenum depthStencilAttachment[] = { GL_DEPTH_STENCIL_ATTACHMENT };
 			globalFramebuffers.hdrFBO->InvalidateAttachments( depthStencilAttachment, 1 );
@@ -12440,7 +12450,11 @@ void idRenderBackend::DrawViewInternal( const viewDef_t* _viewDef, const int ste
 		// Nothing reads the depth and stencil of the view once it is drawn, but the motion blur after it
 		// (_currentDepth): don't let the end of the render pass write them out to memory.
 		globalFramebuffers.hdrFBO->Bind();
+#if defined(ANDROID)
+		if( r_motionBlur.GetInteger() <= 0 || _viewDef->isSubview || viewDepthTaken )
+#else
 		if( r_motionBlur.GetInteger() <= 0 || _viewDef->isSubview )
+#endif
 		{
 			const GLenum hdrDepthStencilAttachment[] = { GL_DEPTH_STENCIL_ATTACHMENT };
 			globalFramebuffers.hdrFBO->InvalidateAttachments( hdrDepthStencilAttachment, 1 );
@@ -12581,8 +12595,8 @@ Here the pass ends for good: the scene's images take the storage of their twins 
 next pass begins with one draw that writes the old colour and depth into it texel for texel, its stencil cleared (no
 stencil test after the capture), and _currentRender and _currentDepth are the old textures for the rest of the view
 (idImage::Bind, R_SetImageBindAlias). Nothing loaded, nothing copied: a copy of the scene less than before. A view short
-of the whole target, the back buffer (a frame without HDR gets _post0 for such a view, SetupPostChain), a renderbuffer
-depth (the driver refused the multisampled depth texture), r_sceneRestart 0: the copy.
+of the whole target, the back buffer (a frame without HDR gets _post0 for such a view, SetupPostChain), r_sceneRestart 0:
+the copy. A depth in a renderbuffer (R_SceneDepthInRenderbuffer) is blitted into a texture for the next pass to begin from.
 ==================
 */
 bool idRenderBackend::RestartSceneForCapture( const viewDef_t* _viewDef, int x, int y, int w, int h )

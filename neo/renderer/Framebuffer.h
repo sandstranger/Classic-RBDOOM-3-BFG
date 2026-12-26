@@ -280,7 +280,8 @@ public:
 #if defined(ANDROID)
     // the depth of a view drawn into the back buffer (no HDR) into _currentDepth, for the motion blur
     static bool CopyBackBufferDepth( int x, int y, int width, int height );
-    // the depth of a view drawn into the multisampled scene target into _currentDepth, for the motion blur without HDR
+    // the depth of a view drawn into the multisampled scene target into _currentDepth, for the motion blur (the depth
+    // stencil in a renderbuffer, see R_SceneDepthInRenderbuffer)
     static bool CopySceneDepth( int x, int y, int width, int height );
     // the framebuffer a copy reads is the HDR scene, sRGB encoded (_currentRenderHDR in SRGB8_ALPHA8): its copies are
     // SRGB8_ALPHA8 too (idImage::CopyFramebufferLegacy)
@@ -383,6 +384,8 @@ private:
     bool msaaSamples = false;
     int attachedSamples = 0;
     GLuint msaaDepthStencil = 0;	// the multisampled depth stencil renderbuffer of AttachImagesMultisample
+    int msaaDepthWidth = 0;
+    int msaaDepthHeight = 0;
 };
 
 

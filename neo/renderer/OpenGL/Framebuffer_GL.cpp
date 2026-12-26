@@ -71,16 +71,14 @@ _bloomRender0/1 and _ao0/1, _currentNormals and _smaaEdges are never in use at t
 share their textures through the alias keys of the RenderTargetPool, see renderTargetAlias_t.
 
 MSAA of the HDR scene: with the samples of r_antiAliasing, hdrFBO attaches _currentRenderHDR through
-EXT_multisampled_render_to_texture and a multisampled depth stencil renderbuffer of its own
-(RenderbufferStorageMultisampleEXT). The color samples only exist in tile memory and are resolved into
+EXT_multisampled_render_to_texture. The color samples only exist in tile memory and are resolved into
 the single sample texture when the tiles are written out; a render pass resumed after a break (a shadow
 map outside the atlas, the copy of _currentRender) starts from the resolved color, which the additive
-passes after it add to as they would to the samples. The depth stencil is not a texture because
-EXT_multisampled_render_to_texture2 discards a multisampled depth stencil texture at every resolve,
-while a renderbuffer keeps its samples: the EQUAL depth test of the interactions and the stencil shadows
-after a break still see every sample. It is only written out when a pass breaks, the end of a view
-invalidates it. _currentDepth gets no storage then, so the motion blur, which reads it, has to
-turn MSAA of the scene off. Without HDR a view is drawn into the back buffer, or into _post0 with _currentDepth when
+passes after it add to as they would to the samples. The depth stencil is _currentDepth itself with its samples on
+the tile (EXT_multisampled_render_to_texture2), resolved into it when the pass ends; on Qualcomm's own GLES driver, which
+never stores such a texture, and where the driver refuses it, it is a renderbuffer (R_SceneDepthInRenderbuffer), blitted
+into _currentDepth for the motion blur at the end of the view and into its twin where a capture ends the pass. The end of
+a view invalidates it. Without HDR a view is drawn into the back buffer, or into _post0 with _currentDepth when
 motion blur, SMAA or the filmic effects follow (idRenderBackend::SetupPostChain); a multisampled back buffer keeps the
 view all the same, CopyBackBufferDepth blits its depth into _currentDepth for the motion blur then.
 The copies and blits of the scene color read the texture through hdrResolveFBO
@@ -855,6 +853,29 @@ static bool s_msaaDepthTextureRefused = false;
 
 /*
 ==================
+R_SceneDepthInRenderbuffer
+
+The multisampled scene has its depth stencil in a renderbuffer with the samples on the tile, blitted into a texture where
+the depth is read (SwapSceneTargets, CopySceneDepth): the driver refused the texture, or it is Qualcomm's own GLES driver
+(Adreno 830, V@0800.80.2). That one takes a depth texture drawn with its samples on the tile
+(EXT_multisampled_render_to_texture2) and never stores the depth: the next pass, a copy or a blit reads whatever the memory
+held in nearly every frame, and UBWC does not compress it. Measured on the phone, every texel against what was drawn; the
+colour is right, and so is the renderbuffer's depth after a blit, which is compressed. ANGLE on the same phone stores the
+texture right.
+==================
+*/
+static bool R_SceneDepthInRenderbuffer()
+{
+	static int lost = -1;
+	if( lost < 0 && glConfig.renderer_string != NULL )
+	{
+		lost = ( idStr::FindText( glConfig.renderer_string, "Adreno", false ) >= 0 && idStr::FindText( glConfig.renderer_string, "ANGLE", false ) < 0 ) ? 1 : 0;
+	}
+	return s_msaaDepthTextureRefused || lost == 1;
+}
+
+/*
+==================
 R_SceneMultisamples
 
 The samples of the scene target, 0 for none: those of r_antiAliasing. The HDR scene, and without HDR the first image
@@ -870,19 +891,11 @@ static int R_SceneMultisamples( const char** whyNot )
 		return 0;
 	}
 
-	// The motion blur reads the depth of the view from _currentDepth after it (idRenderBackend::MotionBlur), while
-	// the depth stencil of a multisampled scene is a renderbuffer that is never written out. Without HDR the motion
-	// blur follows the view right away: the samples are blitted into _currentDepth at the view's end
-	// (CopySceneDepth), nothing draws into them after it. With HDR the tonemap comes between: a blit of its samples
-	// would read the buffer mid-scene, which EXT_multisampled_render_to_texture2 warns may downsample it before the
-	// following draws. SSAO has a depth pass of its own (the tile SSAO).
-	// Now the depth stencil is a texture with the samples on the tile (AttachImagesMultisample): resolved when the scene's
-	// render pass ends, read by the motion blur as it is. Only a driver that refused that texture has the renderbuffer.
-	if( r_useHDR.GetBool() && r_motionBlur.GetInteger() > 0 && s_msaaDepthTextureRefused )
-	{
-		*whyNot = "r_motionBlur reads the scene depth from a texture";
-		return 0;
-	}
+	// The motion blur reads the depth of the view from _currentDepth after it (idRenderBackend::MotionBlur): the depth
+	// stencil is a texture with the samples on the tile (AttachImagesMultisample), resolved when the scene's render pass
+	// ends and read as it is; where it is a renderbuffer (R_SceneDepthInRenderbuffer) it is blitted into _currentDepth at
+	// the view's end, with HDR before the tonemap (CopySceneDepth), nothing draws into the samples after it. SSAO has a
+	// depth pass of its own (the tile SSAO).
 
 	// only EXT_multisampled_render_to_texture2 has a depth stencil renderbuffer keep its samples across
 	// the breaks of the render pass of a view, with the first extension alone that is up to the driver
@@ -940,7 +953,7 @@ bool Framebuffer::EnsureSceneTargets( bool ldr )
 	}
 
 	Framebuffer* fbo = globalFramebuffers.hdrFBO;
-	const bool depthAttached = ( fbo->GetDepthAttachment() == depth->texnum ) || ( samples > 0 && s_msaaDepthTextureRefused && fbo->msaaDepthStencil != 0 );
+	const bool depthAttached = ( fbo->GetDepthAttachment() == depth->texnum ) || ( samples > 0 && R_SceneDepthInRenderbuffer() && fbo->msaaDepthStencil != 0 );
 	if( fbo->GetColorAttachment( 0 ) != color->texnum || !depthAttached || fbo->GetWidth() != w || fbo->GetHeight() != h
 		|| fbo->GetSamples() != samples )
 	{
@@ -967,7 +980,7 @@ bool Framebuffer::EnsureSceneTargets( bool ldr )
 			glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &depthName );
 
 			const bool depthTextureOK = depthType == GL_TEXTURE && ( GLuint )depthName == depth->texnum;
-			if( !s_msaaDepthTextureRefused && ( error != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE || !depthTextureOK ) )
+			if( !R_SceneDepthInRenderbuffer() && ( error != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE || !depthTextureOK ) )
 			{
 				// the depth stencil texture with samples on the tile refused: the renderbuffer
 				common->Printf( "HDR scene: the multisampled depth stencil texture is refused (error 0x%x, status 0x%x), a renderbuffer\n", error, status );
@@ -978,7 +991,7 @@ bool Framebuffer::EnsureSceneTargets( bool ldr )
 				glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &depthType );
 				glGetFramebufferAttachmentParameteriv( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &depthName );
 			}
-			const bool depthOK = s_msaaDepthTextureRefused
+			const bool depthOK = R_SceneDepthInRenderbuffer()
 				? ( depthType == GL_RENDERBUFFER && ( GLuint )depthName == fbo->msaaDepthStencil && fbo->msaaDepthStencil != 0 )
 				: ( depthType == GL_TEXTURE && ( GLuint )depthName == depth->texnum );
 			if( error != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE || !depthOK )
@@ -996,7 +1009,7 @@ bool Framebuffer::EnsureSceneTargets( bool ldr )
 			else
 			{
 				common->Printf( "HDR scene: %dx MSAA, the color and the depth stencil resolved on the tile%s\n", samples,
-								s_msaaDepthTextureRefused ? " (the depth stencil a multisampled renderbuffer)" : "" );
+								R_SceneDepthInRenderbuffer() ? " (the depth stencil a multisampled renderbuffer)" : "" );
 			}
 		}
 		else if( whyNot != NULL )
@@ -1019,10 +1032,13 @@ Framebuffer::SwapSceneTargets
 
 A view's capture of _currentRender (idRenderBackend::RestartSceneForCapture): the bound scene's render pass ends with its
 colour and depth stored, its stencil invalidated; the scene's images take the storage of their twins and hdrFBO goes on
-in it (hdrResolveFBO with it, postFBO[0] for a scene of _post0). The twins hold what the pass stored. No status check:
+in it (hdrResolveFBO with it, postFBO[0] for a scene of _post0). The twins hold what the pass stored. A depth stencil in a
+renderbuffer (R_SceneDepthInRenderbuffer) stays in hdrFBO, its depth blitted into the depth's twin first. No status check:
 the same formats and size as the attachments checked by EnsureSceneTargets.
 ==================
 */
+static bool R_BlitDepthIntoImage( GLuint readFramebuffer, idImage* depth, int x, int y, int width, int height );
+
 static void R_ReattachColor( Framebuffer* fbo, idImage* image )
 {
 	if( fbo == NULL || fbo->GetColorAttachment( 0 ) == image->texnum || fbo->GetNumAttachments() == 0 )
@@ -1040,8 +1056,9 @@ bool Framebuffer::SwapSceneTargets( bool ldr, idImage*& oldColor, idImage*& oldD
 	idImage* colorTwin = ldr ? globalImages->postTwinImage : globalImages->currentRenderHDRTwinImage;
 	idImage* depth = globalImages->currentDepthImage;
 	idImage* depthTwin = globalImages->currentDepthTwinImage;
+	const bool blitDepth = ( fbo != nullptr && fbo->GetSamples() > 0 && fbo->msaaDepthStencil != 0 );
 	if( fbo == nullptr || !fbo->IsBound() || color == NULL || colorTwin == NULL || depthTwin == NULL || !color->IsLoaded() || !depth->IsLoaded()
-			|| fbo->GetColorAttachment( 0 ) != color->texnum || fbo->GetDepthAttachment() != depth->texnum )
+			|| fbo->GetColorAttachment( 0 ) != color->texnum || ( !blitDepth && fbo->GetDepthAttachment() != depth->texnum ) )
 	{
 		return false;
 	}
@@ -1057,12 +1074,20 @@ bool Framebuffer::SwapSceneTargets( bool ldr, idImage*& oldColor, idImage*& oldD
 	}
 	R_MarkTargetGroup( RTG_SCENE_TWIN );
 
+	if( blitDepth && !R_BlitDepthIntoImage( fbo->GetFramebuffer(), depthTwin, 0, 0, w, h ) )
+	{
+		return false;
+	}
+
 	// the render pass ends: its colour and depth stored (read by the draw that starts the next one), its stencil not
 	const GLenum stencil[] = { GL_STENCIL_ATTACHMENT };
 	fbo->InvalidateAttachments( stencil, 1 );
 
 	color->SwapStorage( colorTwin );
-	depth->SwapStorage( depthTwin );
+	if( !blitDepth )
+	{
+		depth->SwapStorage( depthTwin );
+	}
 	fbo->AttachImagesMultisample( color, depth, fbo->GetSamples(), w, h );
 	R_ReattachColor( globalFramebuffers.hdrResolveFBO, color );
 	if( ldr )
@@ -1261,8 +1286,6 @@ A multisampled back buffer is resolved by the blit, the rectangles are the same.
 of the back buffer: it is done when the view is finished, with the copy of its color (idRenderBackend::MotionBlur).
 ==================
 */
-static bool R_BlitDepthIntoCurrentDepth( GLuint readFramebuffer, int x, int y, int width, int height );
-
 bool Framebuffer::CopyBackBufferDepth( int x, int y, int width, int height )
 {
 	Framebuffer* fbo = globalFramebuffers.depthCopyFBO;
@@ -1299,15 +1322,15 @@ bool Framebuffer::CopyBackBufferDepth( int x, int y, int width, int height )
 	{
 		return false;
 	}
-	return R_BlitDepthIntoCurrentDepth( 0, x, y, width, height );
+	return R_BlitDepthIntoImage( 0, globalImages->currentDepthImage, x, y, width, height );
 }
 
 /*
 ==================
 Framebuffer::CopySceneDepth
 
-The depth of a view drawn into the multisampled scene target (the motion blur without HDR, see R_SceneMultisamples)
-into _currentDepth: its depth stencil is a multisampled renderbuffer (GL_DEPTH24_STENCIL8, as _currentDepth), resolved
+The depth of a view drawn into the multisampled scene target (the motion blur, see R_SceneMultisamples) into
+_currentDepth: its depth stencil is a multisampled renderbuffer (GL_DEPTH24_STENCIL8, as _currentDepth), resolved
 by the blit at the view's end, where nothing draws into its samples any more
 ==================
 */
@@ -1319,7 +1342,7 @@ bool Framebuffer::CopySceneDepth( int x, int y, int width, int height )
 		return false;
 	}
 	scene->Bind();
-	const bool copied = R_BlitDepthIntoCurrentDepth( scene->GetFramebuffer(), x, y, width, height );
+	const bool copied = R_BlitDepthIntoImage( scene->GetFramebuffer(), globalImages->currentDepthImage, x, y, width, height );
 	if( copied )
 	{
 		common->DPrintf( "motion blur of a multisampled scene: its depth is blitted into _currentDepth\n" );
@@ -1327,9 +1350,9 @@ bool Framebuffer::CopySceneDepth( int x, int y, int width, int height )
 	return copied;
 }
 
-// _currentDepth gets the depth of the read framebuffer's rectangle (0: the back buffer), which stays the read and the
-// draw framebuffer afterwards (Bind keeps track of both being it)
-static bool R_BlitDepthIntoCurrentDepth( GLuint readFramebuffer, int x, int y, int width, int height )
+// 'depth' (_currentDepth, its twin) gets the depth of the read framebuffer's rectangle (0: the back buffer), which stays the
+// read and the draw framebuffer afterwards (Bind keeps track of both being it)
+static bool R_BlitDepthIntoImage( GLuint readFramebuffer, idImage* depth, int x, int y, int width, int height )
 {
 	Framebuffer* fbo = globalFramebuffers.depthCopyFBO;
 	if( fbo == nullptr )
@@ -1338,7 +1361,6 @@ static bool R_BlitDepthIntoCurrentDepth( GLuint readFramebuffer, int x, int y, i
 	}
 	int w, h;
 	R_ScreenSize( w, h );
-	idImage* depth = globalImages->currentDepthImage;
 	depth->Resize( w, h );
 	if( !depth->EnsureAllocated() )
 	{
@@ -1353,18 +1375,9 @@ static bool R_BlitDepthIntoCurrentDepth( GLuint readFramebuffer, int x, int y, i
 	}
 	R_MarkTargetGroup( RTG_SCENE );
 
-	// a blit writes inside the scissor rectangle only, the depth write mask is restored as it was
-	const GLboolean scissorTest = glIsEnabled( GL_SCISSOR_TEST );
-	GLboolean depthWrites = GL_TRUE;
-	glGetBooleanv( GL_DEPTH_WRITEMASK, &depthWrites );
-	if( scissorTest )
-	{
-		glDisable( GL_SCISSOR_TEST );
-	}
-	if( !depthWrites )
-	{
-		glDepthMask( GL_TRUE );
-	}
+	// a blit writes inside the scissor rectangle only (the backend keeps the test on: GL_SetDefaultState), whatever the
+	// write masks (checked on the Adreno 830, its own driver and ANGLE)
+	glDisable( GL_SCISSOR_TEST );
 
 	// the read framebuffer stays bound for reading, Bind keeps track of it being both
 	glBindFramebuffer( GL_READ_FRAMEBUFFER, readFramebuffer );
@@ -1372,14 +1385,7 @@ static bool R_BlitDepthIntoCurrentDepth( GLuint readFramebuffer, int x, int y, i
 	glBlitFramebuffer( x, y, x + width, y + height, x, y, x + width, y + height, GL_DEPTH_BUFFER_BIT, GL_NEAREST );
 	glBindFramebuffer( GL_DRAW_FRAMEBUFFER, readFramebuffer );
 
-	if( !depthWrites )
-	{
-		glDepthMask( GL_FALSE );
-	}
-	if( scissorTest )
-	{
-		glEnable( GL_SCISSOR_TEST );
-	}
+	glEnable( GL_SCISSOR_TEST );
 	tr.backend.pc.c_copyFrameBuffer++;
 	return true;
 }
@@ -2820,7 +2826,7 @@ void Framebuffer::AttachImagesMultisample(idImage* color, idImage* depthStencil,
 {
     const int tileSamples = (samples > 0 && glConfig.hasMSAAEXT && glRenderbufferStorageMultisampleEXT != nullptr) ? samples : 0;
     R_RenewForTileSamples(color, tileSamples);
-    R_RenewForTileSamples(depthStencil, tileSamples);
+    R_RenewForTileSamples(depthStencil, R_SceneDepthInRenderbuffer() ? 0 : tileSamples);
 
     if (samples > 0 && glConfig.hasMSAAEXT && glRenderbufferStorageMultisampleEXT != nullptr)
     {
@@ -2829,9 +2835,10 @@ void Framebuffer::AttachImagesMultisample(idImage* color, idImage* depthStencil,
         // render pass ends, which a capture of _currentRender reads to go on in fresh targets without a break of the
         // render pass (idRenderBackend::RestartSceneForCapture) and the motion blur reads after the view (_currentDepth).
         // A break of the render pass would discard its samples (a renderbuffer kept them across one): the view's render
-        // pass has none. A driver that refuses the texture (EnsureSceneTargets) has the renderbuffer.
+        // pass has none. A driver that refuses the texture (EnsureSceneTargets) or never stores it has the renderbuffer
+        // (R_SceneDepthInRenderbuffer), its depth blitted out where it is read.
         glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color->texnum, 0, samples);
-        const bool useDepthTexture = !s_msaaDepthTextureRefused && GLAD_GL_EXT_multisampled_render_to_texture2
+        const bool useDepthTexture = !R_SceneDepthInRenderbuffer() && GLAD_GL_EXT_multisampled_render_to_texture2
             && depthStencil != nullptr && depthStencil->IsLoaded();
         if (useDepthTexture)
         {
@@ -2845,19 +2852,21 @@ void Framebuffer::AttachImagesMultisample(idImage* color, idImage* depthStencil,
         }
         else
         {
-            if (msaaDepthStencil != 0 && attachedSamples != samples)
+            if (msaaDepthStencil != 0 && (attachedSamples != samples || msaaDepthWidth != width_ || msaaDepthHeight != height_))
             {
-                // a new one for another count of samples on the tile, as the textures (R_RenewForTileSamples)
+                // a new one for another size or count of samples on the tile, as the textures (R_RenewForTileSamples)
                 glDeleteRenderbuffers(1, &msaaDepthStencil);
                 msaaDepthStencil = 0;
             }
             if (msaaDepthStencil == 0)
             {
                 glGenRenderbuffers(1, &msaaDepthStencil);
+                glBindRenderbuffer(GL_RENDERBUFFER, msaaDepthStencil);
+                glRenderbufferStorageMultisampleEXT(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width_, height_);
+                glBindRenderbuffer(GL_RENDERBUFFER, 0);
+                msaaDepthWidth = width_;
+                msaaDepthHeight = height_;
             }
-            glBindRenderbuffer(GL_RENDERBUFFER, msaaDepthStencil);
-            glRenderbufferStorageMultisampleEXT(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width_, height_);
-            glBindRenderbuffer(GL_RENDERBUFFER, 0);
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, msaaDepthStencil);
             TrackDepthAttachment(0, 0);
         }

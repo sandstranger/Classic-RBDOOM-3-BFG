@@ -564,69 +564,22 @@ void idUsercmdGenLocal::MouseMove()
 /*
 ========================
 idUsercmdGenLocal::CircleToSquare
+
+The larger axis becomes the length of the push, which idPhysics_Player::CmdScale takes for the speed, and the direction
+stays. The correction used to come in with the square of the length: halfway out a diagonal walked 8 degrees off and
+slower than the same push straight ahead.
 ========================
 */
 void idUsercmdGenLocal::CircleToSquare( float& axis_x, float& axis_y ) const
 {
-	// bring everything in the first quadrant
-	bool flip_x = false;
-	if( axis_x < 0.0f )
+	const float longest = Max( idMath::Fabs( axis_x ), idMath::Fabs( axis_y ) );
+	if( longest < 0.001f )
 	{
-		flip_x = true;
-		axis_x *= -1.0f;
-	}
-	bool flip_y = false;
-	if( axis_y < 0.0f )
-	{
-		flip_y = true;
-		axis_y *= -1.0f;
-	}
-	
-	// swap the two axes so we project against the vertical line X = 1
-	bool swap = false;
-	if( axis_y > axis_x )
-	{
-		float tmp = axis_x;
-		axis_x = axis_y;
-		axis_y = tmp;
-		swap = true;
-	}
-	
-	if( axis_x < 0.001f )
-	{
-		// on one of the axes where no correction is needed
 		return;
 	}
-	
-	// length (max 1.0f at the unit circle)
-	float len = idMath::Sqrt( axis_x * axis_x + axis_y * axis_y );
-	if( len > 1.0f )
-	{
-		len = 1.0f;
-	}
-	// thales
-	float axis_y_us = axis_y / axis_x;
-	
-	// use a power curve to shift the correction to happen closer to the unit circle
-	float correctionRatio = Square( len );
-	axis_x += correctionRatio * ( len - axis_x );
-	axis_y += correctionRatio * ( axis_y_us - axis_y );
-	
-	// go back through the symmetries
-	if( swap )
-	{
-		float tmp = axis_x;
-		axis_x = axis_y;
-		axis_y = tmp;
-	}
-	if( flip_x )
-	{
-		axis_x *= -1.0f;
-	}
-	if( flip_y )
-	{
-		axis_y *= -1.0f;
-	}
+	const float scale = Min( idMath::Sqrt( axis_x * axis_x + axis_y * axis_y ), 1.0f ) / longest;
+	axis_x *= scale;
+	axis_y *= scale;
 }
 
 /*

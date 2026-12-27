@@ -51,7 +51,6 @@ If you have questions concerning this license or the applicable additional terms
 #include "../common/localuser.h"
 #include "../../framework/Common.h"
 #include <atomic>
-#include <mutex>
 
 static const int MAX_JOYSTICKS = 4; //GK: This thing still works only on PC right? Apparently no
 
@@ -127,8 +126,11 @@ struct joystick_poll_t
 	// }
 };
 
+// SDL_GAMEPAD_BUTTON_SOUTH .. SDL_GAMEPAD_BUTTON_DPAD_RIGHT
+static const int NUM_GAMEPAD_BUTTONS = 15;
+
 struct joyState {
-	int buttons[15];
+	int buttons[NUM_GAMEPAD_BUTTONS];
 	int LTrigger;
 	int RTrigger;
 	int LXThumb;
@@ -266,6 +268,9 @@ void Sys_InitInput()
 	memset( &joystick_polls, 0, sizeof(joystick_polls) );
 	
 	in_keyboard.SetModified();
+#ifdef ANDROID
+	ReconnectGamepads();
+#else
 	//GK: Check and register controllers already connected to the system
 	int numOfControllers = 0;
 	SDL_JoystickID* controllers = SDL_GetGamepads(&numOfControllers);
@@ -281,6 +286,7 @@ void Sys_InitInput()
 		}
 		SDL_free(controllers);
 	}
+#endif
 	Sys_ClearEvents();
 }
 
@@ -528,7 +534,9 @@ void SDL_Poll()
 	// int range = 16384;
 	// int axis = 0;
 	// int percent;
+#ifndef ANDROID
 	sys_jEvents joyEvent;
+#endif
 	
 	// when this is returned, it's assumed that there are no more events!
 	static const sysEvent_t no_more_events = { SE_NONE, 0, 0, 0, NULL };
@@ -837,6 +845,7 @@ void SDL_Poll()
 			*				Gamepad
 			* =====================================
 			*/
+#ifndef ANDROID // read there as they are, all as one (ReadGamepads)
 			case SDL_EVENT_GAMEPAD_AXIS_MOTION:
 				joyEvent = (sys_jEvents)(J_AXIS_LEFT_X + ev.gaxis.axis);
 				switch(joyEvent) {
@@ -863,10 +872,13 @@ void SDL_Poll()
 				break;
 			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 			case SDL_EVENT_GAMEPAD_BUTTON_UP:
-				current[reverseControllerMap[ev.gbutton.which]].buttons[ev.gbutton.button] = (ev.gbutton.down == true ? 1 : 0);
+				// the paddles, the touchpad and the Share button have no place in it: they went over the triggers and the sticks
+				if( ev.gbutton.button < NUM_GAMEPAD_BUTTONS )
+				{
+					current[reverseControllerMap[ev.gbutton.which]].buttons[ev.gbutton.button] = (ev.gbutton.down == true ? 1 : 0);
+				}
 				break;
 		
-#ifndef ANDROID
 			case SDL_EVENT_GAMEPAD_ADDED:
 			case SDL_EVENT_JOYSTICK_ADDED: {
 				registerGamePad(ev.gdevice);
@@ -1097,6 +1109,10 @@ void Sys_SetRumble( int device, int low, int hi )
 	//GK: This is the code for the rumble effect by using the new SDL_RumbleGamepad.
 	//It doesn't affect the game's performance (Remember NO SDL_Delay)
 
+#ifdef ANDROID
+	// one player with every gamepad there is
+	for (device = 0; device < MAX_JOYSTICKS; device++)
+#endif
 	if (gcontroller[device] != nullptr) {
 		SDL_RumbleGamepad(gcontroller[device], idMath::ClampInt(0, 65535, low), idMath::ClampInt(0, 65535, hi), 1000);
 	}
@@ -1107,6 +1123,9 @@ void Sys_SetRumbleTriggers(int device, int low, int hi)
 	//GK: This is the code for the rumble effect by using the new SDL_RumbleGamepad.
 	//It doesn't affect the game's performance (Remember NO SDL_Delay)
 
+#ifdef ANDROID
+	for (device = 0; device < MAX_JOYSTICKS; device++)
+#endif
 	if (gcontroller[device] != nullptr) {
 		if (!SDL_RumbleGamepadTriggers(gcontroller[device], idMath::ClampInt(0, 65535, low), idMath::ClampInt(0, 65535, hi), 1000)) {
 			//GK: Fallback if the controller doesn't support impulse triggers
@@ -1125,6 +1144,13 @@ void PushButton( int inputDeviceNum, int key, bool value )
 		Sys_QueEvent( SE_KEY, key, value, 0, NULL, inputDeviceNum );
 	}
 }
+// A stick or a trigger as a button is let go lower than it is pressed: resting on a single border it pressed by itself,
+// the menus ran on
+static void PushAxisButton( int inputDeviceNum, int key, int value, int range )
+{
+	PushButton( inputDeviceNum, key, value > ( buttonStates[inputDeviceNum][key] ? range * 3 / 4 : range ) );
+}
+
 //GK: Direct copy from Windows Implementation
 void PostInputEvent( int inputDeviceNum, int event, int value, int range = 16384 )
 {
@@ -1135,23 +1161,23 @@ void PostInputEvent( int inputDeviceNum, int event, int value, int range = 16384
 	}
 	else if( event == J_AXIS_LEFT_X )
 	{
-		PushButton( inputDeviceNum, K_JOY_STICK1_LEFT, ( value < -range ) );
-		PushButton( inputDeviceNum, K_JOY_STICK1_RIGHT, ( value > range ) );
+		PushAxisButton( inputDeviceNum, K_JOY_STICK1_LEFT, -value, range );
+		PushAxisButton( inputDeviceNum, K_JOY_STICK1_RIGHT, value, range );
 	}
 	else if( event == J_AXIS_LEFT_Y )
 	{
-		PushButton( inputDeviceNum, K_JOY_STICK1_UP, ( value < -range ) );
-		PushButton( inputDeviceNum, K_JOY_STICK1_DOWN, ( value > range ) );
+		PushAxisButton( inputDeviceNum, K_JOY_STICK1_UP, -value, range );
+		PushAxisButton( inputDeviceNum, K_JOY_STICK1_DOWN, value, range );
 	}
 	else if( event == J_AXIS_RIGHT_X )
 	{
-		PushButton( inputDeviceNum, K_JOY_STICK2_LEFT, ( value < -range ) );
-		PushButton( inputDeviceNum, K_JOY_STICK2_RIGHT, ( value > range ) );
+		PushAxisButton( inputDeviceNum, K_JOY_STICK2_LEFT, -value, range );
+		PushAxisButton( inputDeviceNum, K_JOY_STICK2_RIGHT, value, range );
 	}
 	else if( event == J_AXIS_RIGHT_Y )
 	{
-		PushButton( inputDeviceNum, K_JOY_STICK2_UP, ( value < -range ) );
-		PushButton( inputDeviceNum, K_JOY_STICK2_DOWN, ( value > range ) );
+		PushAxisButton( inputDeviceNum, K_JOY_STICK2_UP, -value, range );
+		PushAxisButton( inputDeviceNum, K_JOY_STICK2_DOWN, value, range );
 	}
 	else if( ( event >= J_DPAD_UP ) && ( event <= J_DPAD_RIGHT ) )
 	{
@@ -1159,11 +1185,11 @@ void PostInputEvent( int inputDeviceNum, int event, int value, int range = 16384
 	}
 	else if( event == J_AXIS_LEFT_TRIG )
 	{
-		PushButton( inputDeviceNum, K_JOY_TRIGGER1, ( value > range ) );
+		PushAxisButton( inputDeviceNum, K_JOY_TRIGGER1, value, range );
 	}
 	else if( event == J_AXIS_RIGHT_TRIG )
 	{
-		PushButton( inputDeviceNum, K_JOY_TRIGGER2, ( value > range ) );
+		PushAxisButton( inputDeviceNum, K_JOY_TRIGGER2, value, range );
 	}
 	if( event >= J_AXIS_MIN && event <= J_AXIS_MAX )
 	{
@@ -1182,10 +1208,58 @@ void PostInputEvent( int inputDeviceNum, int event, int value, int range = 16384
 	numEvents++;
 }
 
+#ifdef ANDROID
+// Every gamepad as one: a button is held if it is on any of them, and of the sticks the one pushed the furthest counts
+// (whole: an axis from each would make up a direction nobody pushed). Read as they are now and not from the events:
+// nothing stays held when a gamepad goes, or when another one comes.
+static void ReadGamepadStick( SDL_Gamepad* gamepad, SDL_GamepadAxis axisX, SDL_GamepadAxis axisY, int& x, int& y )
+{
+	const int newX = SDL_GetGamepadAxis( gamepad, axisX );
+	const int newY = SDL_GetGamepadAxis( gamepad, axisY );
+	if( Square( float( newX ) ) + Square( float( newY ) ) > Square( float( x ) ) + Square( float( y ) ) )
+	{
+		x = newX;
+		y = newY;
+	}
+}
+
+static void ReadGamepads( joyState& state )
+{
+	memset( &state, 0, sizeof( state ) );
+	for( int i = 0; i < MAX_JOYSTICKS; i++ )
+	{
+		SDL_Gamepad* gamepad = gcontroller[i];
+		if( gamepad == nullptr )
+		{
+			continue;
+		}
+		for( int button = 0; button < NUM_GAMEPAD_BUTTONS; button++ )
+		{
+			state.buttons[button] |= SDL_GetGamepadButton( gamepad, SDL_GamepadButton( button ) ) ? 1 : 0;
+		}
+		ReadGamepadStick( gamepad, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, state.LXThumb, state.LYThumb );
+		ReadGamepadStick( gamepad, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, state.RXThumb, state.RYThumb );
+		state.LTrigger = Max( state.LTrigger, int( SDL_GetGamepadAxis( gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER ) ) );
+		state.RTrigger = Max( state.RTrigger, int( SDL_GetGamepadAxis( gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ) ) );
+	}
+}
+#endif
+
 int Sys_PollJoystickInputEvents( int deviceNum )
 {
 	numEvents = 0;
-	int controllerButtonRemap[15] =
+	if( deviceNum < 0 || deviceNum >= MAX_JOYSTICKS )
+	{
+		return 0;
+	}
+#ifdef ANDROID
+	// the first device is all the gamepads, the others stay at rest
+	if( deviceNum == 0 )
+	{
+		ReadGamepads( current[0] );
+	}
+#endif
+	int controllerButtonRemap[NUM_GAMEPAD_BUTTONS] =
 			{
 				{J_ACTION1}, //SDL_CONTROLLER_BUTTON_A
 				{J_ACTION2}, //SDL_CONTROLLER_BUTTON_B
@@ -1205,7 +1279,7 @@ int Sys_PollJoystickInputEvents( int deviceNum )
 				{J_DPAD_RIGHT},
 			};
 
-	for (int i = 0; i < 15; i++) {
+	for (int i = 0; i < NUM_GAMEPAD_BUTTONS; i++) {
 		if (current[deviceNum].buttons[i] != old[deviceNum].buttons[i]) {
 			PostInputEvent(deviceNum, controllerButtonRemap[i], current[deviceNum].buttons[i]);
 		}
@@ -1277,76 +1351,39 @@ bool Sys_hasConnectedController() {
 }
 
 #ifdef ANDROID
-static int virtualControllerIndex = -1;
-static std::mutex gamepadMutex;
-
-static void CloseGamepads(){
-	for (uint32 i = 0; i < MAX_JOYSTICKS; i++) {
-		const auto controller = gcontroller[i];
-		if (controller == nullptr){
-			continue;
-		}
-		const auto controllerId = SDL_GetGamepadID (controller);
-		if (!SDL_IsJoystickVirtual(controllerId)){
-			SDL_CloseGamepad( controller );
+// Opens the gamepads that are new and closes those that are gone, on the game's thread. All of them play, the launcher's
+// on-screen sticks (a virtual one) next to a real one, as the first input device (Sys_PollJoystickInputEvents).
+void ReconnectGamepads() {
+	for (int i = 0; i < MAX_JOYSTICKS; i++) {
+		if (gcontroller[i] != nullptr && !SDL_GamepadConnected(gcontroller[i])) {
+			SDL_CloseGamepad(gcontroller[i]);
 			gcontroller[i] = nullptr;
 		}
 	}
-}
 
-void ReconnectGamepads() {
-    std::lock_guard<std::mutex> lock(gamepadMutex);
-    SDL_UpdateGamepads();
-    reverseControllerMap.clear();
-    if (virtualControllerIndex != -1) {
-		CloseGamepads();
-        return;
-    }
-    int count = 0;
-    SDL_JoystickID *controllers = SDL_GetGamepads(&count);
-    if (controllers == nullptr) {
-        return;
-    }
-    for (int i = 0; i < count; i++) {
-        if (SDL_IsJoystickVirtual(controllers[i])) {
-            virtualControllerIndex = i;
-            break;
-        }
-    }
-
-	CloseGamepads();
-
-    if (virtualControllerIndex != -1) {
-        gcontroller[0] = SDL_OpenGamepad(controllers[virtualControllerIndex]);
-        SDL_free(controllers);
-        return;
-    }
-
-	int emptyControllerId = -1;
-
-	for (int i = 0; i < MAX_JOYSTICKS; i++) {
-		if (gcontroller[i] == nullptr){
-			emptyControllerId = i;
-			break;
-		}
-	}
-
-	if (emptyControllerId!=-1){
-		for (int i = 0; i < count; i++) {
-            const auto controllerId = controllers[i];
-            const auto controller = SDL_OpenGamepad(controllerId);
-			if (controller != nullptr){
-				gcontroller[emptyControllerId] = controller;
-                reverseControllerMap.insert(std::make_pair(controllerId, i));
-                if (session->GetSignInManager().GetMasterLocalUser() != NULL) {
-                    idLocalUserWin *user = dynamic_cast<idLocalUserWin *>(session->GetSignInManager().GetMasterLocalUser());
-                    user->SetInputDevice(controllerId);
-                }
-				break;
+	int count = 0;
+	SDL_JoystickID* controllers = SDL_GetGamepads(&count);
+	for (int i = 0; controllers != nullptr && i < count; i++) {
+		int freeSlot = -1;
+		bool open = false;
+		for (int slot = 0; slot < MAX_JOYSTICKS; slot++) {
+			if (gcontroller[slot] == nullptr) {
+				freeSlot = (freeSlot == -1) ? slot : freeSlot;
+			} else if (SDL_GetGamepadID(gcontroller[slot]) == controllers[i]) {
+				open = true;
 			}
 		}
+		if (open || freeSlot == -1) {
+			continue;
+		}
+		gcontroller[freeSlot] = SDL_OpenGamepad(controllers[i]);
+		if (gcontroller[freeSlot] != nullptr) {
+			idLib::Printf("Controller Connected: %s\n", SDL_GetGamepadName(gcontroller[freeSlot]));
+		} else {
+			idLib::Printf("Error Initializing controller: %s\n", SDL_GetError());
+		}
 	}
-    SDL_free(controllers);
+	SDL_free(controllers);
 }
 #endif
 

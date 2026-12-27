@@ -511,12 +511,12 @@ idUsercmdGenLocal::MouseMove
 void idUsercmdGenLocal::MouseMove()
 {
 	float		mx, my;
-	static int	history[8][2];
+	static float	history[8][2];
 	static int	historyCounter;
 	int			i;
 	
-	history[historyCounter & 7][0] = mouseDx;
-	history[historyCounter & 7][1] = mouseDy;
+	history[historyCounter & 7][0] = float( mouseDx ) / MOUSE_DELTA_UNITS;
+	history[historyCounter & 7][1] = float( mouseDy ) / MOUSE_DELTA_UNITS;
 	
 	// allow mouse movement to be smoothed together
 	int smooth = m_smooth.GetInteger();
@@ -551,7 +551,7 @@ void idUsercmdGenLocal::MouseMove()
 	
 	if( m_showMouseRate.GetBool() )
 	{
-		Sys_DebugPrintf( "[%3i %3i  = %5.1f %5.1f] ", mouseDx, mouseDy, mx, my );
+		Sys_DebugPrintf( "[%3i %3i  = %5.1f %5.1f] ", mouseDx / MOUSE_DELTA_UNITS, mouseDy / MOUSE_DELTA_UNITS, mx, my );
 	}
 	
 	mouseDx = 0;
@@ -1255,8 +1255,8 @@ void idUsercmdGenLocal::MakeCurrent()
 		cmd.angles[i] = ANGLE2SHORT( viewangles[i] );
 	}
 	
-	cmd.mx = continuousMouseX;
-	cmd.my = continuousMouseY;
+	cmd.mx = continuousMouseX / MOUSE_DELTA_UNITS;
+	cmd.my = continuousMouseY / MOUSE_DELTA_UNITS;
 	
 	impulseSequence = cmd.impulseSequence;
 	impulse = cmd.impulse;
@@ -1477,7 +1477,8 @@ void idUsercmdGenLocal::Mouse()
 			case M_DELTAZ:	// mouse wheel, may have multiple clicks
 			{
 				int key = value < 0 ? K_MWHEELDOWN : K_MWHEELUP;
-				value = abs( value );
+				// (in a menu the wheel is the menu's: kept, it changed the weapon when the menu closed)
+				value = Inhibited() ? 0 : abs( value );
 				while( value-- > 0 )
 				{
 					Key( key, true );
@@ -1587,8 +1588,8 @@ idUsercmdGenLocal::MouseState
 */
 void idUsercmdGenLocal::MouseState( int* x, int* y, int* button, bool* down )
 {
-	*x = continuousMouseX;
-	*y = continuousMouseY;
+	*x = continuousMouseX / MOUSE_DELTA_UNITS;
+	*y = continuousMouseY / MOUSE_DELTA_UNITS;
 	*button = mouseButton;
 	*down = mouseDown;
 }

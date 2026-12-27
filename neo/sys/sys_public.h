@@ -135,6 +135,13 @@ enum sysEventType_t
 	SE_CONSOLE				// evPtr is a char*, from typing something at a non-game console
 };
 
+// M_DELTAX and M_DELTAY are in parts of a pixel where the mouse comes from SDL3 (sdl_events.cpp)
+#ifdef _WIN32
+static const int MOUSE_DELTA_UNITS = 1;
+#else
+static const int MOUSE_DELTA_UNITS = 256;
+#endif
+
 enum sys_mEvents
 {
 	M_ACTION1,

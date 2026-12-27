@@ -783,17 +783,28 @@ void SDL_Poll()
 				}
 				else
 				{
-					Sys_QueEvent(SE_MOUSE, ev.motion.xrel, ev.motion.yrel, 0, NULL, 0);
+					// in whole pixels, the rest waits for the next motion: a slow finger moves less than one at a time
+					static float restX = 0.0f, restY = 0.0f;
+					restX += ev.motion.xrel;
+					restY += ev.motion.yrel;
+					const int dx = (int)restX, dy = (int)restY;
+					restX -= dx;
+					restY -= dy;
+					Sys_QueEvent(SE_MOUSE, dx, dy, 0, NULL, 0);
 				}
 #endif
 
-				mouse_polls.Append(mouse_poll_t(M_DELTAX, ev.motion.xrel));
-				mouse_polls.Append(mouse_poll_t(M_DELTAY, ev.motion.yrel));
+				// (SDL's motion has fractions: in whole pixels a slow finger, or the gyroscope, did not turn the view at all)
+				mouse_polls.Append(mouse_poll_t(M_DELTAX, SDL_lroundf(ev.motion.xrel * MOUSE_DELTA_UNITS)));
+				mouse_polls.Append(mouse_poll_t(M_DELTAY, SDL_lroundf(ev.motion.yrel * MOUSE_DELTA_UNITS)));
 				break;
 			}
 
 			case SDL_EVENT_MOUSE_WHEEL:
-				mouse_polls.Append(mouse_poll_t(M_DELTAZ, ev.wheel.y));
+				if (ev.wheel.integer_y == 0) {
+					break; // (part of a step: SDL counts them up)
+				}
+				mouse_polls.Append(mouse_poll_t(M_DELTAZ, ev.wheel.integer_y));
 
 				//res.evValue2 = 1; // for "pressed"
 				Sys_QueEvent(SE_KEY, (ev.wheel.y > 0) ? K_MWHEELUP : K_MWHEELDOWN, 1, 0, NULL, 0);
@@ -1048,10 +1059,10 @@ int Sys_PollMouseInputEvents( int mouseEvents[MAX_MOUSE_EVENTS][2] )
 		mouseEvents[i][1] = mp.value;
 #ifndef ANDROID	// (SDL_Poll queues the relative motion on Android, see SDL_EVENT_MOUSE_MOTION)
 		if (mp.action == M_DELTAX) {
-			Sys_QueEvent(SE_MOUSE, mp.value, 0, 0, NULL, 0);
+			Sys_QueEvent(SE_MOUSE, mp.value / MOUSE_DELTA_UNITS, 0, 0, NULL, 0);
 		}
 		if (mp.action == M_DELTAY) {
-			Sys_QueEvent(SE_MOUSE, 0, mp.value, 0, NULL, 0);
+			Sys_QueEvent(SE_MOUSE, 0, mp.value / MOUSE_DELTA_UNITS, 0, NULL, 0);
 		}
 #endif
 	}

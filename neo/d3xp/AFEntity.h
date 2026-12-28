@@ -438,9 +438,9 @@ public:
 	void					Spawn();
 	virtual void			Think();
 	
-	float					force;
-	float					velocity;
-	float					steerAngle;
+	float					force = 0.0f;
+	float					velocity = 0.0f;
+	float					steerAngle = 0.0f;
 	
 private:
 	idAFBody* 				wheels[6];
@@ -566,16 +566,16 @@ public:
 	
 protected:
 	idEntityPtr<idEntity>	parentEnt;
-	float					triggersize;
+	float					triggersize = 0.0f;
 	idClipModel* 			trigger;
-	float					giveDelay;
-	float					removeDelay;
-	bool					given;
+	float					giveDelay = 0.0f;
+	float					removeDelay = 0.0f;
+	bool					given = false;
 	
 	idEntityPtr<idPlayer>	player;
-	int						startTime;
+	int						startTime = 0;
 	
-	bool					fxFollowPlayer;
+	bool					fxFollowPlayer = false;
 	idEntityPtr<idEntityFx>	fx;
 	idStr					fxOrient;
 	

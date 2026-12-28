@@ -189,7 +189,7 @@ private:
 	idFile* 		stringFile;
 	idList<idClass*, TAG_SAVEGAMES>		objects;
 	int						version;
-	int						stringTableOffset;
+	int						stringTableOffset = 0;
 	
 	void					CallRestore_r( const idTypeInfo* cls, idClass* obj );
 };

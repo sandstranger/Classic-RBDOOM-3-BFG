@@ -644,6 +644,9 @@ void F_TextWrite (void)
 	if (::g->gamemission == pack_custom && flt != NULL) { //GK: Custom expansion related stuff
 		src = (byte*)W_CacheLumpName(flt, PU_CACHE_SHARED);
 	}
+	if (src == NULL) {	// a cluster without a flat
+		src = (byte*)W_CacheLumpName(finaleflat[0], PU_CACHE_SHARED);
+	}
     dest = ::g->screens[0];
 	
     for (y=0 ; y<::g->SCREENHEIGHT ; y++)

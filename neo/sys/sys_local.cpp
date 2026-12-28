@@ -149,7 +149,7 @@ void idSysLocal::DLL_GetFileName( const char* baseName, char* dllName, int maxLe
 
 sysEvent_t idSysLocal::GenerateMouseButtonEvent( int button, bool down )
 {
-	sysEvent_t ev;
+	sysEvent_t ev = {};
 	ev.evType = SE_KEY;
 	ev.evValue = K_MOUSE1 + button - 1;
 	ev.evValue2 = down;
@@ -160,7 +160,7 @@ sysEvent_t idSysLocal::GenerateMouseButtonEvent( int button, bool down )
 
 sysEvent_t idSysLocal::GenerateMouseMoveEvent( int deltax, int deltay )
 {
-	sysEvent_t ev;
+	sysEvent_t ev = {};
 	ev.evType = SE_MOUSE;
 	ev.evValue = deltax;
 	ev.evValue2 = deltay;

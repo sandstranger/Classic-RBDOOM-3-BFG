@@ -1750,7 +1750,7 @@ void idMenuHandler_ShellLocal::ShowDoomIntro()
 			introGui->SetGlobal( "playVo", new idIntroVOStart( introGui ) );
 		}
 		
-		idSWFSpriteInstance* img = introGui->GetRootObject().GetNestedSprite( "intro", "img" );
+		idSWFSpriteInstance* img = ( introGui != NULL ) ? introGui->GetRootObject().GetNestedSprite( "intro", "img" ) : NULL;
 		if( img != NULL )
 		{
 			if( mat != NULL )
@@ -1951,7 +1951,7 @@ void idMenuHandler_ShellLocal::ShowROEIntro()
 			}
 		}
 		
-		idSWFSpriteInstance* img = introGui->GetRootObject().GetNestedSprite( "intro", "img" );
+		idSWFSpriteInstance* img = ( introGui != NULL ) ? introGui->GetRootObject().GetNestedSprite( "intro", "img" ) : NULL;
 		if( img != NULL )
 		{
 			if( mat != NULL )

@@ -29,8 +29,14 @@ If you have questions concerning this license or the applicable additional terms
 #include "precompiled.h"
 #pragma hdrstop
 
-idStrPool		idDict::globalKeys;
-idStrPool		idDict::globalValues;
+// not destroyed at exit: dictionaries inside other global objects (the session's) may be cleared after this file's globals
+#if defined(__clang__)
+	#define ID_NO_DESTROY [[clang::no_destroy]]
+#else
+	#define ID_NO_DESTROY
+#endif
+ID_NO_DESTROY idStrPool		idDict::globalKeys;
+ID_NO_DESTROY idStrPool		idDict::globalValues;
 
 /*
 ================

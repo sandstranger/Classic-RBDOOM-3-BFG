@@ -79,6 +79,8 @@ void R_ToggleSmpFrame()
 #endif
 	}
 	
+	R_FreeLaterFrame();
+	
 	// switch to the next frame
 	smpFrame++;
 	frameData = &smpFrameData[smpFrame % NUM_FRAME_DATA];
@@ -259,6 +261,11 @@ R_SortDrawSurfs
 */
 static void R_SortDrawSurfs( drawSurf_t** drawSurfs, const int numDrawSurfs )
 {
+	if( numDrawSurfs < 2 )
+	{
+		return;
+	}
+	
 #if 1
 
 	uint64* indices = ( uint64* ) _alloca16( numDrawSurfs * sizeof( indices[0] ) );

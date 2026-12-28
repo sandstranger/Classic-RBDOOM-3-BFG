@@ -43,10 +43,20 @@ extern idCVar r_aspect;						// 0 = original, 1 = strecthed
 extern idCVar r_aspectcorrect;
 extern idCVar doomit;
 extern idCVar cl_inGUI;
+enum errorParm_t
+{
+	ERP_NONE,
+	ERP_FATAL,						// exit the entire game with a popup window
+	ERP_DROP,						// print to console and disconnect from game
+	ERP_DISCONNECT					// don't kill server
+};
+
 class idGameThread : public idSysThread
 {
 public:
 	idGameThread() :
+		errorCode( ERP_NONE ),
+		errorText(),
 		gameTime(),
 		drawTime(),
 		threadTime(),
@@ -68,6 +78,15 @@ public:
 	{
 		WaitForThread();
 		ret = gameReturn_t();
+		errorCode = ERP_NONE;
+	}
+	
+	// An idLib::Error on this thread only leaves the frame (idCommonLocal::Error throws): the main thread, which is
+	// drawing the previous frame meanwhile, picks it up here after WaitForThread and drops to the main menu itself.
+	void			CheckError();
+	void			SetFatalError()
+	{
+		errorCode = ERP_FATAL;
 	}
 	
 	// Accessors to the stored frame/thread time information
@@ -100,6 +119,10 @@ public:
 	
 private:
 	virtual int	Run();
+	void			RunFrame();
+	
+	errorParm_t		errorCode;
+	char			errorText[ idException::MAX_ERROR_LEN ];
 	
 	int				gameTime;
 	int				drawTime;
@@ -110,14 +133,6 @@ private:
 	gameReturn_t	ret;
 	int				numGameFrames;
 	bool			isClient;
-};
-
-enum errorParm_t
-{
-	ERP_NONE,
-	ERP_FATAL,						// exit the entire game with a popup window
-	ERP_DROP,						// print to console and disconnect from game
-	ERP_DISCONNECT					// don't kill server
 };
 
 enum gameLaunch_t

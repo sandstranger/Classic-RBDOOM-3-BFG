@@ -483,6 +483,17 @@ void idCommonLocal::Error( const char* fmt, ... )
 	
 	errorParm_t code = ERP_DROP;
 	
+	if( !idLib::IsMainThread() )
+	{
+		// the main thread is using the map, the renderer and the session at this moment: see idGameThread::CheckError
+		char text[ idException::MAX_ERROR_LEN ];
+		va_start( argptr, fmt );
+		idStr::vsnPrintf( text, sizeof( text ), fmt, argptr );
+		va_end( argptr );
+		text[ sizeof( text ) - 1 ] = '\0';
+		throw idException( text );
+	}
+	
 	// always turn this off after an error
 	com_refreshOnPrint = false;
 	
@@ -541,7 +552,6 @@ void idCommonLocal::Error( const char* fmt, ... )
 	va_end( argptr );
 	errorMessage[sizeof( errorMessage ) - 1] = '\0';
 	
-	
 	// copy the error message to the clip board
 	Sys_SetClipboardData( errorMessage );
 	
@@ -585,6 +595,18 @@ Dump out of the game to a system dialog
 void idCommonLocal::FatalError( const char* fmt, ... )
 {
 	va_list		argptr;
+	
+	if( !idLib::IsMainThread() )
+	{
+		// exit() on another thread waits for that thread itself: see idGameThread::CheckError
+		char text[ idException::MAX_ERROR_LEN ];
+		va_start( argptr, fmt );
+		idStr::vsnPrintf( text, sizeof( text ), fmt, argptr );
+		va_end( argptr );
+		text[ sizeof( text ) - 1 ] = '\0';
+		gameThread.SetFatalError();
+		throw idException( text );
+	}
 	
 	if( com_productionMode.GetInteger() == 3 )
 	{

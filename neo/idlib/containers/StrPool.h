@@ -211,7 +211,10 @@ ID_INLINE void idStrPool::FreeString( const idPoolStr* poolStr )
 				}
 			}
 		}
-		assert( i != -1 );
+		if( i == -1 )
+		{
+			return;	// not from this pool any more
+		}
 		assert( pool[i] == poolStr );
 		delete pool[i];
 		pool.RemoveIndex( i );

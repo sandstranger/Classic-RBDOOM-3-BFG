@@ -550,7 +550,7 @@ void SDL_Poll()
 		
 		++uniStrPos;
 		
-		if( !uniStr[uniStrPos] || uniStrPos == 512 )
+		if( uniStrPos >= sizeof( uniStr ) / sizeof( uniStr[0] ) || !uniStr[uniStrPos] )
 		{
 			memset( uniStr, 0, sizeof( uniStr ) );
 			uniStrPos = 0;

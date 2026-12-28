@@ -6783,7 +6783,10 @@ void idPhysics_AF::Rest()
 		bodies[i]->current->externalForce.Zero();
 	}
 	
-	self->BecomeInactive( TH_PHYSICS );
+	if( self != NULL )	// (no articulated figure was loaded)
+	{
+		self->BecomeInactive( TH_PHYSICS );
+	}
 }
 
 /*
@@ -6804,7 +6807,10 @@ void idPhysics_AF::Activate()
 	}
 	current.atRest = -1;
 	current.noMoveTime = 0.0f;
-	self->BecomeActive( TH_PHYSICS );
+	if( self != NULL )	// (no articulated figure was loaded)
+	{
+		self->BecomeActive( TH_PHYSICS );
+	}
 }
 
 /*

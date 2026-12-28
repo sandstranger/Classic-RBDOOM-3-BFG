@@ -800,7 +800,7 @@ void M_SaveSelect(int choice)
 				//s = (/*exp->*/mapnames2[::g->gamemap-1]);
 				ts = strtok(NULL, " ");
 			}
-			strcpy(s, ts);
+			strcpy(s, ts ? ts : "");
 			while (true) {
 				ts = strtok(NULL, " ");
 				if (ts != NULL) {
@@ -822,7 +822,7 @@ void M_SaveSelect(int choice)
 				//s = (/*exp->*/mapnames2[::g->gamemap-1]);
 				ts = strtok(NULL, " ");
 			}
-			strcpy(s, ts);
+			strcpy(s, ts ? ts : "");
 			while (true) {
 				ts = strtok(NULL, " ");
 				if (ts != NULL) {
@@ -844,7 +844,7 @@ void M_SaveSelect(int choice)
 				//s = (/*exp->*/mapnames2[::g->gamemap-1]);
 				ts = strtok(NULL, " ");
 			}
-			strcpy(s, ts);
+			strcpy(s, ts ? ts : "");
 			while (true) {
 				ts = strtok(NULL, " ");
 				if (ts != NULL) {
@@ -868,7 +868,7 @@ void M_SaveSelect(int choice)
 					//s = (/*exp->*/mapnames2[::g->gamemap-1]);
 					ts = strtok(NULL, " ");
 				}
-				strcpy(s, ts);
+				strcpy(s, ts ? ts : "");
 				while (true) {
 					ts = strtok(NULL, " ");
 					if (ts != NULL) {
@@ -903,7 +903,7 @@ void M_SaveSelect(int choice)
 	}
 
 	::g->saveSlot = choice;	
-	strcpy(::g->savegamestrings[::g->saveSlot], s);
+	idStr::Copynz(::g->savegamestrings[::g->saveSlot], s, SAVESTRINGSIZE);	// (a mod's name of a map can be longer)
 	M_DoSave(::g->saveSlot);
 }
 
@@ -2190,7 +2190,7 @@ void M_DrawKey(void) {
 				const char* buttonsWithImages[] =
 				{
 					"JOY1", "JOY2", "JOY3", "JOY4", "JOY5", "JOY6",
-					"JOY_DPAD_UP", "JOY_DPAD_LEFT", "JOY_DPAD_DOWN", "JOY_DPAD_RIGHT"
+					"JOY_DPAD_UP", "JOY_DPAD_LEFT", "JOY_DPAD_DOWN", "JOY_DPAD_RIGHT",
 					"JOY_TRIGGER1", "JOY_TRIGGER2", 0
 				};
 				for (int i_ = 0; i_ < joyBinds.Num(); i_++)
@@ -3246,14 +3246,14 @@ void M_Drawer (void)
 				if (*(::g->messageString+start+i) == '\n')
 				{
 					memset(string,0,120);
-					strncpy(string,::g->messageString+start,i);
+					strncpy(string,::g->messageString+start,Min<int>(i, sizeof(string) - 1));
 					start += i+1;
 					break;
 				}
 
 				if (i == strlen(::g->messageString+start))
 				{
-					strcpy(string,::g->messageString+start);
+					idStr::Copynz(string,::g->messageString+start,sizeof(string));
 					start += i;
 				}
 

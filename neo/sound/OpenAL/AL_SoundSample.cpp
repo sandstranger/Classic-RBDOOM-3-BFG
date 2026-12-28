@@ -435,7 +435,7 @@ bool			idSoundSample_OpenAL::LoadAll(const idStr& _name) { //GK:Decode and Demux
 		format.basic.bitsPerSample = format_byte * 8;
 
 		totalBufferSize = mus_size;
-		playLength = (totalBufferSize) / format.basic.blockSize;
+		playLength = ( format.basic.blockSize > 0 ) ? (totalBufferSize) / format.basic.blockSize : 0;	// 0: a sample format not in the list above
 
 		buffers.SetNum(1);
 		buffers[0].bufferSize = totalBufferSize;

@@ -426,7 +426,7 @@ bool idTrigger_Multi::CheckFacing( idEntity* activator )
 {
 	if( spawnArgs.GetBool( "facing" ) )
 	{
-		if( !activator->IsType( idPlayer::Type ) )
+		if( activator == NULL || !activator->IsType( idPlayer::Type ) )
 		{
 			return true;
 		}
@@ -995,7 +995,7 @@ void idTrigger_Timer::Event_Use( idEntity* activator )
 	// if on, turn it off
 	if( on )
 	{
-		if( offName.Length() && offName.Icmp( activator->GetName() ) )
+		if( offName.Length() && ( activator == NULL || offName.Icmp( activator->GetName() ) ) )
 		{
 			return;
 		}
@@ -1005,7 +1005,7 @@ void idTrigger_Timer::Event_Use( idEntity* activator )
 	else
 	{
 		// turn it on
-		if( onName.Length() && onName.Icmp( activator->GetName() ) )
+		if( onName.Length() && ( activator == NULL || onName.Icmp( activator->GetName() ) ) )
 		{
 			return;
 		}

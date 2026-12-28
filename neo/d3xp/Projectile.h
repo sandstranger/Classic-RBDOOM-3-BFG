@@ -144,7 +144,7 @@ protected:
 	bool					mNoExplodeDisappear;
 	bool					mTouchTriggers;
 	
-	int						originalTimeGroup;
+	int						originalTimeGroup = 0;
 	
 	typedef enum
 	{

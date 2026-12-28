@@ -98,6 +98,50 @@ be called directly in the foreground thread for comparison.
 */
 int idGameThread::Run()
 {
+	try
+	{
+		RunFrame();
+	}
+	catch( idException& ex )
+	{
+		idStr::Copynz( errorText, ex.GetError(), sizeof( errorText ) );
+		if( errorCode == ERP_NONE )
+		{
+			errorCode = ERP_DROP;
+		}
+	}
+	return 0;
+}
+
+/*
+===============
+idGameThread::CheckError
+===============
+*/
+void idGameThread::CheckError()
+{
+	const errorParm_t code = errorCode;
+	if( code == ERP_NONE )
+	{
+		return;
+	}
+	errorCode = ERP_NONE;
+	ret = gameReturn_t();
+	
+	if( code == ERP_FATAL )
+	{
+		common->FatalError( "%s", errorText );
+	}
+	common->Error( "%s", errorText );
+}
+
+/*
+===============
+idGameThread::RunFrame
+===============
+*/
+void idGameThread::RunFrame()
+{
 	commonLocal.frameTiming.startGameTime = Sys_Microseconds();
 	
 	// debugging tool to test frame dropping behavior
@@ -181,8 +225,6 @@ int idGameThread::Run()
 	SetThreadTotalTime( ( commonLocal.frameTiming.finishDrawTime - commonLocal.frameTiming.startGameTime ) / 1000 );
 
 	//::op->SetAdditionalInfo("connect", "%status%|''");
-	
-	return 0;
 }
 
 /*
@@ -195,6 +237,7 @@ gameReturn_t idGameThread::RunGameAndDraw( int numGameFrames_, idUserCmdMgr& use
 {
 	// this should always immediately return
 	this->WaitForThread();
+	CheckError();
 	
 	// save the usercmds for the background thread to pick up
 	userCmdMgr = &userCmdMgr_;
@@ -210,7 +253,7 @@ gameReturn_t idGameThread::RunGameAndDraw( int numGameFrames_, idUserCmdMgr& use
 	if( com_smp.GetInteger() <= 0 )
 	{
 		// run it in the main thread so PIX profiling catches everything
-		Run();
+		RunFrame();
 	}
 	else
 	{
@@ -868,6 +911,7 @@ void idCommonLocal::Frame()
 		// make sure the game / draw thread has completed
 		// This may block if the game is taking longer than the render back end
 		gameThread.WaitForThread();
+		gameThread.CheckError();
 		
 		// Send local usermds to the server.
 		// This happens after the game frame has run so that prediction data is up to date.

@@ -1511,6 +1511,9 @@ void				R_ReferenceStaticTriSurfVerts( srfTriangles_t* tri, const srfTriangles_t
 void				R_ReferenceStaticTriSurfIndexes( srfTriangles_t* tri, const srfTriangles_t* reference );
 
 void				R_FreeStaticTriSurfSilIndexes( srfTriangles_t* tri );
+void				R_FreeLater( void* ptr );			// what the back end can still read
+void				R_FreeLaterFrame();
+void				R_FreeLaterLevelLoad( bool loading );
 void				R_FreeStaticTriSurf( srfTriangles_t* tri );
 void				R_FreeStaticTriSurfVerts( srfTriangles_t* tri );
 void				R_FreeStaticTriSurfVertexCaches( srfTriangles_t* tri );

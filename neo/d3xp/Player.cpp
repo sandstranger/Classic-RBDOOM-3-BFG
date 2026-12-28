@@ -2668,7 +2668,7 @@ void idPlayer::Restore( idRestoreGame* savefile )
 		pdaMenu->Initialize( "pda", common->SW() );
 	}
 	
-	for( i = 0; i < inventory.emails.Num(); i++ )
+	for( i = 0; i < inventory.emails.Num() && GetPDA() != NULL; i++ )
 	{
 		GetPDA()->AddEmail( inventory.emails[i] );
 	}
@@ -4890,7 +4890,10 @@ idPlayer::GiveSecurity
 */
 void idPlayer::GiveSecurity( const char* security )
 {
-	GetPDA()->SetSecurity( security );
+	if( GetPDA() != NULL )	// (a target of the map can come before the PDA)
+	{
+		GetPDA()->SetSecurity( security );
+	}
 	
 	if( hud )
 	{
@@ -4911,7 +4914,10 @@ void idPlayer::GiveEmail( const idDeclEmail* email )
 	}
 	
 	inventory.emails.AddUnique( email );
-	GetPDA()->AddEmail( email );
+	if( GetPDA() != NULL )
+	{
+		GetPDA()->AddEmail( email );
+	}
 	
 	// TODO_SPARTY: hook up new email notification in new hud
 	//if ( hud ) {
@@ -5389,7 +5395,7 @@ void idPlayer::SelectWeapon( int num, bool force )
 		{
 			weapon.GetEntity()->LowerWeapon();
 		}
-		else
+		else if( weapon.GetEntity() )
 		{
 			weapon.GetEntity()->RaiseWeapon();
 		}
@@ -5921,7 +5927,7 @@ void idPlayer::Weapon_GUI()
 		// HACK - Check to see who is activating the frag chamber. Im sorry.
 		if( common->IsMultiplayer() && focusGUIent )
 		{
-			if( strcmp( focusGUIent->GetName(), "chamber_gui_console" ) == 0 && strcmp( command, " ; runScript chamber_trigger" ) == 0 )
+			if( command != NULL && strcmp( focusGUIent->GetName(), "chamber_gui_console" ) == 0 && strcmp( command, " ; runScript chamber_trigger" ) == 0 )
 			{
 				gameLocal->playerActivateFragChamber = this;
 			}
@@ -6776,7 +6782,8 @@ void idPlayer::UpdateFocus()
 				}
 				focusUI->SetStateInt( "powercell_count", powerCellCount );
 				
-				int staminapercentage = ( int )( 100.0f * stamina / pm_stamina.GetFloat() );
+				// the maps with endless stamina have pm_stamina 0
+				int staminapercentage = ( pm_stamina.GetFloat() > 0.0f ) ? ( int )( 100.0f * stamina / pm_stamina.GetFloat() ) : 100;
 				focusUI->SetStateString( "player_health", va( "%i", health ) );
 				focusUI->SetStateString( "player_stamina", va( "%i%%", staminapercentage ) );
 				focusUI->SetStateString( "player_armor", va( "%i%%", inventory.armor ) );
@@ -7344,7 +7351,9 @@ idPlayer::GetBaseHeartRate
 int idPlayer::GetBaseHeartRate()
 {
 	int base = idMath::Ftoi( ( BASE_HEARTRATE + LOWHEALTH_HEARTRATE_ADJ ) - ( ( float )health / 100.0f ) * LOWHEALTH_HEARTRATE_ADJ );
-	int rate = idMath::Ftoi( base + ( ZEROSTAMINA_HEARTRATE - base ) * ( 1.0f - stamina / pm_stamina.GetFloat() ) );
+	// with endless stamina pm_stamina is 0
+	const float staminaLeft = ( pm_stamina.GetFloat() > 0.0f ) ? stamina / pm_stamina.GetFloat() : 1.0f;
+	int rate = idMath::Ftoi( base + ( ZEROSTAMINA_HEARTRATE - base ) * ( 1.0f - staminaLeft ) );
 	int diff = ( lastDmgTime ) ? gameLocal->time - lastDmgTime : 99999;
 	rate += ( diff < 5000 ) ? ( diff < 2500 ) ? ( diff < 1000 ) ? 15 : 10 : 5 : 0;
 	return rate;

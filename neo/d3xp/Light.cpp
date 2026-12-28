@@ -230,9 +230,46 @@ idLight::~idLight
 */
 idLight::~idLight()
 {
+	LightParentRemoved( this );
 	if( lightDefHandle != -1 )
 	{
 		gameRenderWorld->FreeLightDef( lightDefHandle );
+	}
+}
+
+/*
+================
+idLight::LightParentRemoved
+
+  lightParent is a plain pointer: the lights that show the sound of an entity that is about to be freed
+  let go of it, or their next Present reads freed memory
+================
+*/
+void idLight::LightParentRemoved( const idEntity* parent )
+{
+	for( int i = 0; i < gameLocal->num_entities; i++ )
+	{
+		idEntity* ent = gameLocal->entities[ i ];
+		if( ent == NULL || ent == parent || !ent->IsType( idLight::Type ) )
+		{
+			continue;
+		}
+		idLight* light = static_cast<idLight*>( ent );
+		if( light->lightParent != parent )
+		{
+			continue;
+		}
+		light->lightParent = NULL;
+		light->renderLight.referenceSound = light->refSound.referenceSound;
+		light->renderEntity.referenceSound = light->refSound.referenceSound;
+		if( light->lightDefHandle != -1 )
+		{
+			light->PresentLightDefChange();
+		}
+		if( light->modelDefHandle != -1 )
+		{
+			light->PresentModelDefChange();
+		}
 	}
 }
 

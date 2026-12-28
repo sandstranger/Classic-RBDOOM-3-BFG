@@ -977,5 +977,8 @@ void idTeleporter::Event_DoAction( idEntity* activator )
 	
 	angle = spawnArgs.GetFloat( "angle" );
 	idAngles a( 0, spawnArgs.GetFloat( "angle" ), 0 );
-	activator->Teleport( GetPhysics()->GetOrigin(), a, NULL );
+	if( activator != NULL )
+	{
+		activator->Teleport( GetPhysics()->GetOrigin(), a, NULL );
+	}
 }

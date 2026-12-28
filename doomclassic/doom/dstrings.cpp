@@ -46,7 +46,7 @@ const char* endmsg[NUM_QUITMESSAGES+1]=
   "are you sure you want to quit?",
   "are you sure you want to quit?",
   "are you sure you want to quit?",
-  "are you sure you want to quit?"
+  "are you sure you want to quit?",
 
   // QuitDOOM II messages
   "are you sure you want to quit?",
@@ -55,7 +55,7 @@ const char* endmsg[NUM_QUITMESSAGES+1]=
   "are you sure you want to quit?",
   "are you sure you want to quit?",
   "are you sure you want to quit?",
-  "are you sure you want to quit?"
+  "are you sure you want to quit?",
 
   // FinalDOOM?
   "are you sure you want to quit?",

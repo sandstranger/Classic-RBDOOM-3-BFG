@@ -201,15 +201,15 @@ idInterpreter::FloatToString
 */
 ID_INLINE const char* idInterpreter::FloatToString( float value )
 {
-	static char	text[ 32 ];
+	static char	text[ 64 ];	// the largest float has 39 digits before the point
 	
-	if( value == ( float )( int )value )
+	if( idMath::Fabs( value ) < 2147483648.0f && value == ( float )( int )value )
 	{
-		sprintf( text, "%d", ( int )value );
+		idStr::snPrintf( text, sizeof( text ), "%d", ( int )value );
 	}
 	else
 	{
-		sprintf( text, "%f", value );
+		idStr::snPrintf( text, sizeof( text ), "%f", value );
 	}
 	return text;
 }

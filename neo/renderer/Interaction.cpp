@@ -123,6 +123,12 @@ void R_CalcInteractionCullBits( const idRenderEntityLocal* ent, const srfTriangl
 		return;
 	}
 	
+	if( tri->numVerts <= 0 )
+	{
+		cullInfo.cullBits = LIGHT_CULL_ALL_FRONT;
+		return;
+	}
+	
 	cullInfo.cullBits = ( byte* ) R_StaticAlloc( tri->numVerts * sizeof( cullInfo.cullBits[0] ), TAG_RENDER_INTERACTION );
 	memset( cullInfo.cullBits, 0, tri->numVerts * sizeof( cullInfo.cullBits[0] ) );
 	
@@ -644,60 +650,6 @@ Frees the surfaces, but leaves the interaction linked in, so it
 will be regenerated automatically
 ===============
 */
-/*
-===============
-R_FreeLightTrisIndexes
-
-The back end merges world draws with the light tris indexes of a frame while
-the front end already works on the next one, which may free the interaction.
-The indexes are freed a few frames after the interaction let go of them.
-===============
-*/
-struct deferredLightTrisFree_t
-{
-	triIndex_t*	indexes;
-	int			frameCount;
-};
-
-// a plain array, nothing here may run a destructor at exit()
-static const int MAX_DEFERRED_LIGHT_TRIS_FREES = 8192;
-static deferredLightTrisFree_t deferredLightTrisFrees[MAX_DEFERRED_LIGHT_TRIS_FREES];
-static int numDeferredLightTrisFrees = 0;
-
-static void R_FreeLightTrisIndexes( triIndex_t* indexes )
-{
-	const int FREE_DELAY_FRAMES = 4;
-	
-	for( int i = 0; i < numDeferredLightTrisFrees; )
-	{
-		// the frame counter starts over with a new renderer
-		if( tr.frameCount - deferredLightTrisFrees[i].frameCount > FREE_DELAY_FRAMES || tr.frameCount < deferredLightTrisFrees[i].frameCount )
-		{
-			Mem_Free( deferredLightTrisFrees[i].indexes );
-			deferredLightTrisFrees[i] = deferredLightTrisFrees[--numDeferredLightTrisFrees];
-		}
-		else
-		{
-			i++;
-		}
-	}
-	
-	if( indexes == NULL )
-	{
-		return;
-	}
-	
-	if( numDeferredLightTrisFrees == MAX_DEFERRED_LIGHT_TRIS_FREES )
-	{
-		// should never fill up, the oldest is the safest to let go of
-		Mem_Free( deferredLightTrisFrees[0].indexes );
-		deferredLightTrisFrees[0] = deferredLightTrisFrees[--numDeferredLightTrisFrees];
-	}
-	deferredLightTrisFrees[numDeferredLightTrisFrees].indexes = indexes;
-	deferredLightTrisFrees[numDeferredLightTrisFrees].frameCount = tr.frameCount;
-	numDeferredLightTrisFrees++;
-}
-
 void idInteraction::FreeSurfaces()
 {
 	// the light's cached static shadows may hold these surfaces: they are built again
@@ -719,11 +671,11 @@ void idInteraction::FreeSurfaces()
 			srf.shadowIndexes = NULL;
 			if( srf.ownsLightTrisIndexes )
 			{
-				R_FreeLightTrisIndexes( const_cast<triIndex_t*>( srf.lightTrisIndexes ) );
+				R_FreeLater( const_cast<triIndex_t*>( srf.lightTrisIndexes ) );
 			}
 			srf.lightTrisIndexes = NULL;
 			srf.ownsLightTrisIndexes = false;
-			Mem_Free( srf.lightTrisBits );
+			R_FreeLater( srf.lightTrisBits );	// (the light batches of the frame being drawn read them)
 			srf.lightTrisBits = NULL;
 		}
 		R_StaticFree( this->surfaces );

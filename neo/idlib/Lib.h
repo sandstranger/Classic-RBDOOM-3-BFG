@@ -172,7 +172,11 @@ public:
 	
 	idException( const char* text = "" )
 	{
-		strncpy( error, text, MAX_ERROR_LEN );
+		if( text != error )
+		{
+			strncpy( error, text, MAX_ERROR_LEN - 1 );
+			error[ MAX_ERROR_LEN - 1 ] = '\0';
+		}
 	}
 	
 	// this really, really should be a const function, but it's referenced too many places to change right now

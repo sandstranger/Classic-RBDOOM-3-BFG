@@ -358,7 +358,7 @@ lwEnvelope* lwGetEnvelope( idFile* fp, int cksize )
 	lwPlugin* plug = NULL;
 	unsigned int id;
 	unsigned short sz;
-	float f[ 4 ];
+	float f[ 4 ] = {};
 	int i, nparams, pos, rlen;
 	
 	

@@ -251,7 +251,12 @@ int idSysThread::ThreadProc( idSysThread* thread )
 		idLib::Warning( "Fatal error in thread %s: %s", thread->GetName(), ex.GetError() );
 		
 		// We don't handle threads terminating unexpectedly very well, so just terminate the whole process
+#if defined( _WIN32 )
 		exit( 0 );
+#else
+		// exit() runs the destructors of the global objects here: they wait for the threads, this one included
+		_exit( 0 );
+#endif
 	}
 	
 	thread->isRunning = false;

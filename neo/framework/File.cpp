@@ -457,7 +457,7 @@ int idFile::ReadFloat( float& value )
  */
 int idFile::ReadBool( bool& value )
 {
-	unsigned char c;
+	unsigned char c = 0;	// the file may end here
 	int result = ReadUnsignedChar( c );
 	value = c ? true : false;
 	return result;
@@ -718,6 +718,7 @@ idFile_Memory::idFile_Memory()
 {
 	name = "*unknown*";
 	maxSize = 0;
+	externalData = false;
 	fileSize = 0;
 	allocated = 0;
 	granularity = 16384;
@@ -736,6 +737,7 @@ idFile_Memory::idFile_Memory( const char* name )
 {
 	this->name = name;
 	maxSize = 0;
+	externalData = false;
 	fileSize = 0;
 	allocated = 0;
 	granularity = 16384;
@@ -754,6 +756,7 @@ idFile_Memory::idFile_Memory( const char* name, char* data, int length )
 {
 	this->name = name;
 	maxSize = length;
+	externalData = true;
 	fileSize = 0;
 	allocated = length;
 	granularity = 16384;
@@ -772,6 +775,7 @@ idFile_Memory::idFile_Memory( const char* name, const char* data, int length )
 {
 	this->name = name;
 	maxSize = 0;
+	externalData = true;
 	fileSize = length;
 	allocated = 0;
 	granularity = 16384;
@@ -793,6 +797,7 @@ void idFile_Memory::TakeDataOwnership()
 	if( filePtr != NULL && fileSize > 0 )
 	{
 		maxSize = 0;
+		externalData = false;
 		mode = ( 1 << FS_READ );
 		allocated = fileSize;
 	}
@@ -805,7 +810,8 @@ idFile_Memory::~idFile_Memory
 */
 idFile_Memory::~idFile_Memory()
 {
-	if( filePtr && allocated > 0 && maxSize == 0 )
+	// a file with a fixed size may have allocated its own memory (SetMaxLength), only the caller's buffer is not to be freed
+	if( filePtr && allocated > 0 && !externalData )
 	{
 		Mem_Free( filePtr );
 	}
@@ -902,10 +908,11 @@ int idFile_Memory::Write( const void* buffer, int len )
 		}
 		allocated += extra;
 		curPtr = newPtr + ( curPtr - filePtr );
-		if( filePtr )
+		if( filePtr && !externalData )
 		{
 			Mem_Free( filePtr );
 		}
+		externalData = false;
 		filePtr = newPtr;
 	}
 	
@@ -986,10 +993,11 @@ void idFile_Memory::PreAllocate( size_t len )
 		}
 		allocated = len;
 		curPtr = newPtr + ( curPtr - filePtr );
-		if( filePtr != NULL )
+		if( filePtr != NULL && !externalData )
 		{
 			Mem_Free( filePtr );
 		}
+		externalData = false;
 		filePtr = newPtr;
 	}
 }
@@ -1145,6 +1153,7 @@ idFile_Memory::SetData
 void idFile_Memory::SetData( const char* data, int length )
 {
 	maxSize = 0;
+	externalData = true;
 	fileSize = length;
 	allocated = 0;
 	granularity = 16384;

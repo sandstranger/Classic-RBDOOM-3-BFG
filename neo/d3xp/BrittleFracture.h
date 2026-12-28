@@ -111,8 +111,8 @@ private:
 		idVec3			vector;
 	};
 	idList<fractureEvent_s>		storedEvents;
-	bool						processStoredEvents;
-	idRenderModel* 				defaultRenderModel;
+	bool						processStoredEvents = false;
+	idRenderModel* 				defaultRenderModel = NULL;
 	bool						isXraySurface;
 	
 	// state

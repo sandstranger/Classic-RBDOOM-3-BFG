@@ -529,8 +529,8 @@ private:
 	void SetTextureParameters();
 	//GK: End
 #endif
-	bool				renderTargetPoolAllocated;
-	bool				actuallyloaded;
+	bool				renderTargetPoolAllocated = false;
+	bool				actuallyloaded = false;
 	bool				lazyRenderTarget = false;		// see IsLazyRenderTarget
 	bool				forceAllocation = false;		// the generator runs for a real allocation
 	int					renderTargetAliasKey = 0;		// RenderTargetPool: transient targets of this key share storage

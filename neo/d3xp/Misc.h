@@ -960,7 +960,7 @@ private:
 	
 	const idDict* 		projectile;
 	
-	const idSoundShader*	soundFireWeapon;
+	const idSoundShader*	soundFireWeapon = NULL;
 	
 	void				Event_PostSpawn();
 };

@@ -1930,11 +1930,12 @@ void idCommonLocal::Shutdown()
 	renderWorld = NULL;
 	
 	minPrint( "delete soundWorld;\n" );
-	delete soundWorld;
+	// not a plain delete: the sound system keeps a list of its worlds and goes through it when the samples are freed
+	soundSystem->FreeSoundWorld( soundWorld );
 	soundWorld = NULL;
 	
 	minPrint( "delete menuSoundWorld;\n" );
-	delete menuSoundWorld;
+	soundSystem->FreeSoundWorld( menuSoundWorld );
 	menuSoundWorld = NULL;
 #ifdef USE_OPENXR
 	minPrint("xrSystem->ShutDownXR();\n");
@@ -2075,6 +2076,9 @@ called on errors and game exits
 */
 void idCommonLocal::Stop( bool resetSession )
 {
+	// an error of the main thread comes here in the middle of a frame: the game thread is still in the map
+	gameThread.DiscardReturn();
+	
 	ClearWipe();
 	
 	// clear mapSpawned and demo playing flags

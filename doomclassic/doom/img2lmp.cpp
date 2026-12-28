@@ -519,7 +519,7 @@ patch_t* STB2lmp(unsigned char* buffer, int size) {
 	byte* imageBuffer = stbi_load_from_memory(buffer, size, &w, &h, &comp, 4);
 	Z_Free(buffer);
 	int headoffs = (w * sizeof(int)) + (4 * sizeof(short));
-	patch_t* patch = (patch_t*)malloc(headoffs);
+	patch_t* patch = (patch_t*)malloc(headoffs + sizeof(int));	// an image that could not be read has no columns
 	patch->width = w;
 	patch->height = h;
 	patch->leftoffset = 0;
@@ -533,9 +533,11 @@ patch_t* STB2lmp(unsigned char* buffer, int size) {
 	int eh = 0;
 	int posc = 0;
 	int imagesize = headoffs;
-	int* offsets = (int*)malloc(patch->width * sizeof(int));
-	unsigned char** post = (unsigned char**)malloc(patch->height * sizeof(byte*));
-	for (int i = 0; i < patch->height; i++) {
+	// a column has up to height / 2 + 1 posts, and the next one is prepared already
+	const int maxPosts = patch->height + 2;
+	int* offsets = (int*)malloc(maxPosts * sizeof(int));
+	unsigned char** post = (unsigned char**)malloc(maxPosts * sizeof(byte*));
+	for (int i = 0; i < maxPosts; i++) {
 		post[i] = (unsigned char*)malloc(4);
 	}
 	for (int i = 0; i < patch->width; i++) {
@@ -632,7 +634,7 @@ patch_t* STB2lmp(unsigned char* buffer, int size) {
 		}
 	}
 	stbi_image_free(imageBuffer);
-	for (int i = 0; i < patch->height; i++) {
+	for (int i = 0; i < maxPosts; i++) {
 		free(post[i]);
 	}
 	free(post);

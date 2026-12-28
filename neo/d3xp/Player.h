@@ -337,7 +337,7 @@ public:
 	idInventory				inventory;
 	idTarget_SetPrimaryObjective* primaryObjective;
 	
-	int						flashlightBattery;
+	int						flashlightBattery = 0;
 	idEntityPtr<idWeapon>	flashlight;
 	
 	idEntityPtr<idWeapon>	weapon;
@@ -351,7 +351,7 @@ public:
 	int						weapon_soulcube;
 	int						weapon_pda;
 	int						weapon_fists;
-	int						weapon_flashlight;
+	int						weapon_flashlight = -1;
 	int						weapon_chainsaw;
 	int						weapon_bloodstone;
 	int						weapon_bloodstone_active1;
@@ -388,7 +388,7 @@ public:
 	float					controllerTriggerShakeLowMag[MAX_SHAKE_BUFFER];		// magnitude of the low frequency controller Trigger shake
 	int						controllerTriggerShakeHighTime[MAX_SHAKE_BUFFER];	// time the controller Trigger shake ends for high frequency.
 	int						controllerTriggerShakeLowTime[MAX_SHAKE_BUFFER];		// time the controller Trigger shake ends for low frequency.
-	int						controllerShakeTimeGroup;
+	int						controllerShakeTimeGroup = 0;
 	
 	bool					hiddenWeapon;		// if the weapon is hidden ( in noWeapons maps )
 	idEntityPtr<idProjectile> soulCubeProjectile;
@@ -433,15 +433,15 @@ public:
 	idFuncMountedObject*		mountedObject;
 	idEntityPtr<idLight>	enviroSuitLight;
 	
-	bool					healthRecharge;
-	int						lastHealthRechargeTime;
-	int						rechargeSpeed;
+	bool					healthRecharge = false;
+	int						lastHealthRechargeTime = 0;
+	int						rechargeSpeed = 0;
 	
-	float					new_g_damageScale;
+	float					new_g_damageScale = 0.0f;
 	
-	bool					bloomEnabled;
-	float					bloomSpeed;
-	float					bloomIntensity;
+	bool					bloomEnabled = false;
+	float					bloomSpeed = 0.0f;
+	float					bloomIntensity = 0.0f;
 	
 public:
 	CLASS_PROTOTYPE( idPlayer );

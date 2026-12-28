@@ -236,6 +236,20 @@ void idInternalCVar::Update( const idCVar* cvar )
 	}
 }
 
+// a string cvar can hold any number, or "nan": a conversion out of the range of an int is undefined
+static int CVar_FloatToInt( const float value )
+{
+	if( value >= 2147483648.0f )
+	{
+		return 2147483647;
+	}
+	if( value <= -2147483648.0f )
+	{
+		return ( -2147483647 - 1 );
+	}
+	return ( value == value ) ? ( int )value : 0;
+}
+
 /*
 ============
 idInternalCVar::UpdateValue
@@ -299,7 +313,7 @@ void idInternalCVar::UpdateValue()
 			valueString = idStr( floatValue );
 			value = valueString.c_str();
 		}
-		integerValue = ( int )floatValue;
+		integerValue = CVar_FloatToInt( floatValue );
 	}
 	else
 	{
@@ -321,7 +335,7 @@ void idInternalCVar::UpdateValue()
 		else if( valueString.Length() < 32 )
 		{
 			floatValue = ( float )atof( value );
-			integerValue = ( int )floatValue;
+			integerValue = CVar_FloatToInt( floatValue );
 		}
 		else
 		{

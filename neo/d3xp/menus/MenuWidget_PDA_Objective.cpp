@@ -55,7 +55,7 @@ void idMenuWidget_PDA_Objective::Update()
 	}
 	
 	idSWFScriptObject* dataObj = GetSprite()->GetScriptObject()->GetNestedObj( "info" );
-	idSWFSpriteInstance* dataSprite = dataObj->GetSprite();
+	idSWFSpriteInstance* dataSprite = ( dataObj != NULL ) ? dataObj->GetSprite() : NULL;
 	
 	if( dataObj != NULL && dataSprite != NULL )
 	{

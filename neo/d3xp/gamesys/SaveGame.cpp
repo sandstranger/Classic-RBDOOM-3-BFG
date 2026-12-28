@@ -1584,6 +1584,10 @@ void idRestoreGame::ReadRenderEntity( renderEntity_t& renderEntity )
 	
 	ReadInt( renderEntity.timeGroup );
 	ReadInt( renderEntity.xrayIndex );
+	
+	// not in the savegame: the entity of an effect (idEntityFx) comes here without any values
+	renderEntity.noOverlays = false;
+	renderEntity.skipMotionBlur = false;
 }
 
 /*

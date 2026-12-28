@@ -3336,7 +3336,11 @@ void idRenderBackend::CheckCVars()
 #else
 	// SSAO and the motion blur are the player's: their depth comes from _currentDepth, see Framebuffer::CopyBackBufferDepth
 	r_fullscreen.SetInteger( 1 );
-	com_engineHz.SetInteger(r_displayRefresh.GetInteger());
+	// an unknown refresh rate (0) would become 10 Hz, and a changed setting in every frame: the config and the profile written each time
+	if( r_displayRefresh.GetInteger() >= 10 )
+	{
+		com_engineHz.SetInteger(r_displayRefresh.GetInteger());
+	}
     static const float targetFovValue = 86.0f;
     const auto currentFovValue = g_fov.GetFloat();
 

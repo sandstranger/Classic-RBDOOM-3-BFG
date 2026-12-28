@@ -1617,6 +1617,8 @@ idSessionLocal::Shutdown
 */
 void idSessionLocal::Shutdown()
 {
+	// idDict::Shutdown frees all strings before the destructor of this global object runs
+	titleStorageVars.Clear();
 }
 
 /*

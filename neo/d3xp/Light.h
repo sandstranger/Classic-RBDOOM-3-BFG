@@ -132,6 +132,7 @@ private:
 	
 private:
 	void			PresentLightDefChange();
+	static void		LightParentRemoved( const idEntity* parent );
 	void			PresentModelDefChange();
 	
 	void			Event_SetShader( const char* shadername );

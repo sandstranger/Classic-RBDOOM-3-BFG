@@ -382,6 +382,9 @@ void setMAP(int index,char* value1, char* value2, char* value3) {
 		}
 	}
 
+	if (value1 == NULL) {
+		return;	// a "map" line without a name
+	}
 	if (!atoi(value1)) {
 		::g->maps[map -1].lumpname = value1;
 	}
@@ -395,7 +398,7 @@ void setMAP(int index,char* value1, char* value2, char* value3) {
 		//Either take the name from lookup or directly
 		if (!idStr::Icmp("lookup", value2)) {
 			value3 = removequotes(value3);
-			for (int i = 0; i < sizeof(expmapnames) / sizeof(fstr); i++) {
+			for (int i = 0; value3 != NULL && i < sizeof(expmapnames) / sizeof(fstr); i++) {
 				if (!idStr::Icmp(expmapnames[i].name, value3)) {
 					::g->maps[map - 1].realname = *expmapnames[i].var;
 					break;
@@ -776,7 +779,9 @@ void setMAPINT(int pos,char* name, int value) {
 		if (!idStr::Icmp(name, mapint[i].name)) {
 			switch(i+1) {
 			case 1:
-				::g->maps[value - 1].nextmap = pos + 1;
+				if (value > 0 && value <= (int)::g->maps.size()) {
+					::g->maps[value - 1].nextmap = pos + 1;
+				}
 			default:
 				*mapint[i].ival = value;
 				break;
@@ -788,10 +793,13 @@ void setMAPINT(int pos,char* name, int value) {
 
 void setMAPSTR(int pos, char* name, char* value) {
 	value = removequotes(value);
-	if (value != NULL) {
-		if (value[strlen(value) - 1] == ' ') {
-			value[strlen(value) - 1] = '\0';
-		}
+	static char noValue[4] = "";	// an option written without its value
+	const bool hasValue = value != NULL;
+	if (!hasValue) {
+		value = noValue;
+	}
+	else if (value[0] != '\0' && value[strlen(value) - 1] == ' ') {
+		value[strlen(value) - 1] = '\0';
 	}
 
 	if (::g->gamemode == retail || ::g->episodicExpansion) {
@@ -834,12 +842,12 @@ void setMAPSTR(int pos, char* name, char* value) {
 					//if it failed to find it's index then take the name as is
 					if (!found) {
 						*mapstr[i].ival = -1;
-						*mapstr[i].sval = value;
+						*mapstr[i].sval = hasValue ? value : NULL;
 					}
 					break;
 				case 6:
 				case 7:
-					for (int j = 1; j < 1024; j++) {
+					for (int j = 1; j < 1024 && strlen(value) > 2; j++) {
 						char* musname = value + 2;
 						if (::g->S_music[j].name == NULL) {
 							::g->S_music[j].name = musname;
@@ -864,7 +872,7 @@ void setMAPSTR(int pos, char* name, char* value) {
 						}
 					}
 					if (!*mapstr[i].ival) {
-						*mapstr[i].sval = value;
+						*mapstr[i].sval = hasValue ? value : NULL;
 						*mapstr[i].ival = -1;
 					}
 					if (!idStr::Icmpn(value, "EndGame", 7) || !idStr::Icmpn(value, "endbunny", 8)) {
@@ -879,7 +887,7 @@ void setMAPSTR(int pos, char* name, char* value) {
 				case 10:
 				case 11:
 				case 19:
-					*mapstr[i].sval = value;
+					*mapstr[i].sval = hasValue ? value : NULL;
 					break;
 				case 1:
 				case 2:
@@ -891,14 +899,17 @@ void setMAPSTR(int pos, char* name, char* value) {
 					*mapstr[i].bval = true;
 					break;
 				case 16:
-					::g->maps[pos].bossData.push_back({ MT_SPIDER, value, 666 });
+					::g->maps[pos].bossData.push_back({ MT_SPIDER, hasValue ? value : NULL, 666 });
 					break;
 				case 17:
-					::g->maps[pos].bossData.push_back({ MT_CYBORG, value, 666 });
+					::g->maps[pos].bossData.push_back({ MT_CYBORG, hasValue ? value : NULL, 666 });
 					break;
 				case 18:
 					idStr parsedValue = value;
 					idList<idStr> parsedPieces = parsedValue.Split(",");
+					if (parsedPieces.Num() < 3) {
+						break;
+					}
 					::g->maps[pos].bossData.push_back({ atoi(parsedPieces[0].c_str()), strdup(parsedPieces[1].c_str()), atol(parsedPieces[2].c_str()) });
 					break;
 				}
@@ -968,11 +979,14 @@ void setMAPSTR(int pos, char* name, char* value) {
 }*/
 
 void setCluster(int pos, char* name, char*value, char* option, int linepos, std::vector<std::string> lines) {
-	if (value != NULL) {
-		value = removequotes(value);
-		if (value[strlen(value) - 1] == ' ') {
-			value[strlen(value) - 1] = '\0';
-		}
+	value = removequotes(value);
+	static char noValue[4] = "";	// an option written without its value
+	const bool hasValue = value != NULL;
+	if (!hasValue) {
+		value = noValue;
+	}
+	else if (value[0] != '\0' && value[strlen(value) - 1] == ' ') {
+		value[strlen(value) - 1] = '\0';
 	}
 //	int c = 0;
 	expobj clusterobj[] = {
@@ -1000,7 +1014,7 @@ void setCluster(int pos, char* name, char*value, char* option, int linepos, std:
 						break;
 					}
 				}
-				*clusterobj[i].sval = value;
+				*clusterobj[i].sval = hasValue ? value : NULL;
 				break;
 			case MUSIC:
 				// c = 0;
@@ -1014,7 +1028,7 @@ void setCluster(int pos, char* name, char*value, char* option, int linepos, std:
 				// 	c++;
 				// }
 				
-				for (int j = 1; j < 1024; j++) {
+				for (int j = 1; j < 1024 && strlen(value) > 2; j++) {
 					char* musname = value + 2;
 					if (::g->S_music[j].name == NULL) {
 						::g->S_music[j].name = musname;
@@ -1035,7 +1049,7 @@ void setCluster(int pos, char* name, char*value, char* option, int linepos, std:
 			case TITLENAME:
 			case PICNAME:
 				::g->EpisodeMenu[pos].status = 1;
-				strcpy(::g->EpisodeMenu[pos].name, value);
+				idStr::Copynz(::g->EpisodeMenu[pos].name, value, sizeof(::g->EpisodeMenu[pos].name));
 				::g->EpisodeMenu[pos].routine = M_Episode;
 				::g->EpisodeMenu[pos].alphaKey = 'c';
 				::g->EpiDef.menuitems = ::g->EpisodeMenu;
@@ -1045,7 +1059,7 @@ void setCluster(int pos, char* name, char*value, char* option, int linepos, std:
 				::g->EpiDef.menuitems = ::g->EpisodeMenu;
 				break;
 			case INTERPIC:
-				*clusterobj[i].sval = removequotes(value);
+				*clusterobj[i].sval = hasValue ? removequotes(value) : NULL;
 				break;
 			case ENDMODE:
 				*clusterobj[i].ival = atoi(value);
@@ -1098,13 +1112,13 @@ void setCluster(int pos, char* name, char*value, char* option, int linepos, std:
 						}*/
 						const char* tocheck = removequotes(strdup(lines[j].c_str()));
 						lval += tocheck;
-						if (tocheck[strlen(tocheck) - 1] == ' ') {
+						if (tocheck[0] != '\0' && tocheck[strlen(tocheck) - 1] == ' ') {
 							break;
 						}
 						/*lval += "\n";*/
 
 					}
-					*clusterobj[i].sval = new char[lval.Length()];
+					*clusterobj[i].sval = new char[lval.Length() + 1];
 					strcpy(*clusterobj[i].sval, lval.c_str());
 				}
 				break;

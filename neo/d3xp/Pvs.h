@@ -103,10 +103,10 @@ private:
 	// current PVS for a specific source possibly taking portal states (open/closed) into account
 	mutable pvsCurrent_t currentPVS[MAX_CURRENT_PVS];
 	// used to create PVS
-	int					portalVisBytes;
-	int					portalVisLongs; // DG: Note: these are really ints now..
-	int					areaVisBytes;
-	int					areaVisLongs;   // DG: Note: these are really ints now..
+	int					portalVisBytes = 0;
+	int					portalVisLongs = 0; // DG: Note: these are really ints now..
+	int					areaVisBytes = 0;
+	int					areaVisLongs = 0;   // DG: Note: these are really ints now..
 	struct pvsPortal_s* pvsPortals;
 	struct pvsArea_s* 	pvsAreas;
 	

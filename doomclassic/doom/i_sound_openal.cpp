@@ -957,13 +957,13 @@ void MakeWaveHeader(unsigned char* data, int len) {
 idStr GetSHA1(const unsigned char* data, int len) {
 	unsigned char* md_buff = new unsigned char[SHA_DIGEST_LENGTH];
 	SHA1(data, len, md_buff);
-	char* out = new char[SHA_DIGEST_LENGTH*2];
+	char* out = new char[SHA_DIGEST_LENGTH*2 + 1];	// and the terminator of the last sprintf
 	for (int i = 0; i < SHA_DIGEST_LENGTH; i++) {
 		sprintf(&out[i*2], "%02x", md_buff[i]);
 	}
 	idStr result = idStr(out);
-	delete(md_buff);
-	delete(out);
+	delete[] md_buff;
+	delete[] out;
 	return result;
 }
 

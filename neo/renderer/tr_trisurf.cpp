@@ -30,6 +30,8 @@ If you have questions concerning this license or the applicable additional terms
 #include "precompiled.h"
 
 #include "RenderCommon.h"
+#include <atomic>
+#include <thread>
 
 /*
 ==============================================================================
@@ -194,6 +196,116 @@ void R_FreeStaticTriSurfVertexCaches( srfTriangles_t* tri )
 
 /*
 ==============
+R_FreeLater
+
+The back end draws a frame while the game thread is already busy with the next one, and the light batches read
+the triangles of its surfaces (drawSurf_t::frontEndGeo, staticIndexes, lightTrisBits) on the CPU. What the game
+thread frees meanwhile - a model that broke, an interaction of a light that moved - is kept for a few frames.
+While a level loads nothing of the old one is drawn any more: freed at once, there is no memory to spare then.
+==============
+*/
+struct freeLater_t
+{
+	void*	ptr;
+	int		frameCount;
+};
+
+// (plain data: nothing here may run a destructor at exit())
+static const int		FREE_LATER_FRAMES = 4;
+static freeLater_t* 	freeLater = NULL;	// a ring, the oldest first
+static int				freeLaterSize = 0;
+static int				freeLaterFirst = 0;
+static int				freeLaterNum = 0;
+static bool				freeLaterAtOnce = false;
+static std::atomic_flag	freeLaterLock = ATOMIC_FLAG_INIT;
+
+static void R_FreeLaterEnter()
+{
+	while( freeLaterLock.test_and_set( std::memory_order_acquire ) )
+	{
+		std::this_thread::yield();
+	}
+}
+
+void R_FreeLater( void* ptr )
+{
+	if( ptr == NULL )
+	{
+		return;
+	}
+
+	R_FreeLaterEnter();
+	if( freeLaterAtOnce )
+	{
+		freeLaterLock.clear( std::memory_order_release );
+		Mem_Free( ptr );
+		return;
+	}
+	if( freeLaterNum == freeLaterSize )
+	{
+		const int newSize = Max( 4096, freeLaterSize * 2 );
+		freeLater_t* bigger = ( freeLater_t* )Mem_Alloc( newSize * sizeof( freeLater_t ), TAG_RENDER );
+		for( int i = 0; i < freeLaterNum; i++ )
+		{
+			bigger[i] = freeLater[( freeLaterFirst + i ) % freeLaterSize];
+		}
+		Mem_Free( freeLater );
+		freeLater = bigger;
+		freeLaterSize = newSize;
+		freeLaterFirst = 0;
+	}
+	freeLater_t& entry = freeLater[( freeLaterFirst + freeLaterNum ) % freeLaterSize];
+	entry.ptr = ptr;
+	entry.frameCount = tr.frameCount;
+	freeLaterNum++;
+	freeLaterLock.clear( std::memory_order_release );
+}
+
+/*
+==============
+R_FreeLaterFrame
+
+Once a frame, neither the game thread nor the back end is running
+==============
+*/
+void R_FreeLaterFrame()
+{
+	R_FreeLaterEnter();
+	while( freeLaterNum > 0 )
+	{
+		const freeLater_t& entry = freeLater[freeLaterFirst];
+		const int age = tr.frameCount - entry.frameCount;
+		if( age >= 0 && age <= FREE_LATER_FRAMES )	// (the counter starts over with a new renderer)
+		{
+			break;
+		}
+		Mem_Free( entry.ptr );
+		freeLaterFirst = ( freeLaterFirst + 1 ) % freeLaterSize;
+		freeLaterNum--;
+	}
+	freeLaterLock.clear( std::memory_order_release );
+}
+
+/*
+==============
+R_FreeLaterLevelLoad
+==============
+*/
+void R_FreeLaterLevelLoad( bool loading )
+{
+	R_FreeLaterEnter();
+	freeLaterAtOnce = loading;
+	while( loading && freeLaterNum > 0 )
+	{
+		Mem_Free( freeLater[freeLaterFirst].ptr );
+		freeLaterFirst = ( freeLaterFirst + 1 ) % freeLaterSize;
+		freeLaterNum--;
+	}
+	freeLaterLock.clear( std::memory_order_release );
+}
+
+/*
+==============
 R_FreeStaticTriSurf
 ==============
 */
@@ -213,7 +325,7 @@ void R_FreeStaticTriSurf( srfTriangles_t* tri )
 			// R_CreateLightTris points tri->verts at the verts of the ambient surface
 			if( tri->ambientSurface == NULL || tri->verts != tri->ambientSurface->verts )
 			{
-				Mem_Free( tri->verts );
+				R_FreeLater( tri->verts );
 			}
 		}
 	}
@@ -225,44 +337,42 @@ void R_FreeStaticTriSurf( srfTriangles_t* tri )
 			// if a surface is completely inside a light volume R_CreateLightTris points tri->indexes at the indexes of the ambient surface
 			if( tri->ambientSurface == NULL || tri->indexes != tri->ambientSurface->indexes )
 			{
-				Mem_Free( tri->indexes );
+				R_FreeLater( tri->indexes );
 			}
 		}
 		if( tri->silIndexes != NULL )
 		{
-			Mem_Free( tri->silIndexes );
+			R_FreeLater( tri->silIndexes );
 		}
 		if( tri->silEdges != NULL )
 		{
-			Mem_Free( tri->silEdges );
+			R_FreeLater( tri->silEdges );
 		}
 		if( tri->dominantTris != NULL )
 		{
-			Mem_Free( tri->dominantTris );
+			R_FreeLater( tri->dominantTris );
 		}
 		if( tri->mirroredVerts != NULL )
 		{
-			Mem_Free( tri->mirroredVerts );
+			R_FreeLater( tri->mirroredVerts );
 		}
 		if( tri->dupVerts != NULL )
 		{
-			Mem_Free( tri->dupVerts );
+			R_FreeLater( tri->dupVerts );
 		}
 	}
 	
 	if( tri->preLightShadowVertexes != NULL )
 	{
-		Mem_Free( tri->preLightShadowVertexes );
+		R_FreeLater( tri->preLightShadowVertexes );
 	}
 	if( tri->staticShadowVertexes != NULL )
 	{
-		Mem_Free( tri->staticShadowVertexes );
+		R_FreeLater( tri->staticShadowVertexes );
 	}
 	
-	// clear the tri out so we don't retain stale data
-	memset( tri, 0, sizeof( srfTriangles_t ) );
-	
-	Mem_Free( tri );
+	// (not cleared: the back end can still read it, see R_FreeLater)
+	R_FreeLater( tri );
 }
 
 /*

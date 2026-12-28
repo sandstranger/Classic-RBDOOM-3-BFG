@@ -98,13 +98,15 @@ void idMenuWidget::AddChild( idMenuWidget* widget )
 		return;	// attempt to add a widget that was already in the list
 	}
 	
+	// first: the previous parent may hold the only reference
+	widget->AddRef();
+	
 	if( widget->GetParent() != NULL )
 	{
 		// take out of previous parent
 		widget->GetParent()->RemoveChild( widget );
 	}
 	
-	widget->AddRef();
 	widget->SetParent( this );
 	children.Append( widget );
 }
@@ -121,13 +123,15 @@ void idMenuWidget::AddChildAtFocusIndex(idMenuWidget* widget)
 		return;	// attempt to add a widget that was already in the list
 	}
 
+	// first: the previous parent may hold the only reference
+	widget->AddRef();
+
 	if (widget->GetParent() != NULL)
 	{
 		// take out of previous parent
 		widget->GetParent()->RemoveChild(widget);
 	}
 
-	widget->AddRef();
 	widget->SetParent(this);
 	children.Insert(widget, widget->GetDataSourceFieldIndex());
 }

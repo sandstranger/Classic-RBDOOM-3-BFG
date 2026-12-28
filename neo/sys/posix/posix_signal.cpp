@@ -177,5 +177,6 @@ Sys_SetFatalError
 */
 void Sys_SetFatalError( const char* error )
 {
-	strncpy( fatalError, error, sizeof( fatalError ) );
+	strncpy( fatalError, error, sizeof( fatalError ) - 1 );
+	fatalError[ sizeof( fatalError ) - 1 ] = '\0';
 }

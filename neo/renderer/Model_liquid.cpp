@@ -70,7 +70,7 @@ modelSurface_t idRenderModelLiquid::GenerateSurface( float lerp )
 	srfTriangles_t*	tri;
 	int				i, base;
 	idDrawVert*		vert;
-	modelSurface_t	surf;
+	modelSurface_t	surf = {};
 	float			inv_lerp;
 	
 	inv_lerp = 1.0f - lerp;

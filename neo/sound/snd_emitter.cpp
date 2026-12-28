@@ -1268,7 +1268,7 @@ float idSoundEmitterLocal::CurrentAmplitude()
 		{
 			amplitude = Max( amplitude, chan->leadinSample->GetAmplitude( relativeTime ) );
 		}
-		else if( chan->loopingSample != NULL )
+		else if( chan->loopingSample != NULL && chan->loopingSample->LengthInMsec() > 0 )
 		{
 			amplitude = Max( amplitude, chan->loopingSample->GetAmplitude( ( relativeTime - leadinLength ) % chan->loopingSample->LengthInMsec() ) );
 		}

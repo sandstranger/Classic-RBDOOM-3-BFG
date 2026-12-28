@@ -190,7 +190,7 @@ public:
 	};
 	
 protected:
-	bool data;
+	bool data = false;
 };
 
 class idWinStr : public idWinVar
@@ -407,7 +407,7 @@ public:
 	};
 	
 protected:
-	int data;
+	int data = 0;
 };
 
 class idWinFloat : public idWinVar
@@ -479,7 +479,7 @@ public:
 		return data;
 	};
 protected:
-	float data;
+	float data = 0.0f;
 };
 
 class idWinRectangle : public idWinVar

@@ -1692,11 +1692,30 @@ void G_LoadGame (char* name)
 	strcpy (::g->savename, name); 
 	::g->gameaction = ga_loadgame; 
 } 
+// The "version ..." label of a savegame, at the end of the header's string and version. The file has no zero after it, and
+// one that is damaged has anything there: nothing beyond the file is read, and the label always has room for its 12th letter
+static std::string G_ReadSaveLabel( const byte* savebuffer, int savelength ) {
+	const int start = SAVESTRINGSIZE + 2;
+	std::string label;
+	for ( int at = start; at < savelength && savebuffer[at] != 0; at++ ) {
+		label += (char)savebuffer[at];
+	}
+	if ( label.size() < 12 || label[11] != ' ' ) {
+		label.resize( 11, ' ' );
+	}
+	return label;
+}
+
 //GK: Fix for DOOM II modded saves checking
 qboolean G_CheckSave(char* name) {
 	strcpy(::g->savename, name);
 	char	vcheck[256];
-	M_ReadFile(::g->savename, &::g->savebuffer);
+	const int savelength = M_ReadFile(::g->savename, &::g->savebuffer);
+	if (savelength < SAVESTRINGSIZE + 32) {
+		Z_Free(::g->savebuffer);
+		M_StartMessage("Incompatible Version!\n\npress any button", NULL, false);
+		return false;
+	}
 	::g->save_p = ::g->savebuffer + SAVESTRINGSIZE;
 
 	int a = *::g->save_p++;
@@ -1711,19 +1730,16 @@ qboolean G_CheckSave(char* name) {
 
 	memset(vcheck, 0, sizeof(vcheck));
 	sprintf(vcheck, "version %i", VERSION);
-	char tlab[256];
-	strcpy(tlab,(char*)::g->save_p);
 	//GK: Make sure it is either version 111 or version 111 files
-	if (tlab[11] != ' ') {
-		tlab [11] = '\0';
-	}
+	std::string label = G_ReadSaveLabel( ::g->savebuffer, savelength );
+	char* tlab = label.data();
 	bool hm = false;
 	char clab[19];
 	std::vector<std::string>filelist;
 	if (strcmp(tlab, vcheck)) {
 		//GK: Welp forgeting that was causing most of the problems with save files
 		int o = strlen(tlab) - 1;
-		while (tlab[o] != ',') {
+		while (o >= 0 && tlab[o] != ',') {
 			tlab[o] = '\0';
 			o--;
 		}
@@ -1734,7 +1750,8 @@ qboolean G_CheckSave(char* name) {
 		if (!strcmp(clab, vcheck)) {
 			hm = true;
 			const char * fnames = tlab + 18;
-			char* file = strtok(strdup(fnames), ",");
+			std::string names = fnames;
+			char* file = strtok(names.data(), ",");
 			int sc = 0;
 			while (file) {
 				filelist.push_back(file);
@@ -1789,6 +1806,12 @@ qboolean G_DoLoadGame ()
 	::g->gameaction = ga_nothing; 
 
 	int savelength = M_ReadFile (::g->savename, &::g->savebuffer); 
+	if (savelength < SAVESTRINGSIZE + 32) {
+		Z_Free(::g->savebuffer);
+		loadingGame = false;
+		M_StartMessage("Incompatible Version!\n\npress any button", NULL, false);
+		return false;
+	}
 
 	waitingForWipe = true;
 
@@ -1818,18 +1841,15 @@ qboolean G_DoLoadGame ()
 	memset (vcheck,0,sizeof(vcheck)); 
 	sprintf (vcheck,"version %i",VERSION); 
 	//GK:Check if the save file uses mods
-	char* tlab = (char*)malloc(savelength);
-	strcpy(tlab, (const char*)::g->save_p);
-	if (tlab[11] != ' ') {
-		tlab[11] = '\0';
-	}
+	std::string label = G_ReadSaveLabel( ::g->savebuffer, savelength );
+	char* tlab = label.data();
 	bool hm = false;
 	char clab[19];
 	std::vector<std::string>filelist;
 	if (strcmp(tlab, vcheck)) {
 		//GK: Welp forgeting that was causing most of the problems with save files
 		int o = strlen(tlab) - 1;
-		while (tlab[o] != ',') {
+		while (o >= 0 && tlab[o] != ',') {
 			tlab[o] = '\0';
 			o--;
 		}
@@ -1874,7 +1894,6 @@ qboolean G_DoLoadGame ()
 		::g->save_p += strlen(tlab);
 	}
 
-	free(tlab);
 
 	::g->gameskill = (skill_t)*::g->save_p++; 
 	::g->gameepisode = *::g->save_p++; 
@@ -2006,7 +2025,14 @@ qboolean G_DoSaveGame (void)
 
 	sprintf(name, "%s\\%s%d.dsg", localsavedir.c_str(), sname, ::g->savegameslot);
 
-	::g->save_p = ::g->savebuffer = ::g->screens[1];
+	// (written into the screens[1] before: with a small screen or a big map that ran over the other screens' memory)
+	static std::vector<byte> scratch;
+	size_t numThinkers = 0;
+	for ( thinker_t* th = ::g->thinkercap.next; th != &::g->thinkercap; th = th->next ) {
+		numThinkers++;
+	}
+	scratch.assign( 65536 + MAXPLAYERS * ( sizeof( player_t ) + 16 ) + ::g->numsectors * 14 + ::g->numlines * 26 + ( numThinkers + 1 ) * ( sizeof( mobj_t ) + 256 ), 0 );
+	::g->save_p = ::g->savebuffer = scratch.data();
 
 	memcpy (::g->save_p, description, SAVESTRINGSIZE); 
 	::g->save_p += SAVESTRINGSIZE; 

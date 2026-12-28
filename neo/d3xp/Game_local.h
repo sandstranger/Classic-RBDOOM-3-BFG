@@ -291,8 +291,8 @@ class idGameLocal : public idGame
 {
 public:
 
-	int						previousServerTime;		// time in msec of last frame on the server
-	int						serverTime;				// in msec. ( on the client ) the server time. ( on the server ) the actual game time.
+	int						previousServerTime = 0;		// time in msec of last frame on the server
+	int						serverTime = 0;		// in msec. ( on the client ) the server time. ( on the server ) the actual game time.
 	idDict					serverInfo;				// all the tunable parameters, like numclients, etc
 	int						numClients;				// pulled from serverInfo and verified
 	idArray< lobbyUserID_t, MAX_CLIENTS >	lobbyUserIDs;	// Maps from a client (player) number to a lobby user
@@ -345,9 +345,9 @@ public:
 	
 	int						vacuumAreaNum;			// -1 if level doesn't have any outside areas
 
-	int						hazardAreaNums[ 32 ];	// -1 if level doesn't have any outside areas
+	int						hazardAreaNums[ 32 ] = {};	// -1 if level doesn't have any outside areas
 	
-	gameType_t				gameType;
+	gameType_t				gameType = GAME_SP;
 	idLinkList<idEntity>	snapshotEntities;		// entities from the last snapshot
 	int						realClientTime;			// real client time
 	bool					isNewFrame;				// true if this is a new game frame, not a rerun due to prediction
@@ -374,7 +374,7 @@ public:
 	slowmoState_t			slowmoState;
 	float					slowmoScale;
 	
-	bool					quickSlowmoReset;
+	bool					quickSlowmoReset = false;
 	
 	virtual void			SelectTimeGroup( int timeGroup );
 	virtual int				GetTimeGroupTime( int timeGroup );
@@ -706,7 +706,7 @@ private:
 	
 	idStr					mapFileName;			// name of the map, empty string if no map loaded
 	idMapFile* 				mapFile;				// will be NULL during the game unless in-game editing is used
-	bool					mapCycleLoaded;
+	bool					mapCycleLoaded = false;
 	
 	int						spawnCount;
 	int						mapSpawnCount;			// it's handy to know which entities are part of the map
@@ -740,11 +740,11 @@ private:
 	
 	idStaticList<spawnSpot_t, MAX_GENTITIES> spawnSpots;
 	idStaticList<idEntity*, MAX_GENTITIES> initialSpots;
-	int						currentInitialSpot;
+	int						currentInitialSpot = 0;
 	
 	idStaticList<spawnSpot_t, MAX_GENTITIES> teamSpawnSpots[2];
 	idStaticList<idEntity*, MAX_GENTITIES> teamInitialSpots[2];
-	int						teamCurrentInitialSpot[2];
+	int						teamCurrentInitialSpot[2] = {};
 	
 	struct netInterpolationInfo_t  		// Was in GameTimeManager.h in id5, needed common place to put this.
 	{
@@ -762,7 +762,7 @@ private:
 		int		ssEndTime;				// Server time of next snapshot
 	};
 	
-	netInterpolationInfo_t	netInterpolationInfo;
+	netInterpolationInfo_t	netInterpolationInfo = {};
 	
 	idDict					newInfo;
 	

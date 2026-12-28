@@ -234,6 +234,7 @@ protected:
 private:
 	int						mode;			// open mode
 	size_t					maxSize;		// maximum size of file
+	bool					externalData;	// the memory belongs to the caller and is never freed here
 	size_t					fileSize;		// size of the file
 	size_t					allocated;		// allocated size
 	int						granularity;	// file granularity

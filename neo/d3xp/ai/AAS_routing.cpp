@@ -1346,7 +1346,8 @@ idAASLocal::FindNearestGoal
 bool idAASLocal::FindNearestGoal( aasGoal_t& goal, int areaNum, const idVec3 origin, const idVec3& target, int travelFlags, aasObstacle_t* obstacles, int numObstacles, idAASCallback& callback ) const
 {
 	int i, j, k, badTravelFlags, nextAreaNum, bestAreaNum;
-	unsigned short t, bestTravelTime;
+	int t, bestTravelTime;	// (the tables have 16 bits: a long way wrapped around and looked like a short one)
+	const int maxTravelTime = 65535 - LEDGE_TRAVELTIME_PANALTY;
 	idRoutingUpdate* updateListStart, *updateListEnd, *curUpdate, *nextUpdate;
 	idReachability* reach;
 	const aasArea_t* nextArea;
@@ -1466,8 +1467,9 @@ bool idAASLocal::FindNearestGoal( aasGoal_t& goal, int areaNum, const idVec3 ori
 			// avoid moving closer to the target
 			if( dist < targetDist )
 			{
-				t += ( targetDist - dist ) * 10;
+				t += idMath::Ftoi( Min( ( targetDist - dist ) * 10.0f, 30000.0f ) );
 			}
+			t = Min( t, maxTravelTime );
 			
 			// if we already found a closer location
 			if( bestTravelTime && t >= bestTravelTime )

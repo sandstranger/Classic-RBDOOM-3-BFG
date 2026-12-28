@@ -128,18 +128,18 @@ private:
 	idStr						name;
 	
 private:	// routing data
-	idRoutingCache***			areaCacheIndex;			// for each area in each cluster the travel times to all other areas in the cluster
-	int							areaCacheIndexSize;		// number of area cache entries
-	idRoutingCache** 			portalCacheIndex;		// for each area in the world the travel times from each portal
-	int							portalCacheIndexSize;	// number of portal cache entries
-	idRoutingUpdate* 			areaUpdate;				// memory used to update the area routing cache
-	idRoutingUpdate* 			portalUpdate;			// memory used to update the portal routing cache
-	unsigned short* 			goalAreaTravelTimes;	// travel times to goal areas
-	unsigned short* 			areaTravelTimes;		// travel times through the areas
-	int							numAreaTravelTimes;		// number of area travel times
-	mutable idRoutingCache* 	cacheListStart;			// start of list with cache sorted from oldest to newest
-	mutable idRoutingCache* 	cacheListEnd;			// end of list with cache sorted from oldest to newest
-	mutable int					totalCacheMemory;		// total cache memory used
+	idRoutingCache***			areaCacheIndex = NULL;			// for each area in each cluster the travel times to all other areas in the cluster
+	int							areaCacheIndexSize = 0;		// number of area cache entries
+	idRoutingCache** 			portalCacheIndex = NULL;		// for each area in the world the travel times from each portal
+	int							portalCacheIndexSize = 0;	// number of portal cache entries
+	idRoutingUpdate* 			areaUpdate = NULL;				// memory used to update the area routing cache
+	idRoutingUpdate* 			portalUpdate = NULL;			// memory used to update the portal routing cache
+	unsigned short* 			goalAreaTravelTimes = NULL;	// travel times to goal areas
+	unsigned short* 			areaTravelTimes = NULL;		// travel times through the areas
+	int							numAreaTravelTimes = 0;		// number of area travel times
+	mutable idRoutingCache* 	cacheListStart = NULL;			// start of list with cache sorted from oldest to newest
+	mutable idRoutingCache* 	cacheListEnd = NULL;			// end of list with cache sorted from oldest to newest
+	mutable int					totalCacheMemory = 0;		// total cache memory used
 	idList<idRoutingObstacle*, TAG_AAS>	obstacleList;			// list with obstacles
 	
 private:	// routing

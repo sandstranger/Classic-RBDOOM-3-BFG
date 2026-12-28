@@ -661,6 +661,10 @@ bool idAFEntity_Base::LoadAF()
 {
 	idStr fileName;
 	
+	// before anything can fail: the entity uses this physics object either way, and without its owner the object
+	// does not tell the entity that it is gone (~idPhysics_Base)
+	af.GetPhysics()->SetSelf( this );
+	
 	if( !spawnArgs.GetString( "articulatedFigure", "*unknown*", fileName ) )
 	{
 		return false;
@@ -2025,6 +2029,7 @@ idAFEntity_VehicleSimple::idAFEntity_VehicleSimple()
 	{
 		suspension[i] = NULL;
 	}
+	wheelModel = NULL;
 }
 
 /*
@@ -3730,6 +3735,10 @@ void idHarvestable::Think()
 	if( startTime && gameLocal->slow.time - startTime > giveDelay && ! given )
 	{
 		idPlayer* thePlayer = player.GetEntity();
+		if( thePlayer == NULL )
+		{
+			return;
+		}
 		
 		thePlayer->Give( spawnArgs.GetString( "give_item" ), spawnArgs.GetString( "give_value" ), ITEM_GIVE_FEEDBACK | ITEM_GIVE_UPDATE_STATE );
 		thePlayer->harvest_lock = false;

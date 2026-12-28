@@ -94,7 +94,7 @@ void idWinding2D::ExpandForAxialBox( const idVec2 bounds[2] )
 			continue;
 		}
 		plane = Plane2DFromPoints( p[i], p[j], true );
-		if( i )
+		if( numPlanes > 0 )	// (the first edge can have been skipped)
 		{
 			if( GetAxialBevel( planes[numPlanes - 1], plane, p[i], bevel ) )
 			{
@@ -104,7 +104,11 @@ void idWinding2D::ExpandForAxialBox( const idVec2 bounds[2] )
 		assert( numPlanes < MAX_POINTS_ON_WINDING_2D );
 		planes[numPlanes++] = plane;
 	}
-	assert( numPlanes < MAX_POINTS_ON_WINDING_2D && numPlanes > 0 );
+	assert( numPlanes < MAX_POINTS_ON_WINDING_2D );
+	if( numPlanes == 0 )
+	{
+		return;	// all points at one place
+	}
 	if( GetAxialBevel( planes[numPlanes - 1], planes[0], p[0], bevel ) )
 	{
 		planes[numPlanes++] = bevel;

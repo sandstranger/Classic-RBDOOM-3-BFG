@@ -106,7 +106,7 @@ protected:
 private:
 	idVec3					orgOrigin;
 	bool					spin;
-	bool					pulse;
+	bool					pulse = false;
 	bool					canPickUp;
 	
 	// for item pulse effect
@@ -164,7 +164,7 @@ public:
 	
 private:
 	idVec3					playerPos;
-	const idMaterial* 		screenshot;
+	const idMaterial* 		screenshot = NULL;
 	
 	void					Event_Trigger( idEntity* activator );
 	void					Event_HideObjective( idEntity* e );

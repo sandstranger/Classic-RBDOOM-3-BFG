@@ -5026,7 +5026,7 @@ void idAI::DirectDamage( const char* meleeDefName, idEntity* ent )
 		return;
 	}
 	
-	if( !ent->fl.takedamage )
+	if( ent == NULL || !ent->fl.takedamage )
 	{
 		const idSoundShader* shader_ = declManager->FindSound( meleeDef->GetString( "snd_miss" ) );
 		StartSoundShader( shader_, SND_CHANNEL_DAMAGE, 0, false, NULL );

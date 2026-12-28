@@ -525,7 +525,7 @@ void extendSpriteNames(int newSize) {
 	if (newSize >= (int)sprnames.size() - 1) {
 		int oldSize = sprnames.size();
 		sprnames.resize(newSize + 2);
-		for (byte i = oldSize - NUMSPRITES; i <= (newSize + 1) - NUMSPRITES; i++) {
+		for (int i = oldSize - NUMSPRITES; i <= (newSize + 1) - NUMSPRITES; i++) {
 			char temp[15];
 			sprintf(temp, "SP%02d", i);
 			sprnames[i + (NUMSPRITES - 1)] = temp;
@@ -703,7 +703,6 @@ void setSound(int pos, char* varname, int varval) {
 }
 
 void setText(std::vector<std::string>lines, int i,int il,int nl) {
-	int op = i;
 	//int size = 0;
 	//int psize = 0;
 	//int nsize = 0;
@@ -712,22 +711,22 @@ void setText(std::vector<std::string>lines, int i,int il,int nl) {
 	//Dealing better with the memory
 	char* ntxt=new char[nl];
 	strcpy(ntxt, "");
-	char* otxt = new char[il];
-	char* ltxt = new char[il + nl];
-	while (checkstate(tst) == 0 && i < (int)lines.size()) {
+	char* otxt = new char[il + 64];	// (the version numbers are printed into it below)
+	// everything up to the next block, empty lines too: that is more than the two texts themselves
+	std::string alltext;
+	while (i < (int)lines.size() && (tst == NULL || checkstate(tst) == 0)) {
 		newline = lines[i] + "\n";
-		if (i== op) {
-			strcpy(ltxt, newline.c_str());
-		}
-		else {
-			strcat(ltxt, newline.c_str());
-		}
+		alltext += newline;
 		i++;
 		if (i < (int)lines.size()) {
 			tst = strtok(strdup(lines[i].c_str()), " ");
 		}
 	}
 
+	const size_t ltxtSize = Max(alltext.size(), (size_t)(il + nl)) + 1;
+	char* ltxt = new char[ltxtSize];
+	memset(ltxt, 0, ltxtSize);
+	memcpy(ltxt, alltext.c_str(), alltext.size());
 	strncpy(otxt, ltxt, il-1);
 	otxt[il - 1] = '\0';
 	strncpy(ntxt, ltxt + il-1, nl-1);
@@ -759,15 +758,15 @@ void setText(std::vector<std::string>lines, int i,int il,int nl) {
 		}
 		std::string otxtfmt = otxt;
 		if (otxtfmt.find("%i") != std::string::npos) {
-			sprintf(otxt, otxtfmt.c_str(),
+			idStr::snPrintf(otxt, il + 64, otxtfmt.c_str(),
 				VERSION / 100, VERSION % 100);
 		}
 		char prettyTitle[200];
 		sprintf(prettyTitle, "                         %s                           ", ::g->title);
-		if (!idStr::Icmp(otxt, prettyTitle)) {
+		if (!idStr::Icmp(otxt, prettyTitle) && strlen(ntxt) > 25 + 30) {
 			char* parsedTitle = ntxt + 25;
 			parsedTitle[strlen(parsedTitle) - 30] = '\0';
-			strcpy(::g->title, parsedTitle);
+			idStr::Copynz(::g->title, parsedTitle, sizeof(::g->title));
 			delete[] otxt;
 
 			delete[] ntxt;
@@ -943,7 +942,10 @@ void setMisc(char* varname, int varval) {
 
 void setSpriteName(char* varname, char* vartext) {
 	int index = atoi(varname);
-	if ((size_t)index > sprnames.size()) {
+	if (index < 0) {
+		return;
+	}
+	if ((size_t)index >= sprnames.size()) {
 		extendSpriteNames(index + 1);
 	}
 	vartext++;
@@ -952,7 +954,10 @@ void setSpriteName(char* varname, char* vartext) {
 
 void setSoundName(char* varname, char* vartext) {
 	int index = atoi(varname);
-	if ((size_t)index > S_sfx.size()) {
+	if (index < 0) {
+		return;
+	}
+	if ((size_t)index >= S_sfx.size()) {
 		extendSoundNames(index + 1);
 	}
 	vartext++;
@@ -966,7 +971,7 @@ std::vector<std::string> getlines(char* text) {
 		std::string letter = "";
 		qboolean ignore = false;
 		while (text[i] != '\n') {
-			if (text[i] == '#' && text[i - 3] != 'I' && text[i - 2] != 'D')
+			if (text[i] == '#' && (i < 3 || (text[i - 3] != 'I' && text[i - 2] != 'D')))
 				ignore = true;
 
 			if (!ignore) {
@@ -1005,8 +1010,9 @@ void parsetext(char* text) {
 		//I_Printf("%s\n", linedtext[i].c_str());
 		if ((linedtext[i].find(eq) != std::string::npos) && state != 3 && state != 0) {
 			varname = strtok(strdup(linedtext[i].c_str()), "=");
-			std::string tv3 = strtok(NULL, "=");
-			if (!tv3.empty()) {
+			const char* tvalue = strtok(NULL, "=");
+			std::string tv3 = tvalue != NULL ? tvalue : "";	// "Name =" without a value
+			if (varname != NULL && !tv3.empty()) {
 				if (state != 6 && state != 9 && state != 12 && state != 13 && state != 14) {
 					varval = atoi(tv3.c_str());
 					if ((state == 1 || state == 4 || state == 2)&& (!idStr::Icmp(varname, "Bits ") || !idStr::Icmp(varname, "MBF21 Bits ")) && varval == 0) {
@@ -1092,6 +1098,9 @@ void parsetext(char* text) {
 
 					statepos = atoi(tval);
 					state = checkstate(tst);
+					if (statepos < (state == 1 ? 1 : 0) || statepos > 1000000) {
+						state = 0;	// not a number of anything: the lines of this block are skipped
+					}
 					int tpos = -1;
 					char* tv;
 					switch (state) {
@@ -1114,8 +1123,11 @@ void parsetext(char* text) {
 						break;
 					case 3:
 						statepos = statepos + 1;
-						varval2 = atoi(strtok(NULL, " "))+1;
-						setText(linedtext, i + 1, statepos, varval2);
+						tv = strtok(NULL, " ");
+						varval2 = (tv != NULL ? atoi(tv) : -1) + 1;
+						if (varval2 > 0 && i + 1 < linedtext.size()) {
+							setText(linedtext, i + 1, statepos, varval2);
+						}
 						break;
 					case 4:
 						if (statepos >= NUMWEAPONS) {
@@ -1130,7 +1142,7 @@ void parsetext(char* text) {
 								tv2[strlen(tv2) - 1] = '\0';
 								statepos = atoi(tv2);
 
-								if (statepos >= NUMSTATES) {
+								if (statepos < 0 || statepos >= NUMSTATES) {
 									idLib::Printf("%i\n", statepos);
 									I_Error("No such codeptr found");
 								}

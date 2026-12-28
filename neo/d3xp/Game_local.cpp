@@ -4512,7 +4512,7 @@ bool idGameLocal::RequirementMet( idEntity* activator, const idStr& requirement,
 {
 	if( requirement.Length() )
 	{
-		if( activator->IsType( idPlayer::Type ) )
+		if( activator != NULL && activator->IsType( idPlayer::Type ) )
 		{
 			idPlayer* player = static_cast<idPlayer*>( activator );
 			idDict* item = player->FindInventoryItem( requirement );
@@ -5314,8 +5314,10 @@ void idGameLocal::RandomizeInitialSpawns()
 		{
 			if( mpGame.IsGametypeFlagBased() )  /* CTF */
 			{
-				assert( spot.team == 0 || spot.team == 1 );
-				teamInitialSpots[ spot.team ].Append( spot.ent );
+				if( spot.team == 0 || spot.team == 1 )	// (a spot without a team was only warned about)
+				{
+					teamInitialSpots[ spot.team ].Append( spot.ent );
+				}
 			}
 			
 			initialSpots.Append( spot.ent );

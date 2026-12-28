@@ -229,7 +229,7 @@ private:
 	// keep track of clients which are willingly in spectator mode
 	// time related
 	int				nextStateSwitch;		// time next state switch
-	int				warmupEndTime;			// warmup till..
+	int				warmupEndTime = 0;			// warmup till..
 	int				matchStartedTime;		// time current match started
 	
 	// tourney
@@ -244,13 +244,13 @@ private:
 	
 	// chat data
 	mpChatLine_t	chatHistory[ NUM_CHAT_NOTIFY ];
-	int				chatHistoryIndex;
-	int				chatHistorySize;		// 0 <= x < NUM_CHAT_NOTIFY
-	bool			chatDataUpdated;
-	int				lastChatLineTime;
+	int				chatHistoryIndex = 0;
+	int				chatHistorySize = 0;		// 0 <= x < NUM_CHAT_NOTIFY
+	bool			chatDataUpdated = false;
+	int				lastChatLineTime = 0;
 	
 	// rankings are used by UpdateScoreboard and UpdateHud
-	int				numRankedPlayers;		// ranked players, others may be empty slots or spectators
+	int				numRankedPlayers = 0;		// ranked players, others may be empty slots or spectators
 	idPlayer* 		rankedPlayers[MAX_CLIENTS];
 	
 	bool			pureReady;				// defaults to false, set to true once server game is running with pure checksums

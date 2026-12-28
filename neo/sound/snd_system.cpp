@@ -618,7 +618,7 @@ idSoundSystemLocal::FreeVoice
 */
 cinData_t idSoundSystemLocal::ImageForTime( const int milliseconds, const bool waveform )
 {
-	cinData_t cd;
+	cinData_t cd = {};
 	cd.imageY = NULL;
 	cd.imageCr = NULL;
 	cd.imageCb = NULL;

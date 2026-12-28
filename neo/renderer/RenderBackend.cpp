@@ -9388,7 +9388,7 @@ void idRenderBackend::DrawInteractions( const viewDef_t* _viewDef )
 				else
 				{
 					// always clear whole S-Cull tiles
-					idScreenRect rect;
+					idScreenRect rect = vLight->scissorRect;
 					rect.x1 = ( vLight->scissorRect.x1 +  0 ) & ~15;
 					rect.y1 = ( vLight->scissorRect.y1 +  0 ) & ~15;
 					rect.x2 = ( vLight->scissorRect.x2 + 15 ) & ~15;
@@ -11809,6 +11809,8 @@ void idRenderBackend::ExecuteBackEndCommands( const emptyCommand_t* cmds )
 	uint64 backEndStartTime = Sys_Microseconds();
 	
 	// needed for editor rendering
+	// (the last view was in the memory of a frame the game thread fills again: GL_State asks it for the mirror)
+	viewDef = NULL;
 	GL_SetDefaultState();
 
 #if !defined( USE_VULKAN )

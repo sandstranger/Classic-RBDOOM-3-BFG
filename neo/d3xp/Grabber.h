@@ -57,7 +57,7 @@ private:
 	idForce_Grab			drag;
 	idVec3					saveGravity;
 	
-	int						id;					// id of body being dragged
+	int						id = 0;					// id of body being dragged
 	idVec3					localPlayerPoint;	// dragged point in player space
 	idEntityPtr<idPlayer>	owner;
 	int						oldImpulseSequence;
@@ -68,8 +68,8 @@ private:
 	int						dragFailTime;
 	int						startDragTime;
 	float					dragTraceDist;
-	int						savedContents;
-	int						savedClipmask;
+	int						savedContents = 0;
+	int						savedClipmask = 0;
 	
 	idBeam*					beam;
 	idBeam*					beamTarget;

@@ -388,7 +388,7 @@ public:
 private:
 	idMenuWidget_DynamicList* 	options;
 	idMenuWidget_Help* 			helpWidget;
-	int							oldPlatform;
+	int							oldPlatform = 0;
 };
 
 //*
@@ -2108,87 +2108,87 @@ public:
 	virtual void					setCinematic(bool value);
 	private:
 
-		idSWFScriptObject* 		weaponInfo;
-		idSWFScriptObject* 		playerInfo;
-		idSWFScriptObject* 		stamina;
-		idSWFScriptObject* 		weaponName;
-		idSWFScriptObject* 		weaponPills;
-		idSWFScriptObject* 		downloadPda;
-		idSWFScriptObject* 		downloadVideo;
-		idSWFScriptObject* 		tipInfo;
-		idSWFScriptObject* 		mpChat;
-		idSWFScriptObject* 		mpWeapons;
+		idSWFScriptObject* 		weaponInfo = NULL;
+		idSWFScriptObject* 		playerInfo = NULL;
+		idSWFScriptObject* 		stamina = NULL;
+		idSWFScriptObject* 		weaponName = NULL;
+		idSWFScriptObject* 		weaponPills = NULL;
+		idSWFScriptObject* 		downloadPda = NULL;
+		idSWFScriptObject* 		downloadVideo = NULL;
+		idSWFScriptObject* 		tipInfo = NULL;
+		idSWFScriptObject* 		mpChat = NULL;
+		idSWFScriptObject* 		mpWeapons = NULL;
 
-		idSWFSpriteInstance* 	healthBorder;
-		idSWFSpriteInstance* 	healthPulse;
-		idSWFSpriteInstance* 	armorFrame;
-		idSWFSpriteInstance* 	security;
-		idSWFSpriteInstance* 	newPDADownload;
-		idSWFSpriteInstance* 	newVideoDownload;
-		idSWFSpriteInstance* 	newPDA;
-		idSWFSpriteInstance* 	newVideo;
-		idSWFSpriteInstance* 	audioLog;
-		idSWFSpriteInstance* 	communication;
-		idSWFSpriteInstance* 	oxygen;
-		idSWFSpriteInstance* 	objective;
-		idSWFSpriteInstance* 	objectiveComplete;
-		idSWFSpriteInstance* 	ammoInfo;
-		idSWFSpriteInstance* 	weaponImg;
-		idSWFSpriteInstance* 	newWeapon;
-		idSWFSpriteInstance* 	pickupInfo;
-		idSWFSpriteInstance* 	talkCursor;
-		idSWFSpriteInstance* 	combatCursor;
-		idSWFSpriteInstance* 	grabberCursor;
-		idSWFSpriteInstance* 	bsInfo;
-		idSWFSpriteInstance* 	soulcubeInfo;
-		idSWFSpriteInstance* 	newItem;
-		idSWFSpriteInstance*		respawnMessage;
-		idSWFSpriteInstance* 	flashlight;
-		idSWFSpriteInstance* 	mpChatObject;
-		idSWFSpriteInstance* 	mpConnection;
+		idSWFSpriteInstance* 	healthBorder = NULL;
+		idSWFSpriteInstance* 	healthPulse = NULL;
+		idSWFSpriteInstance* 	armorFrame = NULL;
+		idSWFSpriteInstance* 	security = NULL;
+		idSWFSpriteInstance* 	newPDADownload = NULL;
+		idSWFSpriteInstance* 	newVideoDownload = NULL;
+		idSWFSpriteInstance* 	newPDA = NULL;
+		idSWFSpriteInstance* 	newVideo = NULL;
+		idSWFSpriteInstance* 	audioLog = NULL;
+		idSWFSpriteInstance* 	communication = NULL;
+		idSWFSpriteInstance* 	oxygen = NULL;
+		idSWFSpriteInstance* 	objective = NULL;
+		idSWFSpriteInstance* 	objectiveComplete = NULL;
+		idSWFSpriteInstance* 	ammoInfo = NULL;
+		idSWFSpriteInstance* 	weaponImg = NULL;
+		idSWFSpriteInstance* 	newWeapon = NULL;
+		idSWFSpriteInstance* 	pickupInfo = NULL;
+		idSWFSpriteInstance* 	talkCursor = NULL;
+		idSWFSpriteInstance* 	combatCursor = NULL;
+		idSWFSpriteInstance* 	grabberCursor = NULL;
+		idSWFSpriteInstance* 	bsInfo = NULL;
+		idSWFSpriteInstance* 	soulcubeInfo = NULL;
+		idSWFSpriteInstance* 	newItem = NULL;
+		idSWFSpriteInstance*		respawnMessage = NULL;
+		idSWFSpriteInstance* 	flashlight = NULL;
+		idSWFSpriteInstance* 	mpChatObject = NULL;
+		idSWFSpriteInstance* 	mpConnection = NULL;
 
-		idSWFSpriteInstance* 	mpInfo;
-		idSWFSpriteInstance* 	mpHitInfo;
+		idSWFSpriteInstance* 	mpInfo = NULL;
+		idSWFSpriteInstance* 	mpHitInfo = NULL;
 
-		idSWFSpriteInstance*	location;
+		idSWFSpriteInstance*	location = NULL;
 
-		idSWFTextInstance* 		locationName;
-		idSWFTextInstance* 		securityText;
-		idSWFTextInstance* 		newPDAName;
-		idSWFTextInstance* 		newPDAHeading;
-		idSWFTextInstance* 		newVideoHeading;
+		idSWFTextInstance* 		locationName = NULL;
+		idSWFTextInstance* 		securityText = NULL;
+		idSWFTextInstance* 		newPDAName = NULL;
+		idSWFTextInstance* 		newPDAHeading = NULL;
+		idSWFTextInstance* 		newVideoHeading = NULL;
 
-		idSWFTextInstance* 		mpMessage;
-		idSWFTextInstance* 		mpTime;
+		idSWFTextInstance* 		mpMessage = NULL;
+		idSWFTextInstance* 		mpTime = NULL;
 
-		int						audioLogPrevTime;
-		int						commPrevTime;
+		int						audioLogPrevTime = 0;
+		int						commPrevTime = 0;
 
-		bool					oxygenComm;
-		bool					inVaccuum;
+		bool					oxygenComm = false;
+		bool					inVaccuum = false;
 
 		idStr					objTitle;
 		idStr					objDesc;
-		const idMaterial* 		objScreenshot;
+		const idMaterial* 		objScreenshot = NULL;
 		idStr					objCompleteTitle;
 
-		cursorState_t			cursorState;
-		int						cursorInCombat;
-		int						cursorTalking;
-		int						cursorItem;
-		int						cursorGrabber;
-		int						cursorNone;
+		cursorState_t			cursorState = CURSOR_NONE;
+		int						cursorInCombat = 0;
+		int						cursorTalking = 0;
+		int						cursorItem = 0;
+		int						cursorGrabber = 0;
+		int						cursorNone = 0;
 		idStr					cursorAction;
 		idStr					cursorFocus;
 
-		bool					showSoulCubeInfoOnLoad;
+		bool					showSoulCubeInfoOnLoad = false;
 
-		idSWFSpriteInstance*	subtitles;
-		idSWFTextInstance*		subtitlesText;
-		int						subtitlePriority;
+		idSWFSpriteInstance*	subtitles = NULL;
+		idSWFTextInstance*		subtitlesText = NULL;
+		int						subtitlePriority = 0;
 		idStr					subtitleShaderName;
 
-		bool					inCinematic;
+		bool					inCinematic = false;
 };
 
 //*

@@ -2663,6 +2663,7 @@ idRenderSystemLocal::BeginLevelLoad
 */
 void idRenderSystemLocal::BeginLevelLoad()
 {
+	R_FreeLaterLevelLoad( true );
 	globalImages->BeginLevelLoad();
 	renderModelManager->BeginLevelLoad();
 	
@@ -2699,6 +2700,7 @@ idRenderSystemLocal::EndLevelLoad
 */
 void idRenderSystemLocal::EndLevelLoad()
 {
+	R_FreeLaterLevelLoad( false );
 	renderModelManager->EndLevelLoad();
 	globalImages->EndLevelLoad();
 }

@@ -241,7 +241,7 @@ public:
 	bool					clear;
 	bool					waitClear;
 	bool					pause;
-	bool					forcePause;
+	bool					forcePause = false;
 	bool					leaveOnClear;
 	bool					renderDuringLoad;
 	int						startTime;

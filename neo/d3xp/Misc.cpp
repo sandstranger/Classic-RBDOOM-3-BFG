@@ -238,7 +238,7 @@ void idPlayerStart::Event_TeleportPlayer( idEntity* activator )
 {
 	idPlayer* player;
 	
-	if( activator->IsType( idPlayer::Type ) )
+	if( activator != NULL && activator->IsType( idPlayer::Type ) )	// a camera or a script has no activator when it triggers this
 	{
 		player = static_cast<idPlayer*>( activator );
 	}
@@ -3629,7 +3629,10 @@ void idFuncRadioChatter::Event_Activate( idEntity* activator )
 	{
 		const idSoundShader* shader = declManager->FindSound( sound );
 		int length = 0;
-		player->StartSoundShader( shader, SND_CHANNEL_RADIO, SSF_GLOBAL, false, &length );
+		if( player != NULL )
+		{
+			player->StartSoundShader( shader, SND_CHANNEL_RADIO, SSF_GLOBAL, false, &length );
+		}
 		time = MS2SEC( length + 150 );
 	}
 	// we still put the hud up because this is used with no sound on
@@ -3644,7 +3647,7 @@ idFuncRadioChatter::Event_ResetRadioHud
 */
 void idFuncRadioChatter::Event_ResetRadioHud( idEntity* activator )
 {
-	idPlayer* player = ( activator->IsType( idPlayer::Type ) ) ? static_cast<idPlayer*>( activator ) : gameLocal->GetLocalPlayer();
+	idPlayer* player = ( activator != NULL && activator->IsType( idPlayer::Type ) ) ? static_cast<idPlayer*>( activator ) : gameLocal->GetLocalPlayer();
 	
 	if( player != NULL && player->hudManager )
 	{
@@ -4330,7 +4333,7 @@ idFuncMountedObject::Event_Activate
 */
 void idFuncMountedObject::Event_Activate( idEntity* activator )
 {
-	if( !isMounted && activator->IsType( idPlayer::Type ) )
+	if( !isMounted && activator != NULL && activator->IsType( idPlayer::Type ) )
 	{
 		idPlayer* client = ( idPlayer* )activator;
 		

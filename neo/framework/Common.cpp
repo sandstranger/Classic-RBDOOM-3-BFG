@@ -975,15 +975,14 @@ CONSOLE_COMMAND( finishBuild, "finishes the build process", NULL )
 	}
 }
 
+// Whether a video or a splash screen is to be skipped: Escape, a mouse button (a finger) or a gamepad's button pressed. The
+// input ends here: what idEventLoop would get is cleared once they are over (idCommonLocal::Init)
 bool getInput() {
-	int	mouseEvents[MAX_MOUSE_EVENTS][2];
+	bool escape = false;
 	Sys_GenerateEvents();
 
-	// queue system events ready for polling
-	Sys_GetEvent();
-
 	// RB: allow to escape video by pressing anything
-	int numKeyEvents = Sys_PollKeyboardInputEvents();
+	const int numKeyEvents = Sys_PollKeyboardInputEvents();
 	if (numKeyEvents > 0)
 	{
 		idLib::joystick = false;
@@ -991,80 +990,45 @@ bool getInput() {
 		{
 			int key;
 			bool state;
-
-			if (Sys_ReturnKeyboardInputEvent(i, key, state))
+			if (Sys_ReturnKeyboardInputEvent(i, key, state) && key == K_ESCAPE && state)
 			{
-				if (key == K_ESCAPE && state == true)
-				{
-					return true;
-				}
-				break;
+				escape = true;
 			}
 		}
-
 		Sys_EndKeyboardInputEvents();
 	}
 
-	int numMouseEvents = Sys_PollMouseInputEvents(mouseEvents);
+	int	mouseEvents[MAX_MOUSE_EVENTS][2];
+	const int numMouseEvents = Sys_PollMouseInputEvents(mouseEvents);
 	if (numMouseEvents > 0)
 	{
 		idLib::joystick = false;
 		for (int i = 0; i < numMouseEvents; i++)
 		{
-			int action = mouseEvents[i][0];
-			switch (action)
+			// (pressed, not let go: the finger that started the game skipped them)
+			if (mouseEvents[i][0] >= M_ACTION1 && mouseEvents[i][0] <= M_ACTION8 && mouseEvents[i][1] != 0)
 			{
-			case M_ACTION1:
-			case M_ACTION2:
-			case M_ACTION3:
-			case M_ACTION4:
-			case M_ACTION5:
-			case M_ACTION6:
-			case M_ACTION7:
-			case M_ACTION8:
-				return true;
-				break;
-
-			default:	// some other undefined button
-				break;
+				escape = true;
 			}
 		}
 	}
 
-	int numJoystickEvents = 0;
-	for (int i = 0; i < MAX_INPUT_DEVICES; i++) {
-		numJoystickEvents = Sys_PollJoystickInputEvents(i);
-		if (numJoystickEvents > 0) {
-			break;
-		}
-	}
-	if (numJoystickEvents > 0)
+	for (int device = 0; device < MAX_INPUT_DEVICES; device++)
 	{
-		int validevents = 0;
+		const int numJoystickEvents = Sys_PollJoystickInputEvents(device);
 		for (int i = 0; i < numJoystickEvents; i++)
 		{
 			int action;
 			int value;
-
-			if (Sys_ReturnJoystickInputEvent(i, action, value))
+			if (Sys_ReturnJoystickInputEvent(i, action, value) && action >= J_ACTION1 && action <= J_ACTION_MAX && value != 0)
 			{
-				if (action >= J_ACTION1 && action <= J_ACTION_MAX)
-				{
-					if (value != 0)
-					{
-						validevents++;
-						return true;
-						break;
-					}
-				}
+				escape = true;
+				idLib::joystick = true;
 			}
-		}
-		if (validevents > 0) {
-			idLib::joystick = true;
 		}
 		Sys_EndJoystickInputEvents();
 	}
-	return false;
+	return escape;
 }
 
 /*
@@ -1865,9 +1829,8 @@ void idCommonLocal::Init( int argc, const char* const* argv, const char* cmdline
 		Printf( "--- Common Initialization Complete ---\n" );
 		
 		idLib::Printf( "QA Timing IIS: %06dms\n", Sys_Milliseconds() );
-#ifdef ANDROID
-        Sys_ClearEvents();
-#endif
+		// what was pressed on the splash screens is not the menu's
+		Sys_ClearEvents();
 	}
 	catch( idException& )
 	{

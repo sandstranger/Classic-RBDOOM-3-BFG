@@ -143,12 +143,14 @@ struct joyState {
 
 static joyState current[4];
 static joyState old[4];
+#ifdef ANDROID
+static unsigned int tappedButtons = 0;	// a bit for each button pressed since Sys_PollJoystickInputEvents()
+#endif
 static joystick_poll_t joystick_polls[42];
 static int numEvents = 0;
 int joyAxis[MAX_JOYSTICKS][6];
 SDL_Joystick* joy = NULL;
 static SDL_Gamepad* gcontroller[MAX_JOYSTICKS] = {NULL}; //GK: Keep the SDL_Controller global in order to free the SDL_Controller when it's get disconnected
-static int registeredControllers = -1;
 int SDL_joystick_has_hat = 0;
 bool buttonStates[MAX_JOYSTICKS][K_LAST_KEY];	// For keeping track of button up/down events
 bool joyMod = false; //GK: Similar to Keyboard keyMods (alt, ctrl e.t.c) keep track if the select key is press and hold and use it for shortcuts with a controller
@@ -156,16 +158,14 @@ static int currentController;
 extern SDL_Window* window;
 
 
-#ifndef ANDROID
-#define	MAX_QUED_EVENTS		256
-#else
-#define	MAX_QUED_EVENTS		512 * 2
-#endif
-#define	MASK_QUED_EVENTS	( MAX_QUED_EVENTS - 1 )
-
-sysEvent_t	eventQue[MAX_QUED_EVENTS];
-int			eventHead = 0;
-int			eventTail = 0;
+// The events for idEventLoop. SDL_Poll() reads SDL's into here, and into kbd_polls and mouse_polls for usercmdGen. While a
+// level loads, a video plays or the game waits for something SDL_Poll() goes on and nobody takes them: so the lists grow,
+// and motion adds up in place (a finger, the gyroscope and the sticks send hundreds a second). They were arrays that threw
+// the oldest away when full, releases too.
+// There is no SE_NONE at the end of what one SDL_Poll() read: idEventLoop stopped at it, and every SDL_Poll() whose events
+// were not taken left all the input one more frame late, for good.
+static idList<sysEvent_t> eventQue;
+static int eventQueRead = 0;	// the next one to take
 
 #include "sdl2_scancode_mappings.h"
 #include <map>
@@ -195,42 +195,6 @@ static SDL_Scancode KeyNumToSDLScanCode( int keyNum )
 	return SDL_SCANCODE_UNKNOWN;
 }
 
-// both strings are expected to have at most SDL_TEXTINPUTEVENT_TEXT_SIZE chars/ints (including terminating null)
-static void ConvertUTF8toUTF32( const char* utf8str, int32* utf32buf )
-{
-	static SDL_iconv_t cd = SDL_iconv_t( -1 );
-	
-	if( cd == SDL_iconv_t( -1 ) )
-	{
-		const char* toFormat = "UTF-32LE"; // TODO: what does d3bfg expect on big endian machines?
-		cd = SDL_iconv_open( toFormat, "UTF-8" );
-		if( cd == SDL_iconv_t( -1 ) )
-		{
-			common->Warning( "Couldn't initialize SDL_iconv for UTF-8 to UTF-32!" ); // TODO: or error?
-			return;
-		}
-	}
-	
-	size_t len = strlen( utf8str );
-	
-	size_t inbytesleft = len;
-	size_t outbytesleft = 4 * len; // *4 because utf-32 needs 4x as much space as utf-8
-	char* outbuf = ( char* )utf32buf;
-	size_t n = SDL_iconv( cd, &utf8str, &inbytesleft, &outbuf, &outbytesleft );
-	
-	if( n == size_t( -1 ) ) // some error occured during iconv
-	{
-		common->Warning( "Converting UTF-8 string \"%s\" from SDL_TEXTINPUT to UTF-32 failed!", utf8str );
-		
-		// clear utf32-buffer, just to be sure there's no garbage..
-		memset( utf32buf, 0, len * sizeof( int32 ) );
-	}
-	
-	// reset cd so it can be used again
-	SDL_iconv( cd, NULL, &inbytesleft, NULL, &outbytesleft );
-	
-}
-
 static void PushConsoleEvent( const char* s )
 {
 	char* b;
@@ -241,7 +205,7 @@ static void PushConsoleEvent( const char* s )
 	strcpy( b, s );
 	
 	SDL_Event event;
-	
+	SDL_zero( event );
 	event.type = SDL_EVENT_USER;
 	event.user.code = SE_CONSOLE;
 	event.user.data1 = ( void* )len;
@@ -260,6 +224,7 @@ Sys_InitInput
 void Sys_InitInput()
 {
 	
+	eventQue.SetGranularity( 256 );
 	kbd_polls.SetGranularity( 256 );
 	mouse_polls.SetGranularity( 256 );
 	
@@ -267,8 +232,8 @@ void Sys_InitInput()
 		memset( &buttonStates[i], 0, sizeof( buttonStates[i] ) );
 		memset( &joyAxis[i], 0, sizeof( joyAxis[i] ) );
 	}
-	memset( &current, 0, sizeof(joyState) );
-	memset( &old, 0, sizeof(joyState) );
+	memset( &current, 0, sizeof(current) );
+	memset( &old, 0, sizeof(old) );
 	memset( &joystick_polls, 0, sizeof(joystick_polls) );
 	
 	in_keyboard.SetModified();
@@ -304,7 +269,6 @@ void Sys_ShutdownInput()
 	kbd_polls.Clear();
 	mouse_polls.Clear();
 	reverseControllerMap.clear();
-	registeredControllers = -1;
 	for (int i = 0; i < MAX_JOYSTICKS; i++) {
 		memset( &buttonStates[i], 0, sizeof( buttonStates[i] ) );
 		memset( &joyAxis[i], 0, sizeof( joyAxis[i] ) );
@@ -313,8 +277,8 @@ void Sys_ShutdownInput()
 			gcontroller[i] = NULL;
 		}
 	}
-	memset( &current, 0, sizeof(joyState) );
-	memset( &old, 0, sizeof(joyState) );
+	memset( &current, 0, sizeof(current) );
+	memset( &old, 0, sizeof(old) );
 	memset( &joystick_polls, 0, sizeof(joystick_polls) );
 }
 
@@ -421,6 +385,40 @@ void Sys_GrabMouseCursor( bool grabIt )
 	}
 }
 
+// Adds a gamepad to the state: a button is held if it is on any of them, and of the sticks the one pushed the furthest
+// counts (whole: an axis from each would make up a direction nobody pushed)
+static void ReadGamepadStick( SDL_Gamepad* gamepad, SDL_GamepadAxis axisX, SDL_GamepadAxis axisY, int& x, int& y )
+{
+	const int newX = SDL_GetGamepadAxis( gamepad, axisX );
+	const int newY = SDL_GetGamepadAxis( gamepad, axisY );
+	if( Square( float( newX ) ) + Square( float( newY ) ) > Square( float( x ) ) + Square( float( y ) ) )
+	{
+		x = newX;
+		y = newY;
+	}
+}
+
+static void ReadGamepad( SDL_Gamepad* gamepad, joyState& state )
+{
+	if( gamepad == nullptr )
+	{
+		return;
+	}
+	for( int button = 0; button < NUM_GAMEPAD_BUTTONS; button++ )
+	{
+		state.buttons[button] |= SDL_GetGamepadButton( gamepad, SDL_GamepadButton( button ) ) ? 1 : 0;
+	}
+	ReadGamepadStick( gamepad, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, state.LXThumb, state.LYThumb );
+	ReadGamepadStick( gamepad, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, state.RXThumb, state.RYThumb );
+	state.LTrigger = Max( state.LTrigger, int( SDL_GetGamepadAxis( gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER ) ) );
+	state.RTrigger = Max( state.RTrigger, int( SDL_GetGamepadAxis( gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ) ) );
+}
+
+static bool IsMotionEvent( sysEventType_t type )
+{
+	return type == SE_MOUSE || type == SE_MOUSE_ABSOLUTE || type == SE_JOYSTICK;
+}
+
 /*
 ================
 Sys_QueEvent
@@ -430,25 +428,63 @@ be freed by the game later.
 ================
 */
 void Sys_QueEvent( sysEventType_t type, int value, int value2, int ptrLength, void *ptr, int inputDeviceNum ) {
-	sysEvent_t * ev = &eventQue[ eventHead & MASK_QUED_EVENTS ];
-
-	if ( eventHead - eventTail >= MAX_QUED_EVENTS ) {
-		common->Printf("Sys_QueEvent: overflow\n");
-		// we are discarding an event, but don't leak memory
-		if ( ev->evPtr ) {
-			Mem_Free( ev->evPtr );
+	if( IsMotionEvent( type ) )
+	{
+		// all the motion since the last key, button or character is one event
+		for( int i = eventQue.Num() - 1; i >= eventQueRead && IsMotionEvent( eventQue[i].evType ); i-- )
+		{
+			sysEvent_t& last = eventQue[i];
+			if( last.evType != type )
+			{
+				if( last.evType == SE_JOYSTICK || type == SE_JOYSTICK )
+				{
+					continue;
+				}
+				break;	// the cursor set and the cursor moved: their order counts
+			}
+			if( type == SE_MOUSE )
+			{
+				last.evValue += value;
+				last.evValue2 += value2;
+				return;
+			}
+			if( type == SE_MOUSE_ABSOLUTE )
+			{
+				last.evValue = value;
+				last.evValue2 = value2;
+				return;
+			}
+			if( last.evValue == value && last.inputDevice == inputDeviceNum )	// this axis of this gamepad
+			{
+				last.evValue2 = value2;
+				return;
+			}
 		}
-		eventTail++;
 	}
 
-	eventHead++;
+	sysEvent_t ev = { };
+	ev.evType = type;
+	ev.evValue = value;
+	ev.evValue2 = value2;
+	ev.evPtrLength = ptrLength;
+	ev.evPtr = ptr;
+	ev.inputDevice = inputDeviceNum;
+	eventQue.Append( ev );
+}
 
-	ev->evType = type;
-	ev->evValue = value;
-	ev->evValue2 = value2;
-	ev->evPtrLength = ptrLength;
-	ev->evPtr = ptr;
-	ev->inputDevice = inputDeviceNum;
+// The motion since the last button is one: usercmdGen takes MAX_MOUSE_EVENTS a frame
+static void AddMouseMotion( int action, float motion )
+{
+	const int value = SDL_lroundf( motion * MOUSE_DELTA_UNITS );
+	for( int i = mouse_polls.Num() - 1; i >= 0 && ( mouse_polls[i].action == M_DELTAX || mouse_polls[i].action == M_DELTAY ); i-- )
+	{
+		if( mouse_polls[i].action == action )
+		{
+			mouse_polls[i].value += value;
+			return;
+		}
+	}
+	mouse_polls.Append( mouse_poll_t( action, value ) );
 }
 
 int SDL_DisplayIDToIndex(SDL_DisplayID displayId) {
@@ -466,13 +502,19 @@ int SDL_DisplayIDToIndex(SDL_DisplayID displayId) {
 	return displayId;
 }
 
-// utf-32 version of the textinput event
-static int32 uniStr[512] = {0};
-static size_t uniStrPos = 0;
 // DG: fake a "mousewheel not pressed anymore" event for SDL2
 // so scrolling in menus stops after one step
 static int mwheelRel = 0;
 static int32 uniChar = 0;
+
+static void ReleaseMouseWheel()
+{
+	if( mwheelRel )
+	{
+		Sys_QueEvent( SE_KEY, mwheelRel, 0, 0, NULL, 0 );
+		mwheelRel = 0;
+	}
+}
 
 // void PushJoyButton( int key, bool value )
 // {
@@ -542,24 +584,9 @@ void SDL_Poll()
 	sys_jEvents joyEvent;
 #endif
 	
-	// when this is returned, it's assumed that there are no more events!
-	static const sysEvent_t no_more_events = { SE_NONE, 0, 0, 0, NULL };
-	
 	// WM0110: previous state of joystick hat
 	static int previous_hat_state = SDL_HAT_CENTERED;
 
-	if( uniStr[0] != 0 )
-	{
-		Sys_QueEvent(SE_CHAR, uniStr[uniStrPos], 1, 0, NULL, 0);
-		
-		++uniStrPos;
-		
-		if( uniStrPos >= sizeof( uniStr ) / sizeof( uniStr[0] ) || !uniStr[uniStrPos] )
-		{
-			memset( uniStr, 0, sizeof( uniStr ) );
-			uniStrPos = 0;
-		}
-	}
 	if( uniChar )
 	{
 		Sys_QueEvent(SE_CHAR, uniChar, 1, 0, NULL, 0);
@@ -567,11 +594,7 @@ void SDL_Poll()
 		uniChar = 0;
 	}
 
-	if( mwheelRel )
-	{
-		Sys_QueEvent(SE_KEY, mwheelRel, 0, 0, NULL, 0);
-		mwheelRel = 0;
-	}
+	ReleaseMouseWheel();
 
 	if (console->Active()) {
 		if (!SDL_TextInputActive(window)) {
@@ -622,6 +645,9 @@ void SDL_Poll()
 				int w = ev.window.data1;
 				int h = ev.window.data2;
 #ifdef ANDROID
+				if (w == glConfig.nativeScreenWidth && h == glConfig.nativeScreenHeight) {
+					break; // the size the window was made with: nothing to restart for
+				}
 				r_windowWidth.SetInteger(w);
 				r_windowHeight.SetInteger(h);
 
@@ -661,7 +687,6 @@ void SDL_Poll()
 			}
 			case SDL_EVENT_QUIT:
 				PushConsoleEvent("quit");
-				Sys_QueEvent(no_more_events.evType, no_more_events.evValue, no_more_events.evValue2, no_more_events.evPtrLength, no_more_events.evPtr, 0); // don't handle next event, just quit.
 				break;
 			/*
 			* =====================================
@@ -727,7 +752,7 @@ void SDL_Poll()
 					if (key == 0)
 					{
 						// SDL2 has no ev.key.keysym.unicode anymore.. but the scancode should work well enough for console
-						if (ev.type == SDL_EVENT_KEY_DOWN) // FIXME: don't complain if this was an ASCII char and the console is open?
+						if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) // FIXME: don't complain if this was an ASCII char and the console is open?
 							common->Warning("unmapped SDL key %d scancode %d", ev.key.key, ev.key.scancode);
 
 						break; // just handle next event
@@ -736,28 +761,21 @@ void SDL_Poll()
 
 				kbd_polls.Append(kbd_poll_t(key, ev.key.down == true));
 
-				if (key == K_BACKSPACE && ev.key.down == true)
-					uniChar = key;
-
 				Sys_QueEvent(SE_KEY, key, (ev.key.down == true ? 1 : 0), 0, NULL, 0);
+
+				if (key == K_BACKSPACE && ev.key.down == true)
+					Sys_QueEvent(SE_CHAR, key, 1, 0, NULL, 0);
 				break;
 			}
 			case SDL_EVENT_TEXT_INPUT: {
-				if (ev.text.text[0] != '\0')
+				// all of it at once: a keyboard's word was kept in an array of 512, a character a frame, and the next one
+				// wrote over the rest
+				const char* text = ev.text.text;
+				while (const Uint32 c = SDL_StepUTF8(&text, NULL))
 				{
-					// fill uniStr array for SE_CHAR events
-					ConvertUTF8toUTF32(ev.text.text, uniStr);
-
-					// return an event with the first/only char
-					Sys_QueEvent(SE_CHAR, uniStr[0], 1, 0, NULL, 0);
-
-					uniStrPos = 1;
-
-					if (uniStr[1] == 0)
+					if (c != SDL_INVALID_UNICODE_CODEPOINT)
 					{
-						// it's just this one character, clear uniStr
-						uniStr[0] = 0;
-						uniStrPos = 0;
+						Sys_QueEvent(SE_CHAR, c, 1, 0, NULL, 0);
 					}
 				}
 				break;
@@ -794,13 +812,16 @@ void SDL_Poll()
 					const int dx = (int)restX, dy = (int)restY;
 					restX -= dx;
 					restY -= dy;
-					Sys_QueEvent(SE_MOUSE, dx, dy, 0, NULL, 0);
+					if (dx != 0 || dy != 0)
+					{
+						Sys_QueEvent(SE_MOUSE, dx, dy, 0, NULL, 0);
+					}
 				}
 #endif
 
 				// (SDL's motion has fractions: in whole pixels a slow finger, or the gyroscope, did not turn the view at all)
-				mouse_polls.Append(mouse_poll_t(M_DELTAX, SDL_lroundf(ev.motion.xrel * MOUSE_DELTA_UNITS)));
-				mouse_polls.Append(mouse_poll_t(M_DELTAY, SDL_lroundf(ev.motion.yrel * MOUSE_DELTA_UNITS)));
+				AddMouseMotion(M_DELTAX, ev.motion.xrel);
+				AddMouseMotion(M_DELTAY, ev.motion.yrel);
 				break;
 			}
 
@@ -810,11 +831,12 @@ void SDL_Poll()
 				}
 				mouse_polls.Append(mouse_poll_t(M_DELTAZ, ev.wheel.integer_y));
 
-				//res.evValue2 = 1; // for "pressed"
-				Sys_QueEvent(SE_KEY, (ev.wheel.y > 0) ? K_MWHEELUP : K_MWHEELDOWN, 1, 0, NULL, 0);
+				// (the step before in the same frame, the other way maybe: it stayed pressed)
+				ReleaseMouseWheel();
 
 				// remember mousewheel direction to issue a "not pressed anymore" event
-				mwheelRel = (ev.wheel.y > 0) ? K_MWHEELUP : K_MWHEELDOWN;
+				mwheelRel = (ev.wheel.integer_y > 0) ? K_MWHEELUP : K_MWHEELDOWN;
+				Sys_QueEvent(SE_KEY, mwheelRel, 1, 0, NULL, 0);
 				break;
 
 			case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -860,8 +882,11 @@ void SDL_Poll()
 			*				Gamepad
 			* =====================================
 			*/
-#ifndef ANDROID // read there as they are, all as one (ReadGamepads)
+#ifndef ANDROID // read there as they are, all as one (Sys_PollJoystickInputEvents)
 			case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+				if (reverseControllerMap.find(ev.gaxis.which) == reverseControllerMap.end()) {
+					break; // not open (any more): [] made it the first one's
+				}
 				joyEvent = (sys_jEvents)(J_AXIS_LEFT_X + ev.gaxis.axis);
 				switch(joyEvent) {
 					case J_AXIS_LEFT_X:
@@ -895,10 +920,12 @@ void SDL_Poll()
 					} else {
 						if ((ev.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP || ev.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) && ev.gbutton.down == true) {
 							int direction = ev.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP ? 1 : -1;
-							int controller = currentController;
-							if (controller > -1) {
-								controller += direction;
-								changeGamePad(controller);
+							// (the next one there is: they leave gaps when they go)
+							for (int controller = currentController + direction; controller >= 0 && controller < MAX_JOYSTICKS; controller += direction) {
+								if (gcontroller[controller] != NULL) {
+									changeGamePad(controller);
+									break;
+								}
 							}
 						}
 					}
@@ -910,7 +937,7 @@ void SDL_Poll()
 					joyMod = false;
 				}
 				// the paddles, the touchpad and the Share button have no place in it: they went over the triggers and the sticks
-				if( ev.gbutton.button < NUM_GAMEPAD_BUTTONS )
+				if( ev.gbutton.button < NUM_GAMEPAD_BUTTONS && reverseControllerMap.find(ev.gbutton.which) != reverseControllerMap.end() )
 				{
 					current[reverseControllerMap[ev.gbutton.which]].buttons[ev.gbutton.button] = (ev.gbutton.down == true ? 1 : 0);
 				}
@@ -935,6 +962,11 @@ void SDL_Poll()
 			case SDL_EVENT_GAMEPAD_REMAPPED:
 			case SDL_EVENT_GAMEPAD_REMOVED:
 				ReconnectGamepads();
+				break;
+			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+				if (ev.gbutton.button < NUM_GAMEPAD_BUTTONS) {
+					tappedButtons |= 1u << ev.gbutton.button;
+				}
 				break;
 			case SDL_EVENT_WILL_ENTER_BACKGROUND:
 				PauseGame();
@@ -963,7 +995,6 @@ void SDL_Poll()
 				break; // just handle next event
 		}
 	}
-	Sys_QueEvent(no_more_events.evType, no_more_events.evValue, no_more_events.evValue2, no_more_events.evPtrLength, no_more_events.evPtr, 0);
 }
 
 /*
@@ -973,18 +1004,44 @@ Sys_GetEvent
 */
 
 sysEvent_t Sys_GetEvent() {
-	sysEvent_t	ev;
+	sysEvent_t	ev = { };	// SE_NONE when there is no more
 
-	// return if we have data
-	if ( eventHead > eventTail ) {
-		eventTail++;
-		return eventQue[ ( eventTail - 1 ) & MASK_QUED_EVENTS ];
+	if( eventQueRead < eventQue.Num() )
+	{
+		ev = eventQue[eventQueRead++];
+		if( eventQueRead == eventQue.Num() )
+		{
+			eventQue.SetNum( 0 );
+			eventQueRead = 0;
+		}
 	}
 
-	// return the empty event 
-	memset( &ev, 0, sizeof( ev ) );
-
 	return ev;
+}
+
+// What Sys_ClearEvents() leaves in SDL's queue. It emptied it whole: a gamepad that came while a level loaded was never
+// opened, and the app could stay paused after its return or keep the size of before
+static bool SDLCALL StaysAtClear( void*, SDL_Event* event )
+{
+	switch( event->type )
+	{
+		case SDL_EVENT_QUIT:
+		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+		case SDL_EVENT_USER:
+		case SDL_EVENT_JOYSTICK_ADDED:
+		case SDL_EVENT_JOYSTICK_REMOVED:
+		case SDL_EVENT_GAMEPAD_ADDED:
+		case SDL_EVENT_GAMEPAD_REMOVED:
+		case SDL_EVENT_GAMEPAD_REMAPPED:
+#ifdef ANDROID
+		case SDL_EVENT_WILL_ENTER_BACKGROUND:
+		case SDL_EVENT_DID_ENTER_FOREGROUND:
+		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+#endif
+			return true;
+		default:
+			return false;
+	}
 }
 
 /*
@@ -994,16 +1051,40 @@ Sys_ClearEvents
 */
 void Sys_ClearEvents()
 {
-	eventHead = eventTail = 0;
-	SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+	SDL_FilterEvents( StaysAtClear, NULL );
+
+	// the console's commands stay, "quit" is one
+	int numLeft = 0;
+	for( int i = eventQueRead; i < eventQue.Num(); i++ )
+	{
+		if( eventQue[i].evType == SE_CONSOLE )
+		{
+			eventQue[numLeft++] = eventQue[i];
+		}
+	}
+	eventQue.SetNum( numLeft );
+	eventQueRead = 0;
+
 	kbd_polls.SetNum(0);
 	mouse_polls.SetNum(0);
 	memset( &joystick_polls, 0, sizeof(joystick_polls) );
-	memset( &current, 0, sizeof(current) );
-	uniStr[0] = 0;
-	uniStrPos = 0;
 	uniChar = 0;
 	mwheelRel = 0;
+
+	for( int i = 0; i < MAX_JOYSTICKS; i++ )
+	{
+#ifndef ANDROID // (read at every poll there)
+		memset( &current[i], 0, sizeof( current[i] ) );
+		ReadGamepad( gcontroller[i], current[i] );
+#endif
+		// the sticks and the triggers are sent again as they are: usercmdGen has forgotten them (idUsercmdGenLocal::Clear), and
+		// one held through a load did nothing until it moved
+		old[i].LTrigger = old[i].RTrigger = 0;
+		old[i].LXThumb = old[i].LYThumb = old[i].RXThumb = old[i].RYThumb = 0;
+	}
+#ifdef ANDROID
+	tappedButtons = 0;
+#endif
 }
 
 
@@ -1093,7 +1174,13 @@ int Sys_PollMouseInputEvents( int mouseEvents[MAX_MOUSE_EVENTS][2] )
 #endif
 	}
 	
-	mouse_polls.SetNum( 0 );
+	// the rest is for the next time: it was thrown away, a button's release with it
+	const int numLeft = mouse_polls.Num() - numEvents;
+	for( int i = 0; i < numLeft; i++ )
+	{
+		mouse_polls[i] = mouse_polls[numEvents + i];
+	}
+	mouse_polls.SetNum( numLeft );
 	return numEvents;
 }
 
@@ -1149,6 +1236,8 @@ void Sys_SetRumble( int device, int low, int hi )
 #ifdef ANDROID
 	// one player with every gamepad there is
 	for (device = 0; device < MAX_JOYSTICKS; device++)
+#else
+	if (device >= 0 && device < MAX_JOYSTICKS)
 #endif
 	if (gcontroller[device] != nullptr) {
 		SDL_RumbleGamepad(gcontroller[device], idMath::ClampInt(0, 65535, low), idMath::ClampInt(0, 65535, hi), 1000);
@@ -1162,6 +1251,8 @@ void Sys_SetRumbleTriggers(int device, int low, int hi)
 
 #ifdef ANDROID
 	for (device = 0; device < MAX_JOYSTICKS; device++)
+#else
+	if (device >= 0 && device < MAX_JOYSTICKS)
 #endif
 	if (gcontroller[device] != nullptr) {
 		if (!SDL_RumbleGamepadTriggers(gcontroller[device], idMath::ClampInt(0, 65535, low), idMath::ClampInt(0, 65535, hi), 1000)) {
@@ -1245,43 +1336,6 @@ void PostInputEvent( int inputDeviceNum, int event, int value, int range = 16384
 	numEvents++;
 }
 
-#ifdef ANDROID
-// Every gamepad as one: a button is held if it is on any of them, and of the sticks the one pushed the furthest counts
-// (whole: an axis from each would make up a direction nobody pushed). Read as they are now and not from the events:
-// nothing stays held when a gamepad goes, or when another one comes.
-static void ReadGamepadStick( SDL_Gamepad* gamepad, SDL_GamepadAxis axisX, SDL_GamepadAxis axisY, int& x, int& y )
-{
-	const int newX = SDL_GetGamepadAxis( gamepad, axisX );
-	const int newY = SDL_GetGamepadAxis( gamepad, axisY );
-	if( Square( float( newX ) ) + Square( float( newY ) ) > Square( float( x ) ) + Square( float( y ) ) )
-	{
-		x = newX;
-		y = newY;
-	}
-}
-
-static void ReadGamepads( joyState& state )
-{
-	memset( &state, 0, sizeof( state ) );
-	for( int i = 0; i < MAX_JOYSTICKS; i++ )
-	{
-		SDL_Gamepad* gamepad = gcontroller[i];
-		if( gamepad == nullptr )
-		{
-			continue;
-		}
-		for( int button = 0; button < NUM_GAMEPAD_BUTTONS; button++ )
-		{
-			state.buttons[button] |= SDL_GetGamepadButton( gamepad, SDL_GamepadButton( button ) ) ? 1 : 0;
-		}
-		ReadGamepadStick( gamepad, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, state.LXThumb, state.LYThumb );
-		ReadGamepadStick( gamepad, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, state.RXThumb, state.RYThumb );
-		state.LTrigger = Max( state.LTrigger, int( SDL_GetGamepadAxis( gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER ) ) );
-		state.RTrigger = Max( state.RTrigger, int( SDL_GetGamepadAxis( gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ) ) );
-	}
-}
-#endif
-
 int Sys_PollJoystickInputEvents( int deviceNum )
 {
 	numEvents = 0;
@@ -1293,7 +1347,18 @@ int Sys_PollJoystickInputEvents( int deviceNum )
 	// the first device is all the gamepads, the others stay at rest
 	if( deviceNum == 0 )
 	{
-		ReadGamepads( current[0] );
+		// Every gamepad as one, as they are now and not from the events: nothing stays held when one goes, or another comes
+		memset( &current[0], 0, sizeof( current[0] ) );
+		for( int i = 0; i < MAX_JOYSTICKS; i++ )
+		{
+			ReadGamepad( gcontroller[i], current[0] );
+		}
+		// a button pressed and let go since the last time is held for this one
+		for( int i = 0; i < NUM_GAMEPAD_BUTTONS; i++ )
+		{
+			current[0].buttons[i] |= ( tappedButtons >> i ) & 1;
+		}
+		tappedButtons = 0;
 	}
 #endif
 	int controllerButtonRemap[NUM_GAMEPAD_BUTTONS] =
@@ -1479,7 +1544,7 @@ bool AndroidLifeCycleEventFilter(void*, SDL_Event* event){
 #endif
 
 void changeGamePad(int controller) {
-	if (controller == -1)
+	if (controller < 0 || controller >= MAX_JOYSTICKS)
 		return;
 	SDL_Gamepad* gamepad = gcontroller[controller];
 	if (gamepad == NULL)
@@ -1488,7 +1553,8 @@ void changeGamePad(int controller) {
 	currentController = controller;
 	if (session->GetSignInManager().GetMasterLocalUser() != NULL) {
 		idLocalUserWin* user = dynamic_cast<idLocalUserWin*>(session->GetSignInManager().GetMasterLocalUser());
-		user->SetInputDevice(controller);
+		if (user != NULL)
+			user->SetInputDevice(controller);
 	}
 }
 
@@ -1498,15 +1564,22 @@ void registerGamePad(SDL_GamepadDeviceEvent event) {
 	if (reverseControllerMap.find(event.which) != reverseControllerMap.end()) {
 		return;
 	}
+	//the first free place: a count was past the end with the fifth one, and took a place in use after another had gone
+	int slot = 0;
+	while (slot < MAX_JOYSTICKS && gcontroller[slot] != NULL) {
+		slot++;
+	}
+	if (slot == MAX_JOYSTICKS) {
+		return;
+	}
 	controller = SDL_OpenGamepad( event.which );
 	if( controller )
 	{
-		registeredControllers++;
-		reverseControllerMap.insert(std::make_pair(event.which, registeredControllers));
+		reverseControllerMap.insert(std::make_pair(event.which, slot));
 		idLib::Printf("Controller Connected: %s\n", SDL_GetGamepadName(controller));
-		gcontroller[registeredControllers] = controller;
+		gcontroller[slot] = controller;
 		//GK: Enable controller layout if there is one controller connected
-		changeGamePad(registeredControllers);
+		changeGamePad(slot);
 	} else {
 		idLib::Printf("Error Initializing controller: %s\n", SDL_GetError());
 	}
@@ -1518,11 +1591,15 @@ void removeGamePad(SDL_GamepadDeviceEvent event) {
 	if (reverseControllerMap.find(event.which) == reverseControllerMap.end()) {
 		return;
 	}
-	registeredControllers--;
 	int index = reverseControllerMap[event.which];
 	reverseControllerMap.erase(event.which);
 	idLib::Printf("Controller Disconnected: %s\n", SDL_GetGamepadName(gcontroller[index]));
 	SDL_CloseGamepad(gcontroller[index]);
 	gcontroller[index]=NULL;
-	
+	//nothing of it stays held, and another one takes over
+	memset( &current[index], 0, sizeof( current[index] ) );
+	joyMod = false;
+	for (int i = 0; index == currentController && i < MAX_JOYSTICKS; i++) {
+		changeGamePad(i);
+	}
 }

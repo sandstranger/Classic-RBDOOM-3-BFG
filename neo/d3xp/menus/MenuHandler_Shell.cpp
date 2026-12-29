@@ -35,8 +35,7 @@ If you have questions concerning this license or the applicable additional terms
 static const int PEER_UPDATE_INTERVAL = 500;
 static const int MAX_MENU_OPTIONS = 6;
 
-void checkInput(void* data);
-bool skipIntro;
+static bool skipIntro;	// set by HandleGuiEvent, on the thread that has the events: a thread of its own read them for it
 
 void idMenuHandler_ShellLocal::Update()
 {
@@ -324,6 +323,12 @@ bool idMenuHandler_ShellLocal::HandleGuiEvent( const sysEvent_t* sev )
 	
 	if( showingIntro )
 	{
+		// GK: allow to escape intro by pressing anything
+		if( sev->evType == SE_KEY && sev->evValue2 != 0 &&
+				( sev->evValue == K_ESCAPE || ( sev->evValue >= K_MOUSE1 && sev->evValue <= K_MOUSE8 ) || ( sev->evValue >= K_JOY1 && sev->evValue <= K_JOY16 ) ) )
+		{
+			skipIntro = true;
+		}
 		return true;
 	}
 	
@@ -1455,107 +1460,6 @@ void idMenuHandler_ShellLocal::StartGame( int index )
 	//GK: End
 }
 
-void checkInput( void* data)
-{
-	while (true) {
-		if (skipIntro) {
-			break;
-		}
-		Sys_GenerateEvents();
-
-		// queue system events ready for polling
-		Sys_GetEvent();
-		// GK: allow to escape intro by pressing anything (using the same code that RB used for cinematics)
-		bool escapeEvent = false;
-		int numKeyEvents = Sys_PollKeyboardInputEvents();
-		if (numKeyEvents > 0)
-		{
-			idLib::joystick = false;
-			for (int i = 0; i < numKeyEvents; i++)
-			{
-				int key;
-				bool state;
-
-				if (Sys_ReturnKeyboardInputEvent(i, key, state))
-				{
-					if (key == K_ESCAPE && state == true)
-					{
-						escapeEvent = true;
-					}
-					break;
-				}
-			}
-
-			Sys_EndKeyboardInputEvents();
-		}
-		int	mouseEvents[MAX_MOUSE_EVENTS][2];
-		int numMouseEvents = Sys_PollMouseInputEvents(mouseEvents);
-		if (numMouseEvents > 0)
-		{
-			idLib::joystick = false;
-			for (int i = 0; i < numMouseEvents; i++)
-			{
-				int action = mouseEvents[i][0];
-				switch (action)
-				{
-				case M_ACTION1:
-				case M_ACTION2:
-				case M_ACTION3:
-				case M_ACTION4:
-				case M_ACTION5:
-				case M_ACTION6:
-				case M_ACTION7:
-				case M_ACTION8:
-					escapeEvent = true;
-					break;
-
-				default:	// some other undefined button
-					break;
-				}
-			}
-		}
-
-		int numJoystickEvents = 0;
-		for (int i = 0; i < MAX_INPUT_DEVICES; i++) {
-			numJoystickEvents = Sys_PollJoystickInputEvents(i);
-			if (numJoystickEvents > 0) {
-				break;
-			}
-		}
-		if (numJoystickEvents > 0)
-		{
-			int validevents = 0;
-			for (int i = 0; i < numJoystickEvents; i++)
-			{
-				int action;
-				int value;
-
-				if (Sys_ReturnJoystickInputEvent(i, action, value))
-				{
-					if (action >= J_ACTION1 && action <= J_ACTION_MAX)
-					{
-						if (value != 0)
-						{
-							validevents++;
-							escapeEvent = true;
-							break;
-						}
-					}
-				}
-			}
-			if (validevents > 0) {
-				idLib::joystick = true;
-			}
-			Sys_EndJoystickInputEvents();
-		}
-		skipIntro = escapeEvent;
-		if (skipIntro) {
-			break;
-		}
-		Sys_ThreadSleep(1);
-	}
-}
-
 static const int NUM_DOOM_INTRO_LINES = 7;
 /*
 ========================
@@ -1566,7 +1470,6 @@ void idMenuHandler_ShellLocal::ShowDoomIntro()
 {
 	skipIntro = false;
 	Sys_ClearEvents();
-	Sys_CreateThread((xthread_t)checkInput, NULL, THREAD_HIGHEST, "skip Input", CORE_ANY);
 
 	StopSound();
 	
@@ -1678,8 +1581,11 @@ void idMenuHandler_ShellLocal::ShowDoomIntro()
 										thisObject->GetSprite()->SetVisible( false );
 										if( nextIndex >= NUM_DOOM_INTRO_LINES )
 										{
-											skipIntro = true;
-											shell->StartGame( 0 );
+											if( !hasEscaped )
+											{
+												hasEscaped = true;
+												shell->StartGame( 0 );
+											}
 										}
 									}
 								}
@@ -1771,7 +1677,6 @@ void idMenuHandler_ShellLocal::ShowROEIntro()
 {
 	skipIntro = false;
 	Sys_ClearEvents();
-	Sys_CreateThread((xthread_t)checkInput, NULL, THREAD_HIGHEST, "skip Input", CORE_ANY);
 
 	StopSound();
 	
@@ -1915,8 +1820,11 @@ void idMenuHandler_ShellLocal::ShowROEIntro()
 														}
 														else
 														{
-															skipIntro = true;
-															shell->StartGame( 1 );
+															if( !hasEscaped )
+															{
+																hasEscaped = true;
+																shell->StartGame( 1 );
+															}
 															return idSWFScriptVar();
 														}
 													}
@@ -1972,7 +1880,6 @@ void idMenuHandler_ShellLocal::ShowLEIntro()
 {
 	skipIntro = false;
 	Sys_ClearEvents();
-	Sys_CreateThread((xthread_t)checkInput, NULL, THREAD_HIGHEST, "skip Input", CORE_ANY);
 
 	StopSound();
 	
@@ -2059,8 +1966,11 @@ void idMenuHandler_ShellLocal::ShowLEIntro()
 								if( alpha <= 0.0f )
 								{
 									thisObject->GetSprite()->SetVisible( false );
-									skipIntro = true;
-									shell->StartGame( 2 );
+									if( !hasEscaped )
+									{
+										hasEscaped = true;
+										shell->StartGame( 2 );
+									}
 									return idSWFScriptVar();
 								}
 								thisObject->GetSprite()->SetAlpha( alpha );

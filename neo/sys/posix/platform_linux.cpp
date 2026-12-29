@@ -40,7 +40,9 @@ If you have questions concerning this license or the applicable additional terms
 #include <dlfcn.h>
 // DG: needed for Sys_ReLaunch()
 #include <dirent.h>
+#ifdef HAS_STDEXP
 #include <execinfo.h>
+#endif
 #ifndef ANDROID
 static const char** cmdargv = NULL;
 #else
@@ -705,7 +707,7 @@ idStr exec(const char* cmd) {
 }
 
 void Sys_GetCallStack(char* Dest) {
-#ifndef ANDROID
+#ifdef HAS_STDEXP
 	char callStack[5000];
 	sprintf(callStack, "Called: ");
 	std::stacktrace stacktrace = std::stacktrace::current();

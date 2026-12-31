@@ -1702,11 +1702,20 @@ bool idEntity::UpdateRenderEntity( renderEntity_s* _renderEntity, const renderVi
 	idAnimator* animator = GetAnimator();
 	if( animator != NULL )
 	{
-		SetTimeState ts( timeGroup );
-		int currentTime = gameLocal->time;
+		// The clock of the time group, asked for and not switched to. This is the renderer's model callback: its
+		// jobs run it for several entities at once (R_AddSingleModel) and it "may not change the game state
+		// whatsoever". A SetTimeState here switched gameLocal's time to the entity's group and back from every
+		// job's thread (ThreadSanitizer: idGameLocal::SelectTimeGroup against itself and against the readers of
+		// gameLocal's time). The animator takes its time as an argument, gameLocal's it reads for g_debugAnim only.
+		int currentTime;
 		if( _renderEntity != NULL )
 		{
 			currentTime = gameLocal->GetTimeGroupTime( _renderEntity->timeGroup );
+		}
+		else
+		{
+			// (as SetTimeState gave it: the entity's group, and no groups at all in multiplayer)
+			currentTime = common->IsMultiplayer() ? gameLocal->time : gameLocal->GetTimeGroupTime( timeGroup );
 		}
 		return animator->CreateFrame( currentTime, false );
 	}

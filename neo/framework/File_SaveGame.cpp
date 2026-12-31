@@ -516,7 +516,11 @@ bool idFile_SaveGamePipelined::NextWriteBlock( blockForIO_t* block )
 		return false;
 	}
 	
+#if defined( __GNUC__ )
+	__atomic_fetch_add( &compressedLength, bytesIO, __ATOMIC_RELAXED );	// (Length() asks from another thread)
+#else
 	compressedLength += bytesIO;
+#endif
 	
 	block->data = dataIO;
 	block->bytes = bytesIO;
@@ -541,7 +545,11 @@ void idFile_SaveGamePipelined::WriteBlock()
 {
 	assert( nativeFile != NULL );
 	
+#if defined( __GNUC__ )
+	__atomic_fetch_add( &compressedLength, bytesIO, __ATOMIC_RELAXED );	// (Length() asks from another thread)
+#else
 	compressedLength += bytesIO;
+#endif
 	
 	nativeFile->Write( dataIO, bytesIO );
 	

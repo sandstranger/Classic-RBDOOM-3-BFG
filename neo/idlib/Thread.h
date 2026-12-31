@@ -167,15 +167,25 @@ public:
 	}
 	
 	// returns the current value of the integer
+	// (an atomic load and store where the compiler has them: the job lists wait in a loop on a value the workers
+	// change with the interlocked functions, and a plain read there is a data race)
 	int					GetValue() const
 	{
+#if defined( __GNUC__ )
+		return ( int )__atomic_load_n( &value, __ATOMIC_SEQ_CST );
+#else
 		return value;
+#endif
 	}
 	
-	// sets a new value, Note: this operation is not atomic
+	// sets a new value
 	void				SetValue( int v )
 	{
+#if defined( __GNUC__ )
+		__atomic_store_n( &value, ( interlockedInt_t )v, __ATOMIC_SEQ_CST );
+#else
 		value = ( interlockedInt_t )v;
+#endif
 	}
 	
 private:
@@ -210,7 +220,11 @@ public:
 	// returns the current value of the pointer
 	T* 		Get() const
 	{
+#if defined( __GNUC__ )
+		return __atomic_load_n( &ptr, __ATOMIC_SEQ_CST );
+#else
 		return ptr;
+#endif
 	}
 	
 private:

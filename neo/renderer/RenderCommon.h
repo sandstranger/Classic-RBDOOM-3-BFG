@@ -1139,6 +1139,16 @@ extern idCVar r_useShadowDepthBounds;		// use depth bounds test on individual sh
 // RB begin
 extern idCVar r_useShadowMapping;			// use shadow mapping instead of stencil shadows
 extern idCVar r_shadowMapDepth16;			// 16 bit shadow map depth on GLES
+// A statistics counter of tr.pc that the front end's jobs add to, several threads at once
+ID_INLINE void R_PcAdd( int& counter, const int n )
+{
+#if defined( __GNUC__ )
+	__atomic_fetch_add( &counter, n, __ATOMIC_RELAXED );
+#else
+	counter += n;
+#endif
+}
+
 extern idCVar r_shadowLodDistance;		// no shadow farther than this from the eye, 0 (default) = off
 extern idCVar r_shadowLodDynamicDistance;	// the same for the shadows of animated models alone
 extern idCVar r_shadowedLightBudget;		// shadow casting light budget of a view, 0 (default) = no limit

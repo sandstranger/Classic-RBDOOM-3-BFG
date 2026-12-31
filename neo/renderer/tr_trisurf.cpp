@@ -1716,7 +1716,7 @@ void R_DeriveTangents( srfTriangles_t* tri )
 		return;
 	}
 	
-	tr.pc.c_tangentIndexes += tri->numIndexes;
+	R_PcAdd( tr.pc.c_tangentIndexes, tri->numIndexes );
 	
 	if( tri->dominantTris != NULL )
 	{

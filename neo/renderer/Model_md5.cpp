@@ -483,13 +483,37 @@ void TransformVertsAndTangents( idDrawVert* targetVerts, const int numVerts, con
 idMD5Mesh::UpdateSurface
 ====================
 */
+/*
+====================
+idMD5Mesh::surfaceNum is the model's, not an entity's: every entity that shows the model writes it when it is
+instantiated (the front end's jobs do that for several entities at once) and the game reads it in NearestJoint.
+Read and written as an atomic.
+====================
+*/
+static ID_INLINE void MD5_SetSurfaceNum( int& surfaceNum, const int n )
+{
+#if defined( __GNUC__ )
+	__atomic_store_n( &surfaceNum, n, __ATOMIC_RELAXED );
+#else
+	surfaceNum = n;
+#endif
+}
+static ID_INLINE int MD5_GetSurfaceNum( const int& surfaceNum )
+{
+#if defined( __GNUC__ )
+	return __atomic_load_n( &surfaceNum, __ATOMIC_RELAXED );
+#else
+	return surfaceNum;
+#endif
+}
+
 void idMD5Mesh::UpdateSurface( const struct renderEntity_s* ent, const idJointMat* entJoints,
 							   const idJointMat* entJointsInverted, modelSurface_t* surf )
 {
 
-	tr.pc.c_deformedSurfaces++;
-	tr.pc.c_deformedVerts += deformInfo->numOutputVerts;
-	tr.pc.c_deformedIndexes += deformInfo->numIndexes;
+	R_PcAdd( tr.pc.c_deformedSurfaces, 1 );
+	R_PcAdd( tr.pc.c_deformedVerts, deformInfo->numOutputVerts );
+	R_PcAdd( tr.pc.c_deformedIndexes, deformInfo->numIndexes );
 	
 	surf->shader = shader;
 	
@@ -1355,7 +1379,7 @@ idRenderModel* idRenderModelMD5::InstantiateDynamicModel( const struct renderEnt
 		return NULL;
 	}
 	
-	tr.pc.c_generateMd5++;
+	R_PcAdd( tr.pc.c_generateMd5, 1 );
 	
 	idRenderModelStatic* staticModel;
 	if( cachedModel != NULL )
@@ -1415,7 +1439,7 @@ idRenderModel* idRenderModelMD5::InstantiateDynamicModel( const struct renderEnt
 		if( !shader || ( !shader->IsDrawn() && !shader->SurfaceCastsShadow() ) )
 		{
 			staticModel->DeleteSurfaceWithId( i );
-			mesh->surfaceNum = -1;
+			MD5_SetSurfaceNum( mesh->surfaceNum, -1 );
 			continue;
 		}
 		
@@ -1424,12 +1448,12 @@ idRenderModel* idRenderModelMD5::InstantiateDynamicModel( const struct renderEnt
 		int surfaceNum = 0;
 		if( staticModel->FindSurfaceWithId( i, surfaceNum ) )
 		{
-			mesh->surfaceNum = surfaceNum;
+			MD5_SetSurfaceNum( mesh->surfaceNum, surfaceNum );
 			surf = &staticModel->surfaces[surfaceNum];
 		}
 		else
 		{
-			mesh->surfaceNum = staticModel->NumSurfaces();
+			MD5_SetSurfaceNum( mesh->surfaceNum, staticModel->NumSurfaces() );
 			surf = &staticModel->surfaces.Alloc();
 			surf->geometry = NULL;
 			surf->shader = NULL;
@@ -1556,7 +1580,7 @@ int idRenderModelMD5::NearestJoint( int surfaceNum, int a, int b, int c ) const
 	const idMD5Mesh* mesh = meshes.Ptr();
 	for( int i = 0; i < meshes.Num(); i++, mesh++ )
 	{
-		if( mesh->surfaceNum == surfaceNum )
+		if( MD5_GetSurfaceNum( mesh->surfaceNum ) == surfaceNum )
 		{
 			return mesh->NearestJoint( a, b, c );
 		}

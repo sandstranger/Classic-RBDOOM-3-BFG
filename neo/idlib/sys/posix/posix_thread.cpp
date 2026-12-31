@@ -472,7 +472,11 @@ void Sys_MutexCreate( mutexHandle_t& handle )
 	pthread_mutexattr_t attr;
 	
 	pthread_mutexattr_init( &attr );
-	pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_ERRORCHECK );
+	// Recursive, as the critical section it stands for on Windows: the engine locks a mutex it already holds
+	// (idDeclManagerLocal::FindType parses a declaration that looks up another). It was PTHREAD_MUTEX_ERRORCHECK:
+	// the second lock failed with EDEADLK, Sys_MutexLock said "locked" all the same, and the inner unlock gave the
+	// mutex away while the outer holder still worked under it (ThreadSanitizer: unlock of an unlocked mutex).
+	pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
 	pthread_mutex_init( &handle, &attr );
 	
 	pthread_mutexattr_destroy( &attr );

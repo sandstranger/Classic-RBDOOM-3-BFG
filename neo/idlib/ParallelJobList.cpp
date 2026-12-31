@@ -144,6 +144,16 @@ static idCVar jobs_longJobMicroSec( "jobs_longJobMicroSec", "10000", CVAR_INTEGE
 
 const static int		MAX_THREADS	= 32;
 
+// What a job thread and the thread that submits share without a lock: read and written as atomics, so the
+// reader sees everything written before the store (on ARM a plain store may be seen before the ones made ahead of it)
+#if defined( __GNUC__ )
+#define JL_LOAD( v )		__atomic_load_n( &( v ), __ATOMIC_ACQUIRE )
+#define JL_STORE( v, x )	__atomic_store_n( &( v ), ( x ), __ATOMIC_RELEASE )
+#else
+#define JL_LOAD( v )		( v )
+#define JL_STORE( v, x )	( ( v ) = ( x ) )
+#endif
+
 struct threadJobListState_t
 {
 	threadJobListState_t() :
@@ -459,13 +469,14 @@ void idParallelJobList_Threads::Submit( idParallelJobList_Threads* waitForJobLis
 		return;
 	}
 	
+	// (a job thread that still holds an older version of this list reads it in WaitForOtherJobList)
 	if( waitForJobList != NULL )
 	{
-		waitForGuard = & waitForJobList->doneGuards[waitForJobList->currentDoneGuard];
+		JL_STORE( waitForGuard, & waitForJobList->doneGuards[waitForJobList->currentDoneGuard] );
 	}
 	else
 	{
-		waitForGuard = NULL;
+		JL_STORE( waitForGuard, ( idSysInterlockedInteger* )NULL );
 	}
 	
 	currentDoneGuard = ( currentDoneGuard + 1 ) & ( NUM_DONE_GUARDS - 1 );
@@ -618,9 +629,10 @@ uint64 idParallelJobList_Threads::GetUnitWastedTimeMicroSec( int unit ) const
 }
 
 #ifndef _DEBUG
-volatile float longJobTime;
-volatile jobRun_t longJobFunc;
-volatile void* longJobData;
+// (a thread's own: every worker writes them)
+thread_local volatile float longJobTime;
+thread_local volatile jobRun_t longJobFunc;
+thread_local volatile void* longJobData;
 #endif
 
 /*
@@ -638,10 +650,19 @@ int idParallelJobList_Threads::RunJobsInternal( unsigned int threadNum, threadJo
 	
 	assert( threadNum < MAX_THREADS );
 	
+	// first time any thread is running jobs from this list (several may come here at once: the first one sets it)
+#if defined( __GNUC__ )
+	if( __atomic_load_n( &deferredThreadStats.startTime, __ATOMIC_RELAXED ) == 0 )
+	{
+		uint64 none = 0;
+		__atomic_compare_exchange_n( &deferredThreadStats.startTime, &none, ( uint64 )Sys_Microseconds(), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED );
+	}
+#else
 	if( deferredThreadStats.startTime == 0 )
 	{
-		deferredThreadStats.startTime = Sys_Microseconds();	// first time any thread is running jobs from this list
+		deferredThreadStats.startTime = Sys_Microseconds();
 	}
+#endif
 	
 	int result = RUN_OK;
 	
@@ -793,12 +814,22 @@ int idParallelJobList_Threads::RunJobs( unsigned int threadNum, threadJobListSta
 	
 	numThreadsExecuting.Increment();
 	
+	// An old version of the list: it is done, and the next one may be being set up right now (Submit clears the
+	// statistics), so nothing of the list is touched. With the current version Wait() does not return before the
+	// decrement below.
+	if( state.version != version.GetValue() )
+	{
+		numThreadsExecuting.Decrement();
+		return RUN_DONE;
+	}
+	
 	int result = RunJobsInternal( threadNum, state, singleJob );
 	
-	numThreadsExecuting.Decrement();
-	
+	// before the decrement: Wait() copies the statistics as soon as nobody executes
 	deferredThreadStats.threadTotalTime[threadNum] += Sys_Microseconds() - start;
 	
+	numThreadsExecuting.Decrement();
+
 	return result;
 }
 
@@ -809,9 +840,10 @@ idParallelJobList_Threads::WaitForOtherJobList
 */
 bool idParallelJobList_Threads::WaitForOtherJobList()
 {
-	if( waitForGuard != NULL )
+	idSysInterlockedInteger* guard = JL_LOAD( waitForGuard );
+	if( guard != NULL )
 	{
-		if( waitForGuard->GetValue() > 0 )
+		if( guard->GetValue() > 0 )
 		{
 			return true;
 		}
@@ -1126,14 +1158,16 @@ void idJobThread::AddJobList( idParallelJobList_Threads* jobList )
 	// must lock because multiple threads may try to add new job lists at the same time
 	addJobMutex.Lock();
 	// wait until there is space available because in rare cases multiple versions of the same job lists may still be queued
-	while( lastJobList - firstJobList >= MAX_JOBLISTS )
+	// (firstJobList is the job thread's, lastJobList is written here under the lock and read by the job thread
+	// without it: the slot is filled before the new count is stored, and the thread takes the count first)
+	while( lastJobList - JL_LOAD( firstJobList ) >= MAX_JOBLISTS )
 	{
 		Sys_Yield();
 	}
-	assert( lastJobList - firstJobList < MAX_JOBLISTS );
+	assert( lastJobList - JL_LOAD( firstJobList ) < MAX_JOBLISTS );
 	jobLists[lastJobList & ( MAX_JOBLISTS - 1 )].jobList = jobList;
 	jobLists[lastJobList & ( MAX_JOBLISTS - 1 )].version = jobList->GetVersion();
-	lastJobList++;
+	JL_STORE( lastJobList, lastJobList + 1 );
 	addJobMutex.Unlock();
 }
 
@@ -1152,7 +1186,7 @@ int idJobThread::Run()
 	{
 	
 		// fetch any new job lists and add them to the local list
-		if( numJobLists < MAX_JOBLISTS && firstJobList < lastJobList )
+		if( numJobLists < MAX_JOBLISTS && firstJobList < JL_LOAD( lastJobList ) )
 		{
 			threadJobListState[numJobLists].jobList = jobLists[firstJobList & ( MAX_JOBLISTS - 1 )].jobList;
 			threadJobListState[numJobLists].version = jobLists[firstJobList & ( MAX_JOBLISTS - 1 )].version;
@@ -1160,7 +1194,7 @@ int idJobThread::Run()
 			threadJobListState[numJobLists].lastJobIndex = 0;
 			threadJobListState[numJobLists].nextJobIndex = -1;
 			numJobLists++;
-			firstJobList++;
+			JL_STORE( firstJobList, firstJobList + 1 );
 		}
 		if( numJobLists == 0 )
 		{

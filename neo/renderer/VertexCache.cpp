@@ -299,7 +299,12 @@ vertCacheHandle_t idVertexCache::ActuallyAlloc( geoBufferSet_t& vcs, const void*
 			assert( false );
 	}
 	
+	// (a count for r_showVertexCache, from every thread that allocates)
+#if defined( __GNUC__ )
+	__atomic_fetch_add( &vcs.allocations, 1, __ATOMIC_RELAXED );
+#else
 	vcs.allocations++;
+#endif
 	
 	vertCacheHandle_t handle =	( ( uint64 )( currentFrame & VERTCACHE_FRAME_MASK ) << VERTCACHE_FRAME_SHIFT ) |
 								( ( uint64 )( offset & VERTCACHE_OFFSET_MASK ) << VERTCACHE_OFFSET_SHIFT ) |

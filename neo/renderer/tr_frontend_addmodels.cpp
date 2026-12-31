@@ -154,7 +154,7 @@ bool R_IssueEntityDefCallback( idRenderEntityLocal* def )
 	{
 		update = def->parms.callback( &def->parms, NULL );
 	}
-	tr.pc.c_entityDefCallbacks++;
+	R_PcAdd( tr.pc.c_entityDefCallbacks, 1 );
 	
 	if( def->parms.hModel == NULL )
 	{
@@ -1669,7 +1669,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 						vEntity->dynamicShadowVolumes = dynamicShadowParms;
 					}
 					
-					tr.pc.c_createShadowVolumes++;
+					R_PcAdd( tr.pc.c_createShadowVolumes, 1 );
 				}
 			}
 			

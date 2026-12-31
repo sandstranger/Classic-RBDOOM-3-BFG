@@ -8219,6 +8219,23 @@ static void R_AppendForwardTris( idList<forwardTri_t>& tris, const drawSurf_t* s
 
 /*
 ==================
+R_ForwardStaticGeo
+
+The front end's triangles of a view surface when the back end may read them: a static model's (vertexes in the
+static buffer, no joints), which nothing writes or frees while a frame is drawn. NULL for the rest.
+==================
+*/
+static const srfTriangles_t* R_ForwardStaticGeo( const drawSurf_t* viewSurf )
+{
+	if( viewSurf->jointCache != 0 || !vertexCache.CacheIsStatic( viewSurf->ambientCache ) )
+	{
+		return NULL;
+	}
+	return viewSurf->frontEndGeo;
+}
+
+/*
+==================
 R_ForwardPairTriangles
 
 The triangles of a model surface the interaction of a pair draws, as a bit per triangle of the surface (tri): NULL
@@ -8542,18 +8559,23 @@ void idRenderBackend::DrawForwardLightBatches()
 		// them on the CPU and its vertexes in the static buffer). What can't be told stays with the interactions.
 		if( !world )
 		{
-			const srfTriangles_t* tri = group.viewSurf->frontEndGeo;
+			// The front end's triangles are read for a static model alone. An animated one's belong to the front
+			// end, which is already at the next frame while this one is drawn: it writes them again there, and
+			// frees them when the entity or its model goes (ThreadSanitizer: idMD5Mesh::UpdateSurface in a job
+			// against this function). The draw surface carries its own count of indexes.
+			const srfTriangles_t* tri = R_ForwardStaticGeo( group.viewSurf );
+			const int fullIndexes = tri != NULL ? tri->numIndexes : group.viewSurf->numIndexes;
 			bool exact = true;
 			for( int p = group.firstPair; p != -1 && exact; p = pairs[p].next )
 			{
 				const drawSurf_t* pairSurf = pairs[p].surf;
-				if( pairSurf->lightBackFaces || pairSurf->numIndexes >= tri->numIndexes )
+				if( pairSurf->lightBackFaces || pairSurf->numIndexes >= fullIndexes )
 				{
 					continue;
 				}
 				const uint32* bits = NULL;
-				exact = ( tri->indexes != NULL && group.viewSurf->numIndexes == tri->numIndexes && group.viewSurf->jointCache == 0
-						  && vertexCache.CacheIsStatic( group.viewSurf->ambientCache ) && R_ForwardPairTriangles( pairSurf, tri, bitsScratch, bits ) );
+				exact = ( tri != NULL && tri->indexes != NULL && group.viewSurf->numIndexes == tri->numIndexes
+						  && R_ForwardPairTriangles( pairSurf, tri, bitsScratch, bits ) );
 			}
 			if( !exact )
 			{
@@ -8768,16 +8790,18 @@ void idRenderBackend::DrawForwardLightBatches()
 		{
 			continue;
 		}
-		const srfTriangles_t* tri = group.viewSurf->frontEndGeo;
-		const int numTris = tri->numIndexes / 3;
+		// (a static model's triangles alone, as where the groups were taken)
+		const srfTriangles_t* tri = R_ForwardStaticGeo( group.viewSurf );
+		const int fullIndexes = tri != NULL ? tri->numIndexes : group.viewSurf->numIndexes;
+		const int numTris = fullIndexes / 3;
 		const uint32 allSlots = ( 1u << chunk.numSlots ) - 1;
 		bool split = false;
 		for( int s = 0; s < chunk.numSlots && !split; s++ )
 		{
 			const drawSurf_t* pairSurf = pairs[chunk.pairs[s]].surf;
-			split = !( pairSurf->lightBackFaces || pairSurf->numIndexes >= tri->numIndexes );
+			split = !( pairSurf->lightBackFaces || pairSurf->numIndexes >= fullIndexes );
 		}
-		if( !split )
+		if( !split || tri == NULL )
 		{
 			continue;
 		}

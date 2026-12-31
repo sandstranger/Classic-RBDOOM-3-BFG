@@ -161,7 +161,12 @@ public:
 	virtual ID_INT				Length() const
 	{
 		// RB: 64 bit fix, we don't need support for files bigger than 2 GB
+		// (the writer's thread adds to it while idSaveGame::Close asks: atomic where the compiler has it)
+#if defined( __GNUC__ )
+		return (ID_INT) __atomic_load_n( &compressedLength, __ATOMIC_RELAXED );
+#else
 		return (ID_INT) compressedLength;
+#endif
 		// RB end
 	}
 	virtual void			SetLength( size_t len )

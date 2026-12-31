@@ -885,6 +885,7 @@ void idInteraction::CreateStaticInteraction()
 		}
 		
 		surfaceInteraction_t* sint = &surfaces[c];
+		sint->lightTrisBounds.Clear();
 		
 		// generate a set of indexes for the lit surfaces, culling away triangles that are
 		// not at least partially inside the light
@@ -918,6 +919,17 @@ void idInteraction::CreateStaticInteraction()
 				else if( !sint->lightTrisBackFaces && lightTris->indexes != NULL && lightTris->numIndexes < tri->numIndexes )
 				{
 					sint->lightTrisBits = R_LightTrisBits( tri, lightTris->indexes, lightTris->numIndexes );
+				}
+
+				// the bounds of the triangles the light reaches, for the culling of this lighting alone
+				// (R_LightTrianglesHidden): once here, not at every view
+				if( ( ( sint->lightTrisIndexes != NULL && sint->ownsLightTrisIndexes ) || sint->lightTrisBits != NULL ) && tri->verts != NULL )
+				{
+					const triIndex_t* litIndexes = ( sint->lightTrisIndexes != NULL ) ? sint->lightTrisIndexes : lightTris->indexes;
+					for( int li = 0; litIndexes != NULL && li < sint->numLightTrisIndexes; li++ )
+					{
+						sint->lightTrisBounds.AddPoint( tri->verts[ litIndexes[li] ].xyz );
+					}
 				}
 
 				interactionGenerated = true;

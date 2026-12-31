@@ -435,7 +435,7 @@ static bool R_SkipDynamicShadowVolume( const idRenderEntityLocal* entityDef, con
 		return false;
 	}
 	// static geometry with a dynamic interaction: a static shadow for the player, skipped with them
-	if( entityDef->parms.hModel->IsDynamicModel() == DM_STATIC && tri->staticModelWithJoints == NULL )
+	if( !R_ShadowCasterAnimated( entityDef, tri ) )
 	{
 		return r_skipStaticShadows.GetBool();
 	}
@@ -501,7 +501,7 @@ rect cut to the surface's (rect), or hide behind the static world. The surface's
 over a room for a world surface. Its shadow is cast all the same: only the lighting draw is left out.
 ===================
 */
-static bool R_LightTrianglesHidden( const viewEntity_t* vEntity, const idMaterial* shader, const srfTriangles_t* tri, const surfaceInteraction_t* surfInter, const idScreenRect& rect )
+static bool R_LightTrianglesHidden( const viewEntity_t* vEntity, const idMaterial* shader, const srfTriangles_t* tri, const surfaceInteraction_t* surfInter, const idScreenRect& rect, cullCounts_t& counts )
 {
 	if( surfInter == NULL || !vEntity->surfaceCulling || tri->verts == NULL || tri->staticModelWithJoints != NULL || shader->Deform() != DFRM_NONE )
 	{
@@ -525,35 +525,21 @@ static bool R_LightTrianglesHidden( const viewEntity_t* vEntity, const idMateria
 	{
 		return false;	// all of the surface's triangles: its own tests
 	}
-	if( numIndexes <= 0 || numIndexes > FACING_MAX_TRIS * 3 )
+	if( numIndexes <= 0 )
 	{
 		return false;
 	}
-	if( R_FacingCullable( vEntity, shader, tri ) && R_TrianglesFaceAway( vEntity, shader, tri, indexes, numIndexes, triBits ) )
+	if( numIndexes <= FACING_MAX_TRIS * 3 && R_FacingCullable( vEntity, shader, tri ) && R_TrianglesFaceAway( vEntity, shader, tri, indexes, numIndexes, triBits ) )
 	{
-		tr.pc.c_cullInteractionsFacing++;
+		counts.interactionsFacing++;
 		return true;
 	}
-	if( !r_useLightSurfaceCulling.GetBool() )
+	// the bounds of the light's triangles, kept with the interaction when its light tris were made
+	if( !r_useLightSurfaceCulling.GetBool() || surfInter->lightTrisBounds.IsCleared() )
 	{
 		return false;
 	}
-	idBounds bounds;
-	bounds.Clear();
-	for( int i = 0; i + 2 < numIndexes; i += 3 )
-	{
-		if( triBits != NULL && ( triBits[ ( i / 3 ) >> 5 ] & ( 1u << ( ( i / 3 ) & 31 ) ) ) == 0 )
-		{
-			continue;
-		}
-		bounds.AddPoint( tri->verts[ indexes[i + 0] ].xyz );
-		bounds.AddPoint( tri->verts[ indexes[i + 1] ].xyz );
-		bounds.AddPoint( tri->verts[ indexes[i + 2] ].xyz );
-	}
-	if( bounds.IsCleared() )
-	{
-		return false;
-	}
+	const idBounds& bounds = surfInter->lightTrisBounds;
 	if( r_useScreenRectCulling.GetBool() )
 	{
 		idScreenRect litRect;
@@ -567,14 +553,19 @@ static bool R_LightTrianglesHidden( const viewEntity_t* vEntity, const idMateria
 		}
 		if( litRect.IsEmpty() )
 		{
-			tr.pc.c_cullInteractionsHidden++;
+			counts.interactionsHidden++;
 			return true;
 		}
 	}
-	if( occlusionCulling.BoxHidden( vEntity->mvp, bounds ) )
+	if( occlusionCulling.IsActive() )
 	{
-		tr.pc.c_cullInteractionsHidden++;
-		return true;
+		counts.occlusionTests++;
+		if( occlusionCulling.BoxHidden( vEntity->mvp, bounds ) )
+		{
+			counts.interactionsHidden++;
+			counts.interactionsOccluded++;
+			return true;
+		}
 	}
 	return false;
 }
@@ -965,7 +956,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 			if( vEntity->portalVolumeCulling && !R_BoundsInPortalVolumes( vEntity, tri->bounds, surfaceRect ) )
 			{
 				surfaceDirectlyVisible = false;
-				tr.pc.c_cullSurfacesPortal++;
+				vEntity->cull.surfacesPortal++;
 			}
 			if( surfaceDirectlyVisible && !vEntity->surfacesInside && r_useScreenRectCulling.GetBool() )
 			{
@@ -981,13 +972,17 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				if( surfaceRect.IsEmpty() )
 				{
 					surfaceDirectlyVisible = false;
-					tr.pc.c_cullSurfacesRect++;
+					vEntity->cull.surfacesRect++;
 				}
 			}
-			if( surfaceDirectlyVisible && occlusionCulling.BoxHidden( vEntity->mvp, tri->bounds ) )
+			if( surfaceDirectlyVisible && occlusionCulling.IsActive() )
 			{
-				surfaceDirectlyVisible = false;
-				tr.pc.c_cullSurfacesHidden++;
+				vEntity->cull.occlusionTests++;
+				if( occlusionCulling.BoxHidden( vEntity->mvp, tri->bounds ) )
+				{
+					surfaceDirectlyVisible = false;
+					vEntity->cull.surfacesHidden++;
+				}
 			}
 		}
 		// every triangle facing away from the eye (a model of one surface too)
@@ -995,7 +990,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				&& R_TrianglesFaceAway( vEntity, shader, tri, tri->indexes, tri->numIndexes, NULL ) )
 		{
 			surfaceDirectlyVisible = false;
-			tr.pc.c_cullSurfacesFacing++;
+			vEntity->cull.surfacesFacing++;
 		}
 		
 		// RB: added check wether GPU skinning is available at all
@@ -1135,6 +1130,9 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 			idVec3 localLightOrigin;
 			R_GlobalPointToLocal( vEntity->modelMatrix, lightDef->globalLightOrigin, localLightOrigin );
 			
+			// r_shadowLodDistance, r_shadowLodDynamicDistance: too far from the eye for a shadow of its kind in this light
+			const bool shadowLodHidden = R_ShadowLodHidesShadow( vLight, vEntity, entityDef, tri );
+
 			//--------------------------
 			// surface light interactions
 			//--------------------------
@@ -1149,12 +1147,12 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				interactionRect.Intersect( surfaceRect );
 				if( interactionRect.IsEmpty() && addInteractions && surfaceDirectlyVisible && shader->ReceivesLighting() )
 				{
-					tr.pc.c_cullInteractionsRect++;
+					vEntity->cull.interactionsRect++;
 				}
 			}
 			
 			if( addInteractions && surfaceDirectlyVisible && shader->ReceivesLighting() && !interactionRect.IsEmpty()
-					&& !R_LightTrianglesHidden( vEntity, shader, tri, surfInter, interactionRect ) )
+					&& !R_LightTrianglesHidden( vEntity, shader, tri, surfInter, interactionRect, vEntity->cull ) )
 			{
 				// static interactions can commonly find that no triangles from a surface
 				// contact the light, even when the total model does
@@ -1192,7 +1190,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 							// optionally cull the triangles to the light volume
 							// motorsep 11-09-2014; added && shader->SurfaceCastsShadow() per Lordhavoc's recommendation; should skip shadows calculation for surfaces with noShadows material flag
 							// when using shadow volumes
-							if( r_cullDynamicLightTriangles.GetBool() && !R_SkipDynamicShadowVolume( entityDef, tri ) && !r_useShadowMapping.GetBool() && shader->SurfaceCastsShadow() )
+							if( r_cullDynamicLightTriangles.GetBool() && !R_SkipDynamicShadowVolume( entityDef, tri ) && !shadowLodHidden && !r_useShadowMapping.GetBool() && shader->SurfaceCastsShadow() )
 							{
 								vertCacheHandle_t lightIndexCache = vertexCache.AllocIndex( NULL, lightDrawSurf->numIndexes );
 								if( vertexCache.CacheIsCurrent( lightIndexCache ) )
@@ -1390,6 +1388,13 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				continue;
 			}
 			
+			// r_shadowLodDistance, r_shadowLodDynamicDistance: nor if it is too far from the eye for one of its kind
+			if( shadowLodHidden )
+			{
+				vEntity->cull.shadowLodCasters++;
+				continue;
+			}
+
 			// No shadow if it can't reach a visible pixel of the light: the region it can fall into is outside the
 			// light's scissor rect or behind the static world (shadow volumes and shadow maps alike). A shadow volume
 			// is scissored to the part of the light's rect that region projects to (R_ShadowReachRect,
@@ -1404,7 +1409,7 @@ void R_AddSingleModel( viewEntity_t* vEntity )
 				globalCasterBounds.FromTransformedBounds( casterBounds, renderEntity->origin, renderEntity->axis );
 				idBounds shadowBounds;
 				R_ShadowBounds( globalCasterBounds, lightDef->globalLightBounds, lightDef->globalLightOrigin, shadowBounds );
-				if( r_useShadowCasterCulling.GetBool() && R_CullShadowBoundsToView( shadowBounds, vLight ) )
+				if( r_useShadowCasterCulling.GetBool() && R_CullShadowBoundsToView( shadowBounds, vLight, vEntity->cull ) )
 				{
 					continue;
 				}
@@ -1771,6 +1776,42 @@ void R_AddModels()
 		}
 	}
 	
+	//-------------------------------------------------
+	// what the culling left out, counted by each entity's job for itself
+	//-------------------------------------------------
+	{
+		cullCounts_t sum = {};
+		for( const viewEntity_t* vEntity = tr.viewDef->viewEntitys; vEntity != NULL; vEntity = vEntity->next )
+		{
+			const cullCounts_t& c = vEntity->cull;
+			sum.surfacesPortal += c.surfacesPortal;
+			sum.surfacesRect += c.surfacesRect;
+			sum.surfacesHidden += c.surfacesHidden;
+			sum.surfacesFacing += c.surfacesFacing;
+			sum.interactionsRect += c.interactionsRect;
+			sum.interactionsHidden += c.interactionsHidden;
+			sum.interactionsOccluded += c.interactionsOccluded;
+			sum.interactionsFacing += c.interactionsFacing;
+			sum.shadowsRect += c.shadowsRect;
+			sum.shadowsHidden += c.shadowsHidden;
+			sum.occlusionTests += c.occlusionTests;
+			sum.shadowLodCasters += c.shadowLodCasters;
+		}
+		tr.pc.c_shadowLodCasters += sum.shadowLodCasters;
+		tr.pc.c_cullSurfacesPortal += sum.surfacesPortal;
+		tr.pc.c_cullSurfacesRect += sum.surfacesRect;
+		tr.pc.c_cullSurfacesHidden += sum.surfacesHidden;
+		tr.pc.c_cullSurfacesFacing += sum.surfacesFacing;
+		tr.pc.c_cullInteractionsRect += sum.interactionsRect;
+		tr.pc.c_cullInteractionsHidden += sum.interactionsHidden;
+		tr.pc.c_cullInteractionsOccluded += sum.interactionsOccluded;
+		tr.pc.c_cullInteractionsFacing += sum.interactionsFacing;
+		tr.pc.c_cullShadowsRect += sum.shadowsRect;
+		tr.pc.c_cullShadowsHidden += sum.shadowsHidden;
+		tr.pc.c_occlusionTests += sum.occlusionTests;
+		occlusionCulling.NoteHidden( 0, sum.surfacesHidden, sum.interactionsOccluded, 0, sum.shadowsHidden, sum.occlusionTests );
+	}
+
 	//-------------------------------------------------
 	// Kick off jobs to setup static and dynamic shadow volumes.
 	//-------------------------------------------------

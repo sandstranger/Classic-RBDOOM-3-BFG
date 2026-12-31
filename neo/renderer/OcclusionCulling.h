@@ -53,6 +53,7 @@ class idRenderModel;
 class idRenderWorldLocal;
 class idOccluderModel;
 struct viewDef_t;
+struct cullCounts_t;
 
 class idOcclusionCulling
 {
@@ -76,6 +77,28 @@ public:
 
 	bool				IsActive() const;
 
+	// Serial code only, for the view the buffer was drawn for: what the buffer hid (the things drawn without it) and
+	// how many boxes were asked of it.
+	void				NoteHidden( int entities, int surfaces, int interactions, int lights, int shadows, int tests );
+
+	// R_RenderView, when the view is built: was the buffer worth the processor's time. With r_useOcclusionCulling 1 it
+	// is not drawn for the next views after a few that were not, but for one in OCC_SLEEP_VIEWS to ask again.
+	void				EndView( const viewDef_t* viewDef );
+
+	// the last view with a buffer: what it took (microseconds, the tests included), the draws it saved by estimate
+	int					LastCostMicroSec() const
+	{
+		return lastCostMicroSec;
+	}
+	int					LastDrawsSaved() const
+	{
+		return lastDrawsSaved;
+	}
+	bool				IsAsleep() const
+	{
+		return asleep;
+	}
+
 	// a box through a model-view-projection matrix (world or model space): true if no pixel of it can be seen
 	bool				BoxHidden( const idRenderMatrix& mvp, const idBounds& bounds ) const;
 
@@ -94,13 +117,21 @@ private:
 	};
 
 	idOccluderModel*	OccluderModelFor( const idRenderModel* model );
-	void				DrawOccluderModel( const idOccluderModel* om, const idRenderMatrix& mvp, const idVec3& localViewOrigin, float clipW, int rx1, int ry1, int rx2, int ry2 );
+	void				DrawOccluderModel( const idOccluderModel* om, const idRenderMatrix& mvp, const idVec3& localViewOrigin, float clipW, float minAreaScale, int rx1, int ry1, int rx2, int ry2 );
 	void				DrawPolygon( const screenVert_t* verts, int numVerts, int rx1, int ry1, int rx2, int ry2 );
 	bool				RectHidden( int x1, int y1, int x2, int y2, float nearestW ) const;
 	bool				ExtentHidden( float minX, float maxX, float minY, float maxY, float nearestW ) const;
 	void				BuildBlocks();
 
 	const viewDef_t*	activeView;			// the view the buffer was drawn for
+	int					viewMicroSec;		// what drawing it took
+	int					hidden[5];			// entities, surfaces, interactions, lights, shadows it hid in that view
+	int					tests;				// boxes asked of it in that view
+	int					idleViews;			// views in a row whose buffer was not worth its time
+	int					sleepViews;			// views to go without a buffer
+	bool				asleep;				// the last primary view went without one for that
+	int					lastCostMicroSec;
+	int					lastDrawsSaved;
 	float				nearW;				// the view's near plane (clip w): nothing closer is drawn
 	int					width;
 	int					height;
@@ -133,8 +164,9 @@ bool R_BoundsInPortalVolumes( const viewEntity_t* vEnt, const idBounds& localBou
 // the screen rect of a box through mvp, inside the view frustum (fully clipped): false if the box is outside it
 bool R_ScreenRectForBounds( const idRenderMatrix& mvp, const idBounds& bounds, idScreenRect& rect );
 
-// a shadow region (R_ShadowBounds) can't change a pixel of the view: it is outside the light's scissor rect or hidden
-bool R_CullShadowBoundsToView( const idBounds& shadowBounds, viewLight_t* vLight );
+// a shadow region (R_ShadowBounds) can't change a pixel of the view: it is outside the light's scissor rect or hidden.
+// counts: the caller's job's own (cullCounts_t)
+bool R_CullShadowBoundsToView( const idBounds& shadowBounds, viewLight_t* vLight, cullCounts_t& counts );
 
 // the part of the light's scissor rect a shadow region (R_ShadowBounds) projects to, empty if none: the scissor of a
 // shadow volume (only x / y are set, zmin / zmax stay the light's)

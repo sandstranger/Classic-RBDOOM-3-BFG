@@ -476,6 +476,8 @@ void R_RenderView( viewDef_t* parms )
 	
 	tr.viewDef = parms;
 	
+	const int viewStartMicroSec = r_showCulling.GetBool() ? Sys_Microseconds() : 0;
+
 	// setup the matrix for world space to eye space
 	R_SetupViewMatrix( tr.viewDef );
 	
@@ -533,6 +535,11 @@ void R_RenderView( viewDef_t* parms )
 	// any viewLight that didn't have visible surfaces can have it's shadows removed
 	R_OptimizeViewLightsList();
 	
+	// Was the occlusion buffer of this view worth its time (r_useOcclusionCulling 1). Nothing asks it after this
+	// point, and the subviews below end it (a subview has none).
+	const bool occlusionDrawn = occlusionCulling.IsActive();
+	occlusionCulling.EndView( parms );
+
 	// sort all the ambient surfaces for translucency ordering
 	R_SortDrawSurfs( tr.viewDef->drawSurfs, tr.viewDef->numDrawSurfs );
 	
@@ -558,10 +565,13 @@ void R_RenderView( viewDef_t* parms )
 	if( r_showCulling.GetBool() && !parms->isSubview )
 	{
 		const performanceCounters_t& pc = tr.pc;
-		common->Printf( "culled: entities %i rect %i hidden, surfaces %i portal %i rect %i hidden %i facing, interactions %i rect %i hidden %i facing, lights %i rect %i hidden, shadows %i rect %i hidden | occluders %i polys %i us\n",
+		common->Printf( "culled: entities %i rect %i hidden, surfaces %i portal %i rect %i hidden %i facing, interactions %i rect %i hidden %i facing, lights %i rect %i hidden, shadows %i rect %i hidden | view %i us | occluders %i polys %i us, %s: %i tests, %i us for about %i draws | shadow distance: %i lights %i casters\n",
 						pc.c_cullEntitiesRect, pc.c_cullEntitiesHidden, pc.c_cullSurfacesPortal, pc.c_cullSurfacesRect, pc.c_cullSurfacesHidden, pc.c_cullSurfacesFacing,
 						pc.c_cullInteractionsRect, pc.c_cullInteractionsHidden, pc.c_cullInteractionsFacing,
-						pc.c_cullLightsRect, pc.c_cullLightsHidden, pc.c_cullShadowsRect, pc.c_cullShadowsHidden, pc.c_occluderPolys, pc.c_occlusionMicroSec );
+						pc.c_cullLightsRect, pc.c_cullLightsHidden, pc.c_cullShadowsRect, pc.c_cullShadowsHidden, Sys_Microseconds() - viewStartMicroSec,
+						pc.c_occluderPolys, pc.c_occlusionMicroSec, occlusionDrawn ? "drawn" : ( occlusionCulling.IsAsleep() ? "asleep" : "off" ), pc.c_occlusionTests,
+						occlusionDrawn ? occlusionCulling.LastCostMicroSec() : 0, occlusionDrawn ? occlusionCulling.LastDrawsSaved() : 0,
+						pc.c_shadowLodLights, pc.c_shadowLodCasters );
 	}
 	
 	// restore view in case we are a subview

@@ -84,6 +84,140 @@ bool idRenderEntityLocal::IsDirectlyVisible() const
 }
 
 /*
+=================
+r_shadowLodDistance, r_shadowLodDynamicDistance
+
+Shadows hidden by the distance from the eye of the view (the camera of a mirror or a screen in its view). Two kinds of
+shadow, a distance each (0 = that distance hides nothing):
+
+r_shadowLodDynamicDistance: the shadows of animated models (R_ShadowCasterAnimated: a model that is not static, a
+skinned surface), the ones made again every frame: a skin, a silhouette and a volume, or a draw into the map of each
+light, the same far and near, for a shadow of a few pixels there.
+
+r_shadowLodDistance: every shadow, so those that are built once and kept as well: the world's and a still model's (the
+prelight volumes, the static volumes of the interactions, the static part of a shadow map). They cost a far light
+little, and without them it shines through its walls.
+
+The kind is the model's, not what happens to it: a door that has opened, a thing that was pushed, a light that has
+changed are static geometry for the player, though their interactions became dynamic ones (R_SkipDynamicShadowVolume
+tells why: hidden with the animated, the lights shone through the doors). A monster asleep is animated.
+
+A light whose volume is all farther than r_shadowLodDistance lights the view without shadows, as a light over
+r_shadowedLightBudget: no volumes, no prelight volume, no casters for its map, no entity outside the view taken for
+its shadow. An entity that is all farther than the distance of its kind casts no shadow in any light. An animated
+model casts none in a light that is all farther than r_shadowLodDynamicDistance. All by the nearest point of the
+bounds, so nothing near the eye loses a shadow. Parallel lights are never too far, the entities in them can be.
+=================
+*/
+static const byte SHADOW_LOD_STILL_KNOWN = 1;
+static const byte SHADOW_LOD_STILL_FAR = 2;
+static const byte SHADOW_LOD_ANIMATED_KNOWN = 4;
+static const byte SHADOW_LOD_ANIMATED_FAR = 8;
+
+static bool R_ShadowLodOn()
+{
+	return r_shadowLodDistance.GetFloat() > 0.0f || r_shadowLodDynamicDistance.GetFloat() > 0.0f;
+}
+
+// the distance past which a shadow of the kind is hidden, 0 = never: an animated model's by the nearer of the two
+static float R_ShadowLodLimit( const bool animated )
+{
+	const float every = r_shadowLodDistance.GetFloat();
+	const float dynamic = animated ? r_shadowLodDynamicDistance.GetFloat() : 0.0f;
+	if( dynamic <= 0.0f )
+	{
+		return every;
+	}
+	return ( every > 0.0f && every < dynamic ) ? every : dynamic;
+}
+
+static bool R_ShadowLodBoundsFar( const idBounds& globalBounds, const float limit )
+{
+	if( limit <= 0.0f || tr.viewDef == NULL || globalBounds.IsCleared() )
+	{
+		return false;
+	}
+	const idVec3& eye = tr.viewDef->renderView.vieworg;
+	float distSqr = 0.0f;
+	for( int i = 0; i < 3; i++ )
+	{
+		const float d = Max( Max( globalBounds[0][i] - eye[i], eye[i] - globalBounds[1][i] ), 0.0f );
+		distSqr += d * d;
+	}
+	return distSqr > limit * limit;
+}
+
+// an animated model: its shadow is made again every frame. tri: the surface, NULL for the entity as a whole
+bool R_ShadowCasterAnimated( const idRenderEntityLocal* entityDef, const srfTriangles_t* tri )
+{
+	if( entityDef->parms.hModel != NULL && entityDef->parms.hModel->IsDynamicModel() != DM_STATIC )
+	{
+		return true;
+	}
+	return tri != NULL && tri->staticModelWithJoints != NULL;
+}
+
+// The view's light, in its job: too far for shadows (true: it lights the view without them), or for those of the
+// animated models.
+static bool R_ShadowLodLight( const idRenderLightLocal* light, viewLight_t* vLight )
+{
+	if( !R_ShadowLodOn() || light->parms.parallel )
+	{
+		return false;
+	}
+	if( R_ShadowLodBoundsFar( light->globalLightBounds, R_ShadowLodLimit( false ) ) )
+	{
+		vLight->shadowBudgetRejected = true;
+		vLight->cull.shadowLodLights++;
+		return true;
+	}
+	vLight->shadowLodDynamicFar = R_ShadowLodBoundsFar( light->globalLightBounds, R_ShadowLodLimit( true ) );
+	return false;
+}
+
+// An entity outside the view that is in the light, in the light's job: its shadow is hidden, so the view needs
+// nothing of it (an animated one is not even skinned then).
+static bool R_ShadowLodHidesEntity( const viewLight_t* vLight, const idRenderEntityLocal* entityDef )
+{
+	if( !R_ShadowLodOn() )
+	{
+		return false;
+	}
+	const bool animated = R_ShadowCasterAnimated( entityDef, NULL );
+	if( animated && vLight->shadowLodDynamicFar )
+	{
+		return true;
+	}
+	return R_ShadowLodBoundsFar( entityDef->globalReferenceBounds, R_ShadowLodLimit( animated ) );
+}
+
+// A surface of a view entity in a light, in the entity's job (it alone writes the entity's shadowLodState): the
+// surface casts no shadow in the light. A light that is too far as a whole is shadowBudgetRejected.
+bool R_ShadowLodHidesShadow( const viewLight_t* vLight, viewEntity_t* vEntity, const idRenderEntityLocal* entityDef, const srfTriangles_t* tri )
+{
+	if( !R_ShadowLodOn() )
+	{
+		return false;
+	}
+	const bool animated = R_ShadowCasterAnimated( entityDef, tri );
+	if( animated && vLight->shadowLodDynamicFar )
+	{
+		return true;
+	}
+	const byte known = animated ? SHADOW_LOD_ANIMATED_KNOWN : SHADOW_LOD_STILL_KNOWN;
+	const byte isFar = animated ? SHADOW_LOD_ANIMATED_FAR : SHADOW_LOD_STILL_FAR;
+	if( ( vEntity->shadowLodState & known ) == 0 )
+	{
+		vEntity->shadowLodState |= known;
+		if( R_ShadowLodBoundsFar( entityDef->globalReferenceBounds, R_ShadowLodLimit( animated ) ) )
+		{
+			vEntity->shadowLodState |= isFar;
+		}
+	}
+	return ( vEntity->shadowLodState & isFar ) != 0;
+}
+
+/*
 ===================
 R_AddSingleLight
 
@@ -106,6 +240,7 @@ static void R_AddSingleLight( viewLight_t* vLight )
 	vLight->shadowOnlyViewEntities = NULL;
 	vLight->preLightShadowVolumes = NULL;
 	vLight->shadowBudgetRejected = false;
+	vLight->shadowLodDynamicFar = false;
 	vLight->shadowPriority = 0.0f;
 	vLight->shadowCacheGeneration = vLight->lightDef->shadowCacheGeneration;
 	
@@ -224,7 +359,8 @@ static void R_AddSingleLight( viewLight_t* vLight )
 	vLight->lightShader = light->lightShader;
 	vLight->shaderRegisters = lightRegs;
 	
-	const bool lightCastsShadows = light->LightCastsShadows();
+	// (r_shadowLodDistance: not in this view when all of it is too far from the eye)
+	const bool lightCastsShadows = light->LightCastsShadows() && !R_ShadowLodLight( light, vLight );
 	
 	if( r_useLightScissors.GetInteger() != 0 )
 	{
@@ -271,7 +407,7 @@ static void R_AddSingleLight( viewLight_t* vLight )
 		// its projected bounds are seen through none of the portals of its areas
 		if( r_useScreenRectCulling.GetBool() && vLight->scissorRect.IsEmpty() )
 		{
-			tr.pc.c_cullLightsRect++;
+			vLight->cull.lightsRect++;
 			return;
 		}
 		
@@ -285,9 +421,10 @@ static void R_AddSingleLight( viewLight_t* vLight )
 			{
 				points[i].Set( corners.x[i], corners.y[i], corners.z[i] );
 			}
+			vLight->cull.occlusionTests++;
 			if( occlusionCulling.LightVolumeHidden( points, light->baseLightProject ) )
 			{
-				tr.pc.c_cullLightsHidden++;
+				vLight->cull.lightsHidden++;
 				return;
 			}
 		}
@@ -485,6 +622,12 @@ static void R_AddSingleLight( viewLight_t* vLight )
 				// surfaces are never shadowed in this light
 				continue;
 			}
+			// r_shadowLodDistance, r_shadowLodDynamicDistance: its shadow is hidden by the distance from the eye
+			if( R_ShadowLodHidesEntity( vLight, edef ) )
+			{
+				vLight->cull.shadowLodCasters++;
+				continue;
+			}
 			// if we are suppressing its shadow in this view (player shadows, etc), skip
 			if( !r_skipSuppress.GetBool() )
 			{
@@ -514,7 +657,7 @@ static void R_AddSingleLight( viewLight_t* vLight )
 			}
 			
 			// nor if it can't reach a visible pixel of the light (outside its scissor rect, behind the static world)
-			if( r_useShadowCasterCulling.GetBool() && !vLight->parallel && R_CullShadowBoundsToView( shadowBounds, vLight ) )
+			if( r_useShadowCasterCulling.GetBool() && !vLight->parallel && R_CullShadowBoundsToView( shadowBounds, vLight, vLight->cull ) )
 			{
 				continue;
 			}
@@ -539,7 +682,7 @@ static void R_AddSingleLight( viewLight_t* vLight )
 	//--------------------------------------------
 	// add the prelight shadows for the static world geometry
 	//--------------------------------------------
-	if( light->parms.prelightModel != NULL && !r_useShadowMapping.GetBool() )
+	if( light->parms.prelightModel != NULL && !r_useShadowMapping.GetBool() && !vLight->shadowBudgetRejected )
 	{
 		srfTriangles_t* tri = light->parms.prelightModel->Surface( 0 )->geometry;
 		
@@ -655,7 +798,8 @@ static void R_SelectShadowedLights()
 	int numCandidates = 0;
 	for( viewLight_t* vLight = tr.viewDef->viewLights; vLight != NULL; vLight = vLight->next )
 	{
-		if( vLight->removeFromList || vLight->parallel || !vLight->lightDef->LightCastsShadows()
+		// (shadowBudgetRejected here: r_shadowLodDistance took its shadows, it needs no place in the budget)
+		if( vLight->removeFromList || vLight->parallel || vLight->shadowBudgetRejected || !vLight->lightDef->LightCastsShadows()
 				|| vLight->lightShader->IsFogLight() || vLight->lightShader->IsBlendLight() || vLight->lightShader->IsAmbientLight() )
 		{
 			continue;
@@ -777,6 +921,34 @@ void R_AddLights()
 		}
 	}
 	
+	//-------------------------------------------------
+	// what the culling did, counted by each light's job for itself
+	//-------------------------------------------------
+	{
+		cullCounts_t sum = {};
+		for( const viewLight_t* vLight = tr.viewDef->viewLights; vLight != NULL; vLight = vLight->next )
+		{
+			sum.lightsRect += vLight->cull.lightsRect;
+			sum.lightsHidden += vLight->cull.lightsHidden;
+			sum.shadowsRect += vLight->cull.shadowsRect;
+			sum.shadowsHidden += vLight->cull.shadowsHidden;
+			sum.occlusionTests += vLight->cull.occlusionTests;
+			if( !vLight->removeFromList )
+			{
+				sum.shadowLodLights += vLight->cull.shadowLodLights;
+				sum.shadowLodCasters += vLight->cull.shadowLodCasters;
+			}
+		}
+		tr.pc.c_shadowLodLights += sum.shadowLodLights;
+		tr.pc.c_shadowLodCasters += sum.shadowLodCasters;
+		tr.pc.c_cullLightsRect += sum.lightsRect;
+		tr.pc.c_cullLightsHidden += sum.lightsHidden;
+		tr.pc.c_cullShadowsRect += sum.shadowsRect;
+		tr.pc.c_cullShadowsHidden += sum.shadowsHidden;
+		tr.pc.c_occlusionTests += sum.occlusionTests;
+		occlusionCulling.NoteHidden( 0, 0, 0, sum.lightsHidden, sum.shadowsHidden, sum.occlusionTests );
+	}
+
 	//-------------------------------------------------
 	// r_shadowedLightBudget, before anything is added for the shadows of the lights
 	//-------------------------------------------------

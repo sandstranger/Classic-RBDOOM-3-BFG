@@ -29,12 +29,13 @@ along with Doom 3 BFG Edition Source Code.  If not, see <http://www.gnu.org/lice
 
 #include <algorithm>
 
-idCVar r_useOcclusionCulling( "r_useOcclusionCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull entities, surfaces, lights and shadow casters hidden behind the opaque static world (CPU depth buffer of the primary view, conservative)" );
+idCVar r_useOcclusionCulling( "r_useOcclusionCulling", "1", CVAR_RENDERER | CVAR_INTEGER, "1 = while it is worth the processor's time (the buffer is not drawn where it hides too little, and asked again twice a second), 2 = always, 0 = never: cull entities, surfaces, lights and shadow casters hidden behind the opaque static world (CPU depth buffer of the primary view, conservative)" );
 idCVar r_useScreenRectCulling( "r_useScreenRectCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull entities and surfaces whose projected bounds miss the scissor rect of the portals they are seen through, give the interactions the rect of their surface (r_useShadowSurfaceScissor then shrinks the light scissor to them)" );
 idCVar r_usePortalVolumeCulling( "r_usePortalVolumeCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull the surfaces of the models seen through portals by the planes of the portal chains they are seen through, not just by the rect around them" );
 idCVar r_useShadowCasterCulling( "r_useShadowCasterCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull shadow casters whose shadow can't reach a visible pixel of the light: outside its scissor rect or hidden behind the static world" );
 idCVar r_useFacingCulling( "r_useFacingCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull a static model's one-sided surface, and its lighting by a light, whose triangles all face away from the eye (up to 256 triangles, no deform)" );
 idCVar r_useLightSurfaceCulling( "r_useLightSurfaceCulling", "1", CVAR_RENDERER | CVAR_BOOL, "cull a surface's lighting by a light where the triangles the light reaches project outside the light's rect or hide behind the static world (its shadow is still cast)" );
+idCVar r_occlusionMinPixels( "r_occlusionMinPixels", "16", CVAR_RENDERER | CVAR_FLOAT, "an occluder polygon that covers less than this many pixels of the occlusion buffer (256 wide) at its cluster's distance is left out of it, 0 = none is (stand, 96 views: 16 hides as much as 0 with a sixth fewer polygons drawn)" );
 idCVar r_showCulling( "r_showCulling", "0", CVAR_RENDERER | CVAR_BOOL, "print the culling counters of the primary view" );
 
 idOcclusionCulling occlusionCulling;
@@ -48,6 +49,23 @@ static const int	OCC_CLUSTER_POLYS = 32;
 static const float	OCC_MIN_POLY_AREA = 16.0f;	// square units: smaller polygons rarely cover a whole pixel
 static const float	OCC_PLANE_NORMAL_EPSILON = 0.99999f;
 static const float	OCC_PLANE_DIST_EPSILON = 0.01f;
+
+// r_useOcclusionCulling 1. What a view's buffer is worth: the draws it saves, by what it hid. Stand, 96 views of 12
+// maps with the buffer and without, least squares of the draws saved: a hidden entity is six draws (its surfaces, each
+// again in every light), a surface 1.2, a light's lighting of a surface 1.4, a light 2.4. A light and a shadow caster
+// count for more than those draws here: their shadow volumes fill the stencil behind the walls too (depth fail), and
+// those are not in that count. Each draw at OCC_DRAW_MICROSEC of a phone's core for the front end, the back end and
+// the driver together. What the buffer costs: drawing it, measured, and OCC_TEST_MICROSEC a box asked of it.
+// (That buffer cost the front end a quarter of its time and hid nothing at all in 52 of the 96 views.)
+static const float	OCC_DRAWS_ENTITY = 6.0f;
+static const float	OCC_DRAWS_SURFACE = 1.25f;
+static const float	OCC_DRAWS_INTERACTION = 1.5f;
+static const float	OCC_DRAWS_LIGHT = 6.0f;
+static const float	OCC_DRAWS_SHADOW = 2.0f;
+static const float	OCC_DRAW_MICROSEC = 20.0f;
+static const float	OCC_TEST_MICROSEC = 0.15f;
+static const int	OCC_IDLE_VIEWS = 4;		// so many views in a row not worth it: no buffer for the next views
+static const int	OCC_SLEEP_VIEWS = 30;	// then one view with a buffer in so many, to ask again
 
 /*
 ===============================================================================
@@ -192,6 +210,7 @@ public:
 		int				firstVert;
 		int				numVerts;
 		idPlane			plane;			// normal toward the drawn side
+		float			area;			// square units
 		bool			twoSided;
 	};
 	struct cluster_t
@@ -461,7 +480,8 @@ void idOccluderModel::Build( const idRenderModel* m )
 		{
 			areaVec += ( pos[loop[k]] - pos[loop[0]] ).Cross( pos[loop[k + 1]] - pos[loop[0]] );
 		}
-		if( areaVec.Length() * 0.5f < OCC_MIN_POLY_AREA )
+		const float polyArea = areaVec.Length() * 0.5f;
+		if( polyArea < OCC_MIN_POLY_AREA )
 		{
 			continue;
 		}
@@ -469,6 +489,7 @@ void idOccluderModel::Build( const idRenderModel* m )
 		poly_t& p = polys.Alloc();
 		p.firstVert = verts.Num();
 		p.numVerts = numLoop;
+		p.area = polyArea;
 		p.plane.SetNormal( start.normal );
 		p.plane.SetDist( start.dist );
 		p.twoSided = start.twoSided;
@@ -535,6 +556,11 @@ void idOccluderModel::Build( const idRenderModel* m )
 		cluster_t& c = clusters.Alloc();
 		c.firstPoly = first;
 		c.numPolys = Min( OCC_CLUSTER_POLYS, polys.Num() - first );
+		// the largest first: a view stops at the first one too small for it (DrawOccluderModel)
+		std::sort( polys.Ptr() + first, polys.Ptr() + first + c.numPolys, []( const poly_t & a, const poly_t & b )
+		{
+			return a.area > b.area;
+		} );
 		c.bounds.Clear();
 		for( int i = first; i < first + c.numPolys; i++ )
 		{
@@ -566,6 +592,13 @@ idOcclusionCulling
 
 idOcclusionCulling::idOcclusionCulling() :
 	activeView( NULL ),
+	viewMicroSec( 0 ),
+	tests( 0 ),
+	idleViews( 0 ),
+	sleepViews( 0 ),
+	asleep( false ),
+	lastCostMicroSec( 0 ),
+	lastDrawsSaved( 0 ),
 	nearW( 1.0f ),
 	width( 0 ),
 	height( 0 ),
@@ -652,9 +685,27 @@ idOcclusionCulling::BeginView
 void idOcclusionCulling::BeginView( const viewDef_t* viewDef )
 {
 	activeView = NULL;
-	if( !r_useOcclusionCulling.GetBool() || viewDef->isSubview || viewDef->isMirror || viewDef->isXraySubview
+	if( !viewDef->isSubview )
+	{
+		asleep = false;
+	}
+	if( r_useOcclusionCulling.GetInteger() == 0 || viewDef->isSubview || viewDef->isMirror || viewDef->isXraySubview
 			|| viewDef->areaNum < 0 || viewDef->renderWorld == NULL || tr.primaryRenderView.globalMaterial != NULL )
 	{
+		return;
+	}
+
+	// r_useOcclusionCulling 1: the last views' buffers were not worth their time (EndView); set again, it asks again
+	if( r_useOcclusionCulling.IsModified() )
+	{
+		r_useOcclusionCulling.ClearModified();
+		idleViews = 0;
+		sleepViews = 0;
+	}
+	if( r_useOcclusionCulling.GetInteger() == 1 && sleepViews > 0 )
+	{
+		sleepViews--;
+		asleep = true;
 		return;
 	}
 
@@ -681,6 +732,13 @@ void idOcclusionCulling::BeginView( const viewDef_t* viewDef )
 
 	const float toBufferX = ( float )width / viewWidth;
 	const float toBufferY = ( float )height / viewHeight;
+
+	// A polygon of the area A at the distance d covers at most A * focalX * focalY / d^2 pixels of the buffer (seen
+	// straight on, in the middle of the view). The ones under r_occlusionMinPixels are left out: in the view it was
+	// first counted in, 165 of 265 polygons drawn held 0.6 % of the pixels written (trims, bevels, the far end of a hall).
+	const float focalX = idMath::Fabs( viewDef->projectionMatrix[0 * 4 + 0] ) * 0.5f * width;
+	const float focalY = idMath::Fabs( viewDef->projectionMatrix[1 * 4 + 1] ) * 0.5f * height;
+	const float minAreaScale = ( focalX * focalY > 0.0f ) ? ( Max( 0.0f, r_occlusionMinPixels.GetFloat() ) / ( focalX * focalY ) ) : 0.0f;
 
 	for( const viewEntity_t* vEnt = viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next )
 	{
@@ -716,13 +774,64 @@ void idOcclusionCulling::BeginView( const viewDef_t* viewDef )
 		{
 			continue;
 		}
-		DrawOccluderModel( om, mvp, localViewOrigin, occluderNearW, rx1, ry1, rx2, ry2 );
+		DrawOccluderModel( om, mvp, localViewOrigin, occluderNearW, minAreaScale, rx1, ry1, rx2, ry2 );
 	}
 
 	BuildBlocks();
 	activeView = viewDef;
+	memset( hidden, 0, sizeof( hidden ) );
+	tests = 0;
 
-	tr.pc.c_occlusionMicroSec += Sys_Microseconds() - startTime;
+	viewMicroSec = Sys_Microseconds() - startTime;
+	tr.pc.c_occlusionMicroSec += viewMicroSec;
+}
+
+/*
+==================
+idOcclusionCulling::NoteHidden
+==================
+*/
+void idOcclusionCulling::NoteHidden( int entities, int surfaces, int interactions, int lights, int shadows, int numTests )
+{
+	if( !IsActive() )
+	{
+		return;
+	}
+	hidden[0] += entities;
+	hidden[1] += surfaces;
+	hidden[2] += interactions;
+	hidden[3] += lights;
+	hidden[4] += shadows;
+	tests += numTests;
+}
+
+/*
+==================
+idOcclusionCulling::EndView
+==================
+*/
+void idOcclusionCulling::EndView( const viewDef_t* viewDef )
+{
+	if( activeView == NULL || activeView != viewDef )
+	{
+		return;
+	}
+	const float drawsSaved = hidden[0] * OCC_DRAWS_ENTITY + hidden[1] * OCC_DRAWS_SURFACE + hidden[2] * OCC_DRAWS_INTERACTION
+							 + hidden[3] * OCC_DRAWS_LIGHT + hidden[4] * OCC_DRAWS_SHADOW;
+	const float cost = viewMicroSec + tests * OCC_TEST_MICROSEC;
+	lastCostMicroSec = idMath::Ftoi( cost );
+	lastDrawsSaved = idMath::Ftoi( drawsSaved );
+	if( drawsSaved * OCC_DRAW_MICROSEC >= cost )
+	{
+		idleViews = 0;
+	}
+	else if( ++idleViews >= OCC_IDLE_VIEWS )
+	{
+		// (the view after the sleep asks again: worth it, and the buffer is back; not, and the sleep goes on)
+		idleViews = OCC_IDLE_VIEWS;
+		sleepViews = OCC_SLEEP_VIEWS;
+	}
+	activeView = NULL;
 }
 
 /*
@@ -730,11 +839,21 @@ void idOcclusionCulling::BeginView( const viewDef_t* viewDef )
 idOcclusionCulling::DrawOccluderModel
 ==================
 */
-void idOcclusionCulling::DrawOccluderModel( const idOccluderModel* om, const idRenderMatrix& mvp, const idVec3& localViewOrigin, float clipW, int rx1, int ry1, int rx2, int ry2 )
+void idOcclusionCulling::DrawOccluderModel( const idOccluderModel* om, const idRenderMatrix& mvp, const idVec3& localViewOrigin, float clipW, float minAreaScale, int rx1, int ry1, int rx2, int ry2 )
 {
 	idVec4 clip[OCC_MAX_POLY_VERTS * 2];
 	idVec4 clipped[OCC_MAX_POLY_VERTS * 2];
 	screenVert_t screen[OCC_MAX_POLY_VERTS * 2];
+
+	// the matrix by columns: a vertex is then three multiplications and additions of four numbers at a time
+	float col[4][4];
+	for( int r = 0; r < 4; r++ )
+	{
+		for( int j = 0; j < 4; j++ )
+		{
+			col[j][r] = mvp[r][j];
+		}
+	}
 
 	for( int c = 0; c < om->clusters.Num(); c++ )
 	{
@@ -743,9 +862,25 @@ void idOcclusionCulling::DrawOccluderModel( const idOccluderModel* om, const idR
 		{
 			continue;
 		}
+		// the area under which a polygon of the cluster is too small in this view: by the nearest point of its bounds
+		float minArea = 0.0f;
+		if( minAreaScale > 0.0f )
+		{
+			float distSqr = 0.0f;
+			for( int i = 0; i < 3; i++ )
+			{
+				const float d = Max( Max( cluster.bounds[0][i] - localViewOrigin[i], localViewOrigin[i] - cluster.bounds[1][i] ), 0.0f );
+				distSqr += d * d;
+			}
+			minArea = minAreaScale * distSqr;
+		}
 		for( int pi = cluster.firstPoly; pi < cluster.firstPoly + cluster.numPolys; pi++ )
 		{
 			const idOccluderModel::poly_t& poly = om->polys[pi];
+			if( poly.area < minArea )
+			{
+				break;	// and the rest of the cluster: they are sorted by area
+			}
 			if( !poly.twoSided && poly.plane.Distance( localViewOrigin ) <= 0.01f )
 			{
 				continue;	// seen from behind: the GPU culls it
@@ -756,9 +891,11 @@ void idOcclusionCulling::DrawOccluderModel( const idOccluderModel* om, const idR
 			for( int k = 0; k < poly.numVerts; k++ )
 			{
 				idVec4& cv = clip[k];
+				float* cvr = cv.ToFloatPtr();
+				const float vx = v[k].x, vy = v[k].y, vz = v[k].z;
 				for( int r = 0; r < 4; r++ )
 				{
-					cv[r] = mvp[r][0] * v[k].x + mvp[r][1] * v[k].y + mvp[r][2] * v[k].z + mvp[r][3];
+					cvr[r] = col[0][r] * vx + col[1][r] * vy + col[2][r] * vz + col[3][r];
 				}
 				int bits = 0;
 				bits |= ( cv.x > -cv.w ) ? 0 : 1;
@@ -780,10 +917,10 @@ void idOcclusionCulling::DrawOccluderModel( const idOccluderModel* om, const idR
 			if( behind )
 			{
 				int numOut = 0;
-				for( int k = 0; k < numIn; k++ )
+				for( int j = numIn - 1, k = 0; k < numIn; j = k++ )
 				{
-					const idVec4& a = in[k];
-					const idVec4& b = in[( k + 1 ) % numIn];
+					const idVec4& a = in[j];
+					const idVec4& b = in[k];
 					const float da = a.w - clipW;
 					const float db = b.w - clipW;
 					if( da >= 0.0f )
@@ -829,20 +966,24 @@ void idOcclusionCulling::DrawPolygon( const screenVert_t* v, int numVerts, int r
 {
 	float minX = v[0].x, maxX = v[0].x, minY = v[0].y, maxY = v[0].y, maxD = v[0].d;
 	double area2 = 0.0;
-	for( int k = 0; k < numVerts; k++ )
+	for( int j = numVerts - 1, k = 0; k < numVerts; j = k++ )
 	{
-		const screenVert_t& a = v[k];
-		const screenVert_t& b = v[( k + 1 ) % numVerts];
-		minX = Min( minX, a.x );
-		maxX = Max( maxX, a.x );
-		minY = Min( minY, a.y );
-		maxY = Max( maxY, a.y );
-		maxD = Max( maxD, a.d );
+		const screenVert_t& a = v[j];
+		const screenVert_t& b = v[k];
+		minX = Min( minX, b.x );
+		maxX = Max( maxX, b.x );
+		minY = Min( minY, b.y );
+		maxY = Max( maxY, b.y );
+		maxD = Max( maxD, b.d );
 		area2 += ( double )a.x * b.y - ( double )b.x * a.y;
 	}
-	if( maxX - minX < 1.0f || maxY - minY < 1.0f || idMath::Fabs( ( float )area2 ) < 2.0f )
+	// Covers no whole pixel: smaller than one, or thinner than one. (A convex polygon of the area A and the longest
+	// chord D is nowhere wider than 2 A / D across, and one that holds a pixel is at least a pixel across; D is at
+	// least the longer side of its bounds. A third of the polygons that got to their edges and rows wrote nothing.)
+	if( maxX - minX < 1.0f || maxY - minY < 1.0f || idMath::Fabs( ( float )area2 ) < 2.0f
+			|| idMath::Fabs( ( float )area2 ) < Max( maxX - minX, maxY - minY ) )
 	{
-		return;		// covers no whole pixel
+		return;
 	}
 	const int y0 = Max( ry1, ( int )floorf( minY ) );
 	const int y1 = Min( ry2, ( int )ceilf( maxY ) - 1 );
@@ -853,25 +994,60 @@ void idOcclusionCulling::DrawPolygon( const screenVert_t* v, int numVerts, int r
 		return;
 	}
 
-	// normalized edge functions, positive inside
+	// Edge functions, positive inside: a x + b y + c. A covered pixel has its worst corner, ( x + ( a < 0 ), y + ( b < 0 ) ),
+	// inside each edge by OCC_EDGE_EPSILON pixels: that times the edge's length, here |dx| + |dy| (never less than the
+	// length). Solved for x in a row, an edge is a line x = slope * y + icpt: a left edge (a > 0) is the least x of
+	// the row, a right one is one past the greatest. So a row takes the largest of the left lines and the smallest of
+	// the right ones and rounds twice. A horizontal edge bounds the rows instead.
 	const double orientation = ( area2 > 0.0 ) ? 1.0 : -1.0;
-	double ea[OCC_MAX_POLY_VERTS * 2], eb[OCC_MAX_POLY_VERTS * 2], ec[OCC_MAX_POLY_VERTS * 2];
-	int numEdges = 0;
-	for( int k = 0; k < numVerts; k++ )
+	double leftSlope[OCC_MAX_POLY_VERTS * 2], leftIcpt[OCC_MAX_POLY_VERTS * 2];
+	double rightSlope[OCC_MAX_POLY_VERTS * 2], rightIcpt[OCC_MAX_POLY_VERTS * 2];
+	int numLeft = 0, numRight = 0;
+	int yFirst = y0, yLast = y1;
+	for( int j = numVerts - 1, k = 0; k < numVerts; j = k++ )
 	{
-		const screenVert_t& a = v[k];
-		const screenVert_t& b = v[( k + 1 ) % numVerts];
+		const screenVert_t& a = v[j];
+		const screenVert_t& b = v[k];
 		const double dx = ( double )b.x - a.x;
 		const double dy = ( double )b.y - a.y;
-		const double length = sqrt( dx * dx + dy * dy );
+		const double length = fabs( dx ) + fabs( dy );
 		if( length < 1e-6 )
 		{
 			continue;
 		}
-		ea[numEdges] = -dy * orientation / length;
-		eb[numEdges] = dx * orientation / length;
-		ec[numEdges] = -( ea[numEdges] * a.x + eb[numEdges] * a.y );
-		numEdges++;
+		const double ea = -dy * orientation;
+		const double eb = dx * orientation;
+		const double ec = -( ea * a.x + eb * a.y ) - OCC_EDGE_EPSILON * length + ( ( eb < 0.0 ) ? eb : 0.0 );
+		if( fabs( ea ) > 1e-9 * length )
+		{
+			const double toX = -1.0 / ea;
+			if( ea > 0.0 )
+			{
+				leftSlope[numLeft] = eb * toX;
+				leftIcpt[numLeft++] = ec * toX;
+			}
+			else
+			{
+				rightSlope[numRight] = eb * toX;
+				rightIcpt[numRight++] = ec * toX;
+			}
+		}
+		else
+		{
+			// b y + c >= 0 (b is not zero: the edge has a length)
+			const double yEdge = -ec / eb;
+			if( eb > 0.0 )
+			{
+				if( yEdge > yFirst )
+				{
+					yFirst = ( yEdge > y1 ) ? ( y1 + 1 ) : ( int )ceil( yEdge );
+				}
+			}
+			else if( yEdge < yLast )
+			{
+				yLast = ( yEdge < y0 ) ? ( y0 - 1 ) : ( int )floor( yEdge );
+			}
+		}
 	}
 
 	// 1/w over the screen: the plane through three vertices spanning a large triangle (the farthest vertex from the
@@ -916,40 +1092,68 @@ void idOcclusionCulling::DrawPolygon( const screenVert_t* v, int numVerts, int r
 	// the corner of a pixel with the smallest 1/w
 	const double cornerX = ( planeA < 0.0 ) ? 1.0 : 0.0;
 	const double cornerY = ( planeB < 0.0 ) ? 1.0 : 0.0;
+	const float rowA = ( float )planeA;
 
-	for( int y = y0; y <= y1; y++ )
+	for( int y = yFirst; y <= yLast; y++ )
 	{
-		double lo = x0, hi = x1;
-		for( int e = 0; e < numEdges && lo <= hi; e++ )
+		// the pixels x with lo <= x and x + 1 <= hi
+		const double yd = y;
+		double lo = x0, hi = x1 + 1;
+		for( int e = 0; e < numLeft; e++ )
 		{
-			// the pixel's worst corner for this edge must be inside it
-			const double k = eb[e] * ( y + ( ( eb[e] < 0.0 ) ? 1.0 : 0.0 ) ) + ec[e] - OCC_EDGE_EPSILON;
-			if( ea[e] > 1e-9 )
-			{
-				lo = Max( lo, ceil( -k / ea[e] ) );
-			}
-			else if( ea[e] < -1e-9 )
-			{
-				hi = Min( hi, floor( -k / ea[e] ) - 1.0 );
-			}
-			else if( k < 0.0 )
-			{
-				hi = lo - 1.0;
-			}
+			lo = Max( lo, leftSlope[e] * yd + leftIcpt[e] );
 		}
-		if( lo > hi )
+		for( int e = 0; e < numRight; e++ )
+		{
+			hi = Min( hi, rightSlope[e] * yd + rightIcpt[e] );
+		}
+		if( !( hi >= lo ) )
 		{
 			continue;
 		}
-		float* row = &depth[y * width];
-		const double rowD = planeB * ( y + cornerY ) + planeC;
-		for( int x = ( int )lo; x <= ( int )hi; x++ )
+		// (neither is negative here, so the casts round down)
+		int xLo = ( int )lo;
+		xLo += ( ( double )xLo < lo ) ? 1 : 0;
+		const int xHi = ( int )hi - 1;
+		if( xLo > xHi )
 		{
-			float d = ( float )( planeA * ( x + cornerX ) + rowD );
-			d = Min( d, maxD );
-			if( d > row[x] )
+			continue;
+		}
+		// (single precision from here: a part in ten million of 1/w, the hidden test's margin is two in a thousand)
+		float* row = &depth[y * width];
+		const float rowD = ( float )( planeA * cornerX + planeB * ( y + cornerY ) + planeC );
+		if( xHi - xLo >= 3 )
+		{
+			// Four pixels a step, and the last four of the row again where its length is not a multiple of four:
+			// a pixel written twice gets the same number. (A loop a pixel long ended every row otherwise.)
+			int x = xLo;
+			for( ; x + 3 <= xHi; x += 4 )
 			{
-				row[x] = d;
+				for( int i = 0; i < 4; i++ )
+				{
+					float d = rowA * ( float )( x + i ) + rowD;
+					d = ( d < maxD ) ? d : maxD;
+					row[x + i] = ( row[x + i] > d ) ? row[x + i] : d;
+				}
+			}
+			if( x <= xHi )
+			{
+				x = xHi - 3;
+				for( int i = 0; i < 4; i++ )
+				{
+					float d = rowA * ( float )( x + i ) + rowD;
+					d = ( d < maxD ) ? d : maxD;
+					row[x + i] = ( row[x + i] > d ) ? row[x + i] : d;
+				}
+			}
+		}
+		else
+		{
+			for( int x = xLo; x <= xHi; x++ )
+			{
+				float d = rowA * ( float )x + rowD;
+				d = ( d < maxD ) ? d : maxD;
+				row[x] = ( row[x] > d ) ? row[x] : d;
 			}
 		}
 	}
@@ -963,20 +1167,29 @@ idOcclusionCulling::BuildBlocks
 */
 void idOcclusionCulling::BuildBlocks()
 {
+	assert( BLOCK_SIZE == 8 );
 	for( int by = 0; by < blocksHigh; by++ )
 	{
 		for( int bx = 0; bx < blocksWide; bx++ )
 		{
-			float m = depth[( by * BLOCK_SIZE ) * width + bx * BLOCK_SIZE];
-			for( int y = 0; y < BLOCK_SIZE; y++ )
+			// (a column at a time first: eight numbers a step, then the eight of them)
+			const float* row = &depth[( by * BLOCK_SIZE ) * width + bx * BLOCK_SIZE];
+			float m[8];
+			for( int x = 0; x < 8; x++ )
 			{
-				const float* row = &depth[( by * BLOCK_SIZE + y ) * width + bx * BLOCK_SIZE];
-				for( int x = 0; x < BLOCK_SIZE; x++ )
+				m[x] = row[x];
+			}
+			for( int y = 1; y < 8; y++ )
+			{
+				row += width;
+				for( int x = 0; x < 8; x++ )
 				{
-					m = Min( m, row[x] );
+					m[x] = ( row[x] < m[x] ) ? row[x] : m[x];
 				}
 			}
-			blockDepth[by * blocksWide + bx] = m;
+			const float m0 = Min( Min( m[0], m[1] ), Min( m[2], m[3] ) );
+			const float m1 = Min( Min( m[4], m[5] ), Min( m[6], m[7] ) );
+			blockDepth[by * blocksWide + bx] = Min( m0, m1 );
 		}
 	}
 }
@@ -1410,6 +1623,8 @@ void R_CullViewEntities()
 	{
 		return;
 	}
+	int entitiesHidden = 0;
+	int occlusionTests = 0;
 
 	for( viewEntity_t* vEnt = viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next )
 	{
@@ -1456,12 +1671,17 @@ void R_CullViewEntities()
 								   && R_BoundsInsideFrustum( mvp, bounds );
 		}
 
-		if( occlusion && occlusionCulling.BoxHidden( mvp, bounds ) )
+		if( occlusion )
 		{
-			vEnt->scissorRect.Clear();
-			vEnt->surfacesInside = false;
-			tr.pc.c_cullEntitiesHidden++;
-			continue;
+			occlusionTests++;
+			if( occlusionCulling.BoxHidden( mvp, bounds ) )
+			{
+				vEnt->scissorRect.Clear();
+				vEnt->surfacesInside = false;
+				tr.pc.c_cullEntitiesHidden++;
+				entitiesHidden++;
+				continue;
+			}
 		}
 
 		vEnt->surfaceCulling = true;
@@ -1483,6 +1703,8 @@ void R_CullViewEntities()
 			}
 		}
 	}
+	tr.pc.c_occlusionTests += occlusionTests;
+	occlusionCulling.NoteHidden( entitiesHidden, 0, 0, 0, 0, occlusionTests );
 }
 
 /*
@@ -1490,7 +1712,7 @@ void R_CullViewEntities()
 R_CullShadowBoundsToView
 ==================
 */
-bool R_CullShadowBoundsToView( const idBounds& geometricShadowBounds, viewLight_t* vLight )
+bool R_CullShadowBoundsToView( const idBounds& geometricShadowBounds, viewLight_t* vLight, cullCounts_t& counts )
 {
 	const idRenderMatrix& mvp = tr.viewDef->worldSpace.mvp;
 
@@ -1511,7 +1733,7 @@ bool R_CullShadowBoundsToView( const idBounds& geometricShadowBounds, viewLight_
 	bool culled = false;
 	if( !R_ScreenRectForBounds( mvp, shadowBounds, rect ) )
 	{
-		tr.pc.c_cullShadowsRect++;
+		counts.shadowsRect++;
 		culled = true;
 	}
 	else
@@ -1519,19 +1741,23 @@ bool R_CullShadowBoundsToView( const idBounds& geometricShadowBounds, viewLight_
 		rect.Intersect( vLight->scissorRect );
 		if( rect.IsEmpty() )
 		{
-			tr.pc.c_cullShadowsRect++;
+			counts.shadowsRect++;
 			culled = true;
 		}
-		else if( occlusionCulling.BoxHidden( mvp, shadowBounds ) )
+		else if( occlusionCulling.IsActive() )
 		{
-			tr.pc.c_cullShadowsHidden++;
-			culled = true;
+			counts.occlusionTests++;
+			if( occlusionCulling.BoxHidden( mvp, shadowBounds ) )
+			{
+				counts.shadowsHidden++;
+				culled = true;
+			}
 		}
 	}
 	if( culled )
 	{
-		// (parallel jobs may set it together: they all write true)
-		vLight->shadowCastersCulled = true;
+		// (the jobs of several entities may count into it together)
+		Sys_InterlockedIncrement( vLight->shadowCastersCulled );
 	}
 	return culled;
 }

@@ -579,7 +579,9 @@ interlockedInt_t Sys_InterlockedExchange( interlockedInt_t& value, interlockedIn
 	
 	// source: http://gcc.gnu.org/onlinedocs/gcc-4.1.1/gcc/Atomic-Builtins.html
 	// These builtins perform an atomic compare and swap. That is, if the current value of *ptr is oldval, then write newval into *ptr.
-	return __sync_val_compare_and_swap( &value, value, exchange );
+	// (it was __sync_val_compare_and_swap( &value, value, exchange ): the old value read outside the atomic operation,
+	// so nothing was written when another thread changed it in between)
+	return __atomic_exchange_n( &value, exchange, __ATOMIC_SEQ_CST );
 }
 
 /*
@@ -609,7 +611,8 @@ Sys_InterlockedExchangePointer
 void* Sys_InterlockedExchangePointer( void*& ptr, void* exchange )
 {
 	//return InterlockedExchangePointer( & ptr, exchange );
-	return __sync_val_compare_and_swap( &ptr, ptr, exchange );
+	// (as Sys_InterlockedExchange: an exchange, not a compare with a value read outside it)
+	return __atomic_exchange_n( &ptr, exchange, __ATOMIC_SEQ_CST );
 }
 
 /*

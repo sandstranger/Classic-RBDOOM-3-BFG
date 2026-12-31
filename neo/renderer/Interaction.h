@@ -86,6 +86,10 @@ struct surfaceInteraction_t
 	// surface, set for the ones in the light tris. The multi light draws light exactly those (R_LightTrisBits).
 	uint32*					lightTrisBits;
 
+	// the bounds of the light tris where they are not all of the surface's triangles (in its space), cleared
+	// otherwise: R_LightTrianglesHidden culls the lighting by them
+	idBounds				lightTrisBounds;
+
 	// shadow volume triangle surface
 	int						numShadowIndexes;
 	int						numShadowIndexesNoCaps;	// if the view is outside the shadow, this can be used

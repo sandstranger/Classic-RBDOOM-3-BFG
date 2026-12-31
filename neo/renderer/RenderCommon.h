@@ -168,6 +168,30 @@ class idRenderWorldLocal;
 struct viewEntity_t;
 struct viewLight_t;
 
+/*
+What the culling left out, counted where one thread alone writes: a view entity's by its R_AddSingleModel job, a view
+light's by its R_AddSingleLight job. The serial code after the jobs adds them to tr.pc (the jobs used to count into
+tr.pc themselves, several threads into one counter).
+*/
+struct cullCounts_t
+{
+	int					lightsRect;				// a light: its bounds seen through none of its portals
+	int					lightsHidden;			// a light: its volume behind the static world
+	int					surfacesPortal;
+	int					surfacesRect;
+	int					surfacesHidden;
+	int					surfacesFacing;
+	int					interactionsRect;
+	int					interactionsHidden;
+	int					interactionsOccluded;	// of interactionsHidden: behind the static world
+	int					interactionsFacing;
+	int					shadowsRect;
+	int					shadowsHidden;
+	int					occlusionTests;			// boxes and volumes asked of the occlusion buffer
+	int					shadowLodLights;		// r_shadowLodDistance: a light without shadows for its distance
+	int					shadowLodCasters;		// and a caster's shadow in a light left out for its distance
+};
+
 // drawSurf_t structures command the back end to render surfaces
 // a given srfTriangles_t may be used with multiple viewEntity_t,
 // as when viewed in a subview or multiple viewport render, or
@@ -452,12 +476,19 @@ struct viewLight_t
 	int						shadowCacheGeneration;
 
 	// r_shadowedLightBudget: the light lights the view without shadows this frame
+	// (r_shadowLodDistance too: all of the light is farther from the eye)
 	bool					shadowBudgetRejected;
+	// r_shadowLodDynamicDistance: all of the light is farther from the eye, animated models cast no shadow in it
+	bool					shadowLodDynamicFar;
 	// R_CullShadowBoundsToView took shadow casters of it (their shadows can't reach a visible pixel). It stays a light
 	// with shadows for the back end: the multi light draws light a little differently than its interactions (in view
 	// space, not in the tangent space of each vertex), a light switching between the two as its casters come and go
 	// out of the view would change the look of the surfaces it lights
-	bool					shadowCastersCulled;
+	// (how many: counted by the jobs of the entities casting into the light, several at a time: Sys_InterlockedIncrement)
+	interlockedInt_t		shadowCastersCulled;
+	// R_AddSingleLight (a job of its own for each light): what the culling did with the light and its prelight
+	// shadow casters, counted into tr.pc by R_AddLights after the jobs
+	cullCounts_t			cull;
 
 	// point lights: the shadow map sides (bit per cube side) a visible lit surface is in, 0 = all of them
 	// (R_OptimizeViewLightsList): the frame atlas draws no other side, nothing reads them
@@ -524,6 +555,12 @@ struct viewEntity_t
 	int						numPortalVolumes;
 	// R_CullViewEntities: the surfaces are culled by the planes of those chains (the bounds are not inside one of them)
 	bool					portalVolumeCulling;
+	// R_AddSingleModel (a job of its own for each entity): what the culling left out of the entity, counted into
+	// tr.pc by R_AddModels after the jobs
+	cullCounts_t			cull;
+	// r_shadowLodDistance, r_shadowLodDynamicDistance: is the entity too far from the eye for a shadow of each kind
+	// (R_ShadowLodHidesShadow, the entity's job alone writes it)
+	byte					shadowLodState;
 
 	float					modelMatrix[16];		// local coords to global coords
 	float					modelViewMatrix[16];	// local coords to eye coords
@@ -840,6 +877,10 @@ struct performanceCounters_t
 	int		c_cullLightsHidden;
 	int		c_cullShadowsRect;		// casters whose shadow region misses the light's scissor rect
 	int		c_cullShadowsHidden;
+	int		c_cullInteractionsOccluded;	// of c_cullInteractionsHidden: behind the static world
+	int		c_occlusionTests;		// boxes and volumes asked of the occlusion buffer
+	int		c_shadowLodLights;		// r_shadowLodDistance: lights of the view without shadows for their distance
+	int		c_shadowLodCasters;		// shadows of casters left out for their distance (one for each light and surface)
 	int		c_occluderPolys;		// occluder polygons drawn into the occlusion buffer
 	int		c_occlusionMicroSec;
 };
@@ -1098,6 +1139,8 @@ extern idCVar r_useShadowDepthBounds;		// use depth bounds test on individual sh
 // RB begin
 extern idCVar r_useShadowMapping;			// use shadow mapping instead of stencil shadows
 extern idCVar r_shadowMapDepth16;			// 16 bit shadow map depth on GLES
+extern idCVar r_shadowLodDistance;		// no shadow farther than this from the eye, 0 (default) = off
+extern idCVar r_shadowLodDynamicDistance;	// the same for the shadows of animated models alone
 extern idCVar r_shadowedLightBudget;		// shadow casting light budget of a view, 0 (default) = no limit
 extern idCVar r_useHalfLambertLighting;		// use Half-Lambert lighting instead of classic Lambert
 extern idCVar r_useHDR;
@@ -1429,6 +1472,9 @@ ID_INLINE bool R_CullModelBoundsToLight( const idRenderLightLocal* light, const 
 }
 
 void R_AddLights();
+// r_shadowLodDistance, r_shadowLodDynamicDistance (tr_frontend_addlights.cpp)
+bool R_ShadowCasterAnimated( const idRenderEntityLocal* entityDef, const srfTriangles_t* tri );
+bool R_ShadowLodHidesShadow( const viewLight_t* vLight, viewEntity_t* vEntity, const idRenderEntityLocal* entityDef, const srfTriangles_t* tri );
 void R_OptimizeViewLightsList();
 
 /*

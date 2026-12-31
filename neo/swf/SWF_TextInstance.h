@@ -51,7 +51,7 @@ public:
 	
 	idSWFScriptObject* GetScriptObject()
 	{
-		return &scriptObject;
+		return scriptObject;
 	}
 	
 	bool	GetHasDropShadow()
@@ -183,8 +183,10 @@ public:
 	idSWFEditText* editText;
 	idSWF* 	swf;
 	
-	// this text instance's script object
-	idSWFScriptObject  scriptObject;
+	// this text instance's script object: its own on the heap, counted, as a sprite's. It was a member, and whatever
+	// still held it (the parent's variable with the field's name, "focusWindow", the object under the mouse) was left with
+	// a destroyed object once the field went: its count written to, its variables read
+	idSWFScriptObject* scriptObject;
 	
 	idStr text;
 	idStr randomtext;

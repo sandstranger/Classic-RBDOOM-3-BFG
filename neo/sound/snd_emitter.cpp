@@ -566,9 +566,12 @@ void idSoundEmitterLocal::Reset()
 {
 	for( int i = 0; i < channels.Num(); i++ )
 	{
+		// (the shader before the channel goes: it was read from the freed channel)
+		const idSoundShader* shader = channels[i]->soundShader;
 		soundWorld->FreeSoundChannel( channels[i] );
-		if (game->GetLocalPlayer() != NULL) {
-			game->GetLocalPlayer()->hud->clearCaption(channels[i]->soundShader->GetName());
+		if( shader != NULL && game->GetLocalPlayer() != NULL )
+		{
+			game->GetLocalPlayer()->hud->clearCaption( shader->GetName() );
 		}
 	}
 	channels.Clear();

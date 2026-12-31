@@ -72,6 +72,9 @@ idGrabber::idGrabber()
 	startDragTime = 0;
 	warpId = -1;
 	dragTraceDist = MAX_DRAG_TRACE_DISTANCE;
+	// (set by StartDrag only, and the weapon is saved before it grabs anything)
+	saveGravity.Zero();
+	localPlayerPoint.Zero();
 }
 
 /*

@@ -75,6 +75,9 @@ idForce_Grab::idForce_Grab()
 	damping			= 0.5f;
 	physics			= NULL;
 	id				= 0;
+	// (set by SetPhysics only, and the weapon is saved before it grabs anything)
+	goalPosition.Zero();
+	distanceToGoal	= 0.0f;
 }
 
 /*

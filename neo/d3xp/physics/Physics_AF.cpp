@@ -3787,6 +3787,7 @@ idAFConstraint_ConeLimit::idAFConstraint_ConeLimit()
 	type = CONSTRAINT_CONELIMIT;
 	name = "coneLimit";
 	InitSize( 1 );
+	epsilon = LIMIT_LCP_EPSILON;	// (was never set: whatever the memory held went into the saves)
 	fl.allowPrimary = false;
 	fl.frameConstraint = true;
 }
@@ -4059,6 +4060,7 @@ idAFConstraint_PyramidLimit::idAFConstraint_PyramidLimit()
 	type = CONSTRAINT_PYRAMIDLIMIT;
 	name = "pyramidLimit";
 	InitSize( 1 );
+	epsilon = LIMIT_LCP_EPSILON;	// (as the cone limit's)
 	fl.allowPrimary = false;
 	fl.frameConstraint = true;
 }

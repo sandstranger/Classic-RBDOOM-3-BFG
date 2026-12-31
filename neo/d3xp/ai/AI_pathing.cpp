@@ -879,6 +879,10 @@ int OptimizePath( const pathNode_t* root, const pathNode_t* leafNode, const obst
 	
 	optimizedPath[0] = root->pos;
 	numPathPoints = 1;
+	// a path that ends where it starts (the leaf is the root: the monster stands at its goal) has no second point, and
+	// PathLength and FindOptimalPath read it: the monster was sent to whatever the stack held, another monster's point
+	// most of the time. The next position of such a path is the start itself
+	optimizedPath[1] = root->pos;
 	
 	for( nextNode = curNode = root; curNode != leafNode; curNode = nextNode )
 	{

@@ -533,6 +533,14 @@ static srfTriangles_t* R_CreateInteractionShadowVolume( const idRenderEntityLoca
 		shadowIndexes += 6;
 	}
 	
+	// The index cache takes whole 16 bytes, and the block was made for the most indexes there could be: the few after the
+	// last one in use go to the video card with the rest. No triangle uses them, and they are zero now, not what the
+	// heap held
+	for( int i = newTri->numIndexes; ( i & 7 ) != 0; i++ )
+	{
+		newTri->indexes[i] = 0;
+	}
+
 	R_FreeInteractionCullInfo( cullInfo );
 	
 	return newTri;

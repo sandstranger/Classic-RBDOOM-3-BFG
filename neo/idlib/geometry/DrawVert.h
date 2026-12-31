@@ -753,6 +753,7 @@ ID_INLINE idDrawVert idDrawVert::GetSkinnedDrawVert( const idDrawVert& vert, con
 	outVert.xyz = accum * idVec4( vert.xyz.x, vert.xyz.y, vert.xyz.z, 1.0f );
 	outVert.SetTexCoordNative( vert.GetTexCoordNativeS(), vert.GetTexCoordNativeT() );
 	outVert.SetNormal( accum * vert.GetNormal() );
+	outVert.normal[3] = vert.normal[3];		// (SetNormal writes three bytes: the fourth went to the video card as the stack left it)
 	outVert.SetTangent( accum * vert.GetTangent() );
 	outVert.tangent[3] = vert.tangent[3];
 	for( int i = 0; i < 4; i++ )

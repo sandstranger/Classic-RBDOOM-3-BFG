@@ -64,6 +64,7 @@ public:
 
 ID_INLINE idRegister::idRegister()
 {
+	regs[0] = regs[1] = regs[2] = regs[3] = 0;
 }
 
 ID_INLINE idRegister::idRegister( const char* p, int t )
@@ -74,6 +75,8 @@ ID_INLINE idRegister::idRegister( const char* p, int t )
 	regCount = REGCOUNT[t];
 	enabled = ( type == STRING ) ? false : true;
 	var = NULL;
+	// (all four: a type uses its first regCount, and a save gets all four)
+	regs[0] = regs[1] = regs[2] = regs[3] = 0;
 };
 
 ID_INLINE void idRegister::CopyRegs( idRegister* src )

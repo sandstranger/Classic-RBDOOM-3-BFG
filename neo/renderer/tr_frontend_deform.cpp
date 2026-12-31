@@ -755,6 +755,9 @@ static drawSurf_t* R_EyeballDeform( drawSurf_t* surf )
 	
 	idDrawVert* newVerts = ( idDrawVert* )_alloca16( ALIGN( srcTri->numVerts * sizeof( idDrawVert ), 16 ) );
 	triIndex_t* newIndexes = ( triIndex_t* )_alloca16( ALIGN( srcTri->numIndexes * sizeof( triIndex_t ), 16 ) );
+	// only the vertexes of the eyes are written below: the single triangles that mark an eye's origin and focus are not
+	// drawn, and theirs went to the video card with the rest as the stack left them (a few dozen vertexes a head)
+	memset( ( void* )newVerts, 0, srcTri->numVerts * sizeof( idDrawVert ) );
 	
 	// decide which islands are the eyes and points
 	for( int i = 0; i < numIslands; i++ )

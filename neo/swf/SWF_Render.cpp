@@ -968,7 +968,7 @@ void idSWF::RenderEditText( idRenderSystem* gui, idSWFTextInstance* textInstance
 	bool inputField = false;
 	
 	idSWFScriptVar focusWindow = globals->Get( "focusWindow" );
-	if( focusWindow.IsObject() && focusWindow.GetObject() == &textInstance->scriptObject )
+	if( focusWindow.IsObject() && focusWindow.GetObject() == textInstance->scriptObject )
 	{
 		inputField = true;
 	}

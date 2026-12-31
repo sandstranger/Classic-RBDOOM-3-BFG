@@ -131,10 +131,10 @@ idSWFScriptObject* idSWF::HitTest( idSWFSpriteInstance* spriteInstance, const sw
 		{
 			idSWFScriptObject* editObject = NULL;
 			
-			if( display.textInstance->scriptObject.HasProperty( "onRelease" ) || display.textInstance->scriptObject.HasProperty( "onPress" ) )
+			if( display.textInstance->scriptObject->HasProperty( "onRelease" ) || display.textInstance->scriptObject->HasProperty( "onPress" ) )
 			{
 				// if the edit box itself can be clicked, then we want to return it when it's clicked on
-				editObject = &display.textInstance->scriptObject;
+				editObject = display.textInstance->scriptObject;
 			}
 			else if( parentObject != NULL )
 			{

@@ -877,10 +877,9 @@ void idInterpreter::CallEvent( const function_t* func, int argsize )
 		{
 			case D_EVENT_INTEGER :
 				var.intPtr = ( int* )&localstack[ start + pos ];
-				// RB: fixed data alignment
-				//data[ i ] = int( *var.floatPtr );
-				( *( int* )&data[ i ] ) = int( *var.floatPtr );
-				// RB end
+				// the whole slot: the event's function gets it as an intptr_t, and written through an int pointer its
+				// upper half was whatever the stack held
+				data[ i ] = int( *var.floatPtr );
 				break;
 				
 			case D_EVENT_FLOAT :
@@ -1029,7 +1028,7 @@ void idInterpreter::CallSysEvent( const function_t* func, int argsize )
 		{
 			case D_EVENT_INTEGER :
 				source.intPtr = ( int* )&localstack[ start + pos ];
-				*( int* )&data[ i ] = int( *source.floatPtr );
+				data[ i ] = int( *source.floatPtr );	// (the whole slot, as in CallEvent)
 				break;
 				
 			case D_EVENT_FLOAT :

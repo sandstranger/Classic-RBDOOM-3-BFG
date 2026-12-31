@@ -163,6 +163,9 @@ private:
 
 ID_INLINE idTraceModel::idTraceModel()
 {
+	// everything, the vertices, edges and polygons nobody uses too: a trace model is copied whole and written into a
+	// save whole, and what was never set went into the file as it was in memory
+	memset( static_cast<void*>( this ), 0, sizeof( *this ) );
 	type = TRM_INVALID;
 	numVerts = numEdges = numPolys = 0;
 	bounds.Zero();
@@ -170,17 +173,20 @@ ID_INLINE idTraceModel::idTraceModel()
 
 ID_INLINE idTraceModel::idTraceModel( const idBounds& boxBounds )
 {
+	memset( static_cast<void*>( this ), 0, sizeof( *this ) );
 	InitBox();
 	SetupBox( boxBounds );
 }
 
 ID_INLINE idTraceModel::idTraceModel( const idBounds& cylBounds, const int numSides )
 {
+	memset( static_cast<void*>( this ), 0, sizeof( *this ) );
 	SetupCylinder( cylBounds, numSides );
 }
 
 ID_INLINE idTraceModel::idTraceModel( const float length, const float width )
 {
+	memset( static_cast<void*>( this ), 0, sizeof( *this ) );
 	InitBone();
 	SetupBone( length, width );
 }

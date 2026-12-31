@@ -619,7 +619,10 @@ protected:
 class idWinVec2 : public idWinVar
 {
 public:
-	idWinVec2() : idWinVar() {};
+	idWinVec2() : idWinVar()
+	{
+		data.Zero();	// (Set reads as many numbers as the text has)
+	};
 	~idWinVec2() {};
 	virtual void Init( const char* _name, idWindow* win )
 	{
@@ -711,7 +714,10 @@ protected:
 class idWinVec4 : public idWinVar
 {
 public:
-	idWinVec4() : idWinVar() {};
+	idWinVec4() : idWinVar()
+	{
+		data.Zero();	// (Set reads as many numbers as the text has: "0 0 0" left the fourth to the heap, and into saves)
+	};
 	~idWinVec4() {};
 	virtual void Init( const char* _name, idWindow* win )
 	{
@@ -824,7 +830,10 @@ protected:
 class idWinVec3 : public idWinVar
 {
 public:
-	idWinVec3() : idWinVar() {};
+	idWinVec3() : idWinVar()
+	{
+		data.Zero();	// (Set reads as many numbers as the text has)
+	};
 	~idWinVec3() {};
 	virtual void Init( const char* _name, idWindow* win )
 	{

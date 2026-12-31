@@ -342,7 +342,9 @@ static int CalculateTriangleFacingCulledStatic( byte* __restrict facing, byte* _
 		
 		if( insideShadowVolume != NULL )
 		{
-			for( int k = batchStart, n = indexStart; k <= batchEnd - 3; k += 3, n++ )
+			// (up to where the facing is calculated, i: four triangles at a time leave up to three of a batch for the
+			// next one, and their facing, not written yet, was read here)
+			for( int k = batchStart, n = indexStart; k <= i - 3; k += 3, n++ )
 			{
 				if( !facing[n] )
 				{
@@ -399,7 +401,9 @@ static int CalculateTriangleFacingCulledStatic( byte* __restrict facing, byte* _
 	
 		if( insideShadowVolume != NULL )
 		{
-			for( int k = batchStart, n = indexStart; k <= batchEnd - 3; k += 3, n++ )
+			// (up to where the facing is calculated, i: four triangles at a time leave up to three of a batch for the
+			// next one, and their facing, not written yet, was read here)
+			for( int k = batchStart, n = indexStart; k <= i - 3; k += 3, n++ )
 			{
 				if( !facing[n] )
 				{
@@ -572,7 +576,9 @@ static int CalculateTriangleFacingCulledSkinned( byte* __restrict facing, byte* 
 		
 		if( insideShadowVolume != NULL )
 		{
-			for( int k = batchStart, n = indexStart; k <= batchEnd - 3; k += 3, n++ )
+			// (up to where the facing is calculated, i: four triangles at a time leave up to three of a batch for the
+			// next one, and their facing, not written yet, was read here)
+			for( int k = batchStart, n = indexStart; k <= i - 3; k += 3, n++ )
 			{
 				if( !facing[n] )
 				{
@@ -650,7 +656,9 @@ static int CalculateTriangleFacingCulledSkinned( byte* __restrict facing, byte* 
 	
 		if( insideShadowVolume != NULL )
 		{
-			for( int k = batchStart, n = indexStart; k <= batchEnd - 3; k += 3, n++ )
+			// (up to where the facing is calculated, i: four triangles at a time leave up to three of a batch for the
+			// next one, and their facing, not written yet, was read here)
+			for( int k = batchStart, n = indexStart; k <= i - 3; k += 3, n++ )
 			{
 				if( !facing[n] )
 				{
@@ -928,6 +936,11 @@ static void R_CreateShadowVolumeTriangles( triIndex_t* __restrict shadowIndices,
 	if( numShadowIndices > numStreamedIndices )
 	{
 		assert( numShadowIndices - numStreamedIndices < OUT_BUFFER_SIZE );
+		// StreamOut copies whole 16 bytes: the indexes after the last one are zero, not what the stack held
+		for( int i = numShadowIndices; ( i & 7 ) != 0; i++ )
+		{
+			indexBuffer[i & OUT_BUFFER_MASK] = 0;
+		}
 		StreamOut( shadowIndices + numStreamedIndices, & indexBuffer[numStreamedIndices & OUT_BUFFER_MASK], ( numShadowIndices - numStreamedIndices ) * sizeof( triIndex_t ) );
 	}
 	
@@ -1117,6 +1130,11 @@ void R_CreateLightTriangles( triIndex_t* __restrict lightIndices, triIndex_t* __
 	if( numLightIndices > numStreamedIndices )
 	{
 		assert( numLightIndices - numStreamedIndices < OUT_BUFFER_SIZE );
+		// StreamOut copies whole 16 bytes: the indexes after the last one are zero, not what the stack held
+		for( int i = numLightIndices; ( i & 7 ) != 0; i++ )
+		{
+			indexBuffer[i & OUT_BUFFER_MASK] = 0;
+		}
 		StreamOut( lightIndices + numStreamedIndices, & indexBuffer[numStreamedIndices & OUT_BUFFER_MASK], ( numLightIndices - numStreamedIndices ) * sizeof( triIndex_t ) );
 	}
 	

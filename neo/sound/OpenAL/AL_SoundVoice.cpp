@@ -59,6 +59,15 @@ idSoundVoice_OpenAL::idSoundVoice_OpenAL()
 	appliedDirectFilter = AL_FILTER_NULL;
 	appliedSendSlot[0] = appliedSendSlot[1] = AL_EFFECTSLOT_NULL;
 	appliedSendFilter[0] = appliedSendFilter[1] = AL_FILTER_NULL;
+	// no streaming buffers yet. Left unset, DestroyInternal (every Create starts with it) asked OpenAL whether whatever
+	// the memory held names a buffer, and deleted that buffer when it did: a sample's own, as buffer names are small
+	// numbers
+	openalStreamingOffset = 0;
+	for( int i = 0; i < 3; i++ )
+	{
+		openalStreamingBuffer[i] = 0;
+		lastopenalStreamingBuffer[i] = 0;
+	}
 }
 
 /*

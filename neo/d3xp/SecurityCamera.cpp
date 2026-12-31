@@ -126,6 +126,8 @@ void idSecurityCamera::Spawn()
 {
 	idStr	str;
 	
+	stopSweeping = 0.0f;	// (set when the camera sees somebody only, and saved always)
+
 	sweepAngle	= spawnArgs.GetFloat( "sweepAngle", "90" );
 	health		= spawnArgs.GetInt( "health", "100" );
 	scanFov		= spawnArgs.GetFloat( "scanFov", "90" );

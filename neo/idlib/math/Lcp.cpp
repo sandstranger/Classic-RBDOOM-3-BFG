@@ -2294,7 +2294,11 @@ bool idLCP_Square::Solve( const idMatX& o_m, idVecX& o_x, const idVecX& o_b, con
 	}
 	
 	// tells if a variable is at the low boundary, high boundary or inbetween
-	side = ( int* ) _alloca16( m.GetNumRows() * sizeof( int ) );
+	// (cleared, in whole groups of four: GetMaxStep reads four at a time, the variables that have no side yet too. Those
+	// lanes are masked out, but whatever the stack held was turned into a float and multiplied first)
+	const int sideBytes = ( ( m.GetNumRows() + 3 ) & ~3 ) * sizeof( int );
+	side = ( int* ) _alloca16( sideBytes );
+	memset( side, 0, sideBytes );
 	
 	// index to keep track of the permutation
 	permuted = ( int* ) _alloca16( m.GetNumRows() * sizeof( int ) );
@@ -3074,7 +3078,11 @@ bool idLCP_Symmetric::Solve( const idMatX& o_m, idVecX& o_x, const idVecX& o_b, 
 	}
 	
 	// tells if a variable is at the low boundary, high boundary or inbetween
-	side = ( int* ) _alloca16( m.GetNumRows() * sizeof( int ) );
+	// (cleared, in whole groups of four: GetMaxStep reads four at a time, the variables that have no side yet too. Those
+	// lanes are masked out, but whatever the stack held was turned into a float and multiplied first)
+	const int sideBytes = ( ( m.GetNumRows() + 3 ) & ~3 ) * sizeof( int );
+	side = ( int* ) _alloca16( sideBytes );
+	memset( side, 0, sideBytes );
 	
 	// index to keep track of the permutation
 	permuted = ( int* ) _alloca16( m.GetNumRows() * sizeof( int ) );

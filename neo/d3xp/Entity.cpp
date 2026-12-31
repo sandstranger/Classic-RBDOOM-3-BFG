@@ -702,6 +702,10 @@ idEntity::~idEntity()
 	}
 	
 	gameLocal->UnregisterEntity( this );
+
+	// the default physics object is destroyed after this, with the members declared behind it (physics, bindMaster)
+	// already gone: its destructor must not come back for them (it put itself back as the physics, a few lines up)
+	defaultPhysicsObj.SetSelf( NULL );
 }
 
 /*

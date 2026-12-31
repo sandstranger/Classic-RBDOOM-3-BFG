@@ -225,7 +225,15 @@ public:
 
 	idMenuScreen_PDA_UserData() {}
 	
-	virtual ~idMenuScreen_PDA_UserData() {}
+	virtual ~idMenuScreen_PDA_UserData()
+	{
+		// the widgets below are members: they die before the base class lets go of its children and observers, which
+		// are these very widgets (and each other's). All of them let go here, while all of them live
+		pdaUserData.Cleanup();
+		pdaObjectiveSimple.Cleanup();
+		pdaAudioFiles.Cleanup();
+		Cleanup();
+	}
 	virtual void					Initialize( idMenuHandler* data );
 	virtual void					Update();
 	virtual void					ShowScreen( const mainMenuTransition_t transitionType );
@@ -266,6 +274,11 @@ public:
 	
 	virtual ~idMenuScreen_PDA_UserEmails()
 	{
+		// (as idMenuScreen_PDA_UserData's)
+		pdaInbox.Cleanup();
+		emailInfo.Cleanup();
+		emailScrollbar.Cleanup();
+		Cleanup();
 	}
 	
 	virtual void					Update();
@@ -305,6 +318,11 @@ public:
 	
 	virtual ~idMenuScreen_PDA_VideoDisks()
 	{
+		// (as idMenuScreen_PDA_UserData's)
+		scrollbar.Cleanup();
+		pdaVideoList.Cleanup();
+		videoDetails.Cleanup();
+		Cleanup();
 	}
 	
 	virtual void				Initialize( idMenuHandler* data );
@@ -342,6 +360,13 @@ class idMenuScreen_PDA_Inventory : public idMenuScreen
 public:
 	idMenuScreen_PDA_Inventory()
 	{
+	}
+	virtual ~idMenuScreen_PDA_Inventory()
+	{
+		// (as idMenuScreen_PDA_UserData's)
+		itemList.Cleanup();
+		infoBox.Cleanup();
+		Cleanup();
 	}
 	virtual void				Initialize( idMenuHandler* data );
 	virtual void				Update();

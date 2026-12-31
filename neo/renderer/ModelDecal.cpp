@@ -227,8 +227,9 @@ idRenderModelDecal::CreateDecalFromWinding
 void idRenderModelDecal::CreateDecalFromWinding( const idWinding& w, const idMaterial* decalMaterial, const idPlane fadePlanes[2], float fadeDepth, int startTime )
 {
 	// Often we are appending a new triangle to an existing decal, so merge with the previous decal if possible
+	// (the test was "decalIndex >= 0", true always: a model's first decal looked at a decal nobody had written)
 	int decalIndex = ( nextDecal - 1 ) & ( MAX_DECALS - 1 );
-	if( decalIndex >= 0
+	if( nextDecal != firstDecal
 			&& decals[decalIndex].material == decalMaterial
 			&& decals[decalIndex].startTime == startTime
 			&& decals[decalIndex].numVerts + w.GetNumPoints() <= MAX_DECAL_VERTS

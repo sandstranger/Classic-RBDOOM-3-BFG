@@ -52,6 +52,7 @@ idSWFTextInstance::idSWFTextInstance
 idSWFTextInstance::idSWFTextInstance()
 {
 	swf = NULL;
+	scriptObject = idSWFScriptObject::Alloc();
 }
 
 /*
@@ -61,9 +62,9 @@ idSWFTextInstance::~idSWFTextInstance
 */
 idSWFTextInstance::~idSWFTextInstance()
 {
-	scriptObject.SetText( NULL );
-	scriptObject.Clear();
-	scriptObject.Release();
+	scriptObject->SetText( NULL );
+	scriptObject->Clear();
+	scriptObject->Release();
 	
 	subtitleTimingInfo.Clear();
 }
@@ -137,9 +138,8 @@ void idSWFTextInstance::Init( idSWFEditText* _editText, idSWF* _swf )
 	strokeStrength = 1.0f;
 	strokeWeight = swf_textStrokeSize.GetFloat();
 	
-	scriptObject.SetPrototype( &textInstanceScriptObjectPrototype );
-	scriptObject.SetText( this );
-	scriptObject.SetNoAutoDelete( true );
+	scriptObject->SetPrototype( &textInstanceScriptObjectPrototype );
+	scriptObject->SetText( this );
 }
 
 /*

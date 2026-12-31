@@ -66,6 +66,7 @@ int idShadowVertSkinned::CreateShadowCache( idShadowVertSkinned* _vertexCache, c
 		_vertexCache[0].xyzw[3] = 1.0f;
 		*( unsigned int* )_vertexCache[0].color = *( unsigned int* )verts[i].color;
 		*( unsigned int* )_vertexCache[0].color2 = *( unsigned int* )verts[i].color2;
+		memset( _vertexCache[0].pad, 0, sizeof( _vertexCache[0].pad ) );	// (there for the size alone, and uploaded with the rest)
 		
 		_vertexCache[1].xyzw[0] = verts[i].xyz[0];
 		_vertexCache[1].xyzw[1] = verts[i].xyz[1];
@@ -73,6 +74,7 @@ int idShadowVertSkinned::CreateShadowCache( idShadowVertSkinned* _vertexCache, c
 		_vertexCache[1].xyzw[3] = 0.0f;
 		*( unsigned int* )_vertexCache[1].color = *( unsigned int* )verts[i].color;
 		*( unsigned int* )_vertexCache[1].color2 = *( unsigned int* )verts[i].color2;
+		memset( _vertexCache[1].pad, 0, sizeof( _vertexCache[1].pad ) );
 		
 		_vertexCache += 2;
 	}

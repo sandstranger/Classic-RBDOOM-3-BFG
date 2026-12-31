@@ -327,6 +327,9 @@ ID_INLINE bool idPlane::FromPoints( const idVec3& p1, const idVec3& p2, const id
 	Normal() = ( p1 - p2 ).Cross( p3 - p2 );
 	if( Normalize( fixDegenerate ) == 0.0f )
 	{
+		// (a distance all the same: left unset, the callers that go on with the plane read whatever was there, as
+		// the facing of a triangle without area for a light did)
+		d = 0.0f;
 		return false;
 	}
 	d = -( Normal() * p2 );
@@ -338,6 +341,9 @@ ID_INLINE bool idPlane::FromVecs( const idVec3& dir1, const idVec3& dir2, const 
 	Normal() = dir1.Cross( dir2 );
 	if( Normalize( fixDegenerate ) == 0.0f )
 	{
+		// (a distance all the same: left unset, the callers that go on with the plane read whatever was there, as
+		// the facing of a triangle without area for a light did)
+		d = 0.0f;
 		return false;
 	}
 	d = -( Normal() * p );

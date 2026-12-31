@@ -445,10 +445,26 @@ void R_AllocStaticTriSurfVerts( srfTriangles_t* tri, int numVerts )
 R_AllocStaticTriSurfIndexes
 =================
 */
+static void R_ClearIndexPadding( triIndex_t* indexes, int numIndexes )
+{
+	// The index cache takes whole 16 bytes (ALIGN( numIndexes * sizeof( triIndex_t ), INDEX_CACHE_ALIGN )), and Mem_Alloc16
+	// gives them: the few indexes after the last one go to the video card with the rest. No triangle uses them, and they
+	// are zero now, not what the heap held
+	if( indexes != NULL )
+	{
+		const int padded = ALIGN( numIndexes * ( int )sizeof( triIndex_t ), 16 ) / ( int )sizeof( triIndex_t );
+		for( int i = numIndexes; i < padded; i++ )
+		{
+			indexes[i] = 0;
+		}
+	}
+}
+
 void R_AllocStaticTriSurfIndexes( srfTriangles_t* tri, int numIndexes )
 {
 	assert( tri->indexes == NULL );
 	tri->indexes = ( triIndex_t* )Mem_Alloc16( numIndexes * sizeof( triIndex_t ), TAG_TRI_INDEXES );
+	R_ClearIndexPadding( tri->indexes, numIndexes );
 }
 
 /*
@@ -539,6 +555,7 @@ R_ResizeStaticTriSurfIndexes
 void R_ResizeStaticTriSurfIndexes( srfTriangles_t* tri, int numIndexes )
 {
 	triIndex_t* newIndexes = ( triIndex_t* )Mem_Alloc16( numIndexes * sizeof( triIndex_t ), TAG_TRI_INDEXES );
+	R_ClearIndexPadding( newIndexes, numIndexes );
 	const int copy = std::min( numIndexes, tri->numIndexes );
 	if( copy > 0 )	// (tri->indexes is null when there are none: memcpy of it is undefined)
 	{
